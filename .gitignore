@@ -1,0 +1,9 @@
+.build/
+dist/
+.DS_Store
+__pycache__/
+ISEC-webhook.conf
+webhook.conf
+*.p12
+*.mobileprovision
+.env
