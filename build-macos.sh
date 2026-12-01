@@ -27,7 +27,7 @@ chmod 755 "$RES/macos-security-update.sh"
 binaries=()
 for arch in "${ARCHES[@]}"; do
   out="$BUILD/ISECUpdateCenter-$arch"
-  echo "Сборка $arch…"
+  echo "Сборка ${arch}…"
   "$SWIFTC" -swift-version 5 -parse-as-library -O \
     -sdk "$SDK" -target "$arch-apple-macos13.0" \
     -framework SwiftUI -framework AppKit -framework Combine \
