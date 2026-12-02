@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the built-in HTTPS listener with a temporary CA, separate routes and a real agent."""
 import json
+import http.client
 import os
 import socket
 import ssl
@@ -96,6 +97,9 @@ with tempfile.TemporaryDirectory() as work:
             raise AssertionError('untrusted certificate accepted')
         try:
             call(f'http://127.0.0.1:{external}', '/healthz')
+        except http.client.BadStatusLine as e:
+            # A TLS alert is a binary record, not an HTTP response.
+            assert e.line.startswith('\x15\x03'), repr(e.line)
         except OSError:
             pass
         else:
