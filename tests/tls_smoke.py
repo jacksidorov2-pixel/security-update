@@ -43,11 +43,13 @@ with tempfile.TemporaryDirectory() as work:
     ca, ca_key = root/'ca.pem', root/'ca.key'
     cert, key, csr, ext = root/'server.pem', root/'server.key', root/'server.csr', root/'ext.cnf'
     openssl('req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=ISEC Test CA',
-            '-addext','basicConstraints=critical,CA:TRUE','-keyout',str(ca_key),'-out',str(ca))
+            '-addext','basicConstraints=critical,CA:TRUE',
+            '-addext','keyUsage=critical,keyCertSign,cRLSign','-keyout',str(ca_key),'-out',str(ca))
     openssl('req','-new','-newkey','rsa:2048','-nodes','-subj','/CN=localhost','-keyout',str(key),'-out',str(csr))
-    ext.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n')
+    ext.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n')
     openssl('x509','-req','-in',str(csr),'-CA',str(ca),'-CAkey',str(ca_key),'-CAcreateserial',
             '-days','1','-extfile',str(ext),'-out',str(cert))
+    openssl('verify','-x509_strict','-purpose','sslserver','-verify_ip','127.0.0.1','-CAfile',str(ca),str(cert))
     key.chmod(0o600)
     # Reserve separate port numbers; both listeners are loopback in CI.
     local, external = available_port(), available_port()
@@ -68,14 +70,18 @@ with tempfile.TemporaryDirectory() as work:
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0
     p = subprocess.Popen(['target/debug/isec-server'], env=env, stdout=subprocess.DEVNULL)
     try:
+        last_error = None
         for _ in range(60):
             try:
                 assert tls('/healthz')['status'] == 'ok'
                 break
-            except OSError:
+            except OSError as e:
+                last_error = e
+                if p.poll() is not None:
+                    raise AssertionError(f'Server exited with code {p.returncode}') from e
                 time.sleep(.1)
         else:
-            raise AssertionError('TLS listener did not start')
+            raise AssertionError(f'TLS listener did not start: {last_error}')
         assert b'0.2.1' in call(http, '/')
         for path in ['/', '/app.js', '/style.css', '/api/v1/admin/devices',
                      '/api/v1/admin/enrollment-keys', '/api/v1/admin/audit']:
