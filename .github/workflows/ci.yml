@@ -19,6 +19,7 @@ jobs:
       - run: cargo test --all-targets
       - run: cargo build --bins
       - run: python3 tests/smoke.py
+      - run: python3 tests/tls_smoke.py
       - run: node --check web/app.js
       - run: cargo build --release --bins
       - uses: actions/upload-artifact@v4
