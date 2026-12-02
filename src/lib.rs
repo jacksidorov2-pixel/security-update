@@ -51,6 +51,14 @@ pub struct AgentConfig {
     #[serde(default)] pub updater_path: Option<String>,
     #[serde(default)] pub ca_certificate: Option<String>,
 }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentRequest {
+    pub device_id: String, pub token: String, pub platform: Platform,
+    pub hostname: String, pub os_version: String, pub arch: String,
+    pub agent_version: String, pub username: Option<String>,
+    pub hardware_uuid: Option<String>,
+}
 fn default_interval()->u64{60}
 fn default_inventory_interval()->u64{3600}
 /// Reject control characters and bound all user/agent-provided text.

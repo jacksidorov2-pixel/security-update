@@ -41,12 +41,15 @@ async fn macos(i:&mut Inventory){
     match run("/usr/sbin/softwareupdate",&["--list"],120).await{Ok((0,t))=>{let mut count=0;for l in t.lines(){if let Some(label)=l.trim().strip_prefix("* Label: "){candidate(i,"apple",label,"offered");count+=1}}if count>0||t.contains("No new software available"){status(i,"apple_updates","ok","Apple update list; no installation")}else{status(i,"apple_updates","unavailable","Unrecognized Apple listing")}},_=>status(i,"apple_updates","unavailable","softwareupdate list failed")}
     if let Some(p)=find(&["/opt/homebrew/bin/brew","/usr/local/bin/brew"]){match run(&p,&["list","--versions"],45).await{Ok((0,t))=>{for l in t.lines(){let mut f=l.split_whitespace();if let Some(n)=f.next(){for v in f{add(i,"homebrew",n,v)}}}status(i,"homebrew","ok","Installed Homebrew packages")},_=>status(i,"homebrew","unavailable","Homebrew query failed")}}
 }
-pub async fn collect()->Inventory{
+pub async fn identity()->Inventory{
     let platform=if cfg!(target_os="macos"){Platform::Macos}else{Platform::Linux};
     let hostname=if let Some(p)=find(&["/bin/hostname","/usr/bin/hostname"]){run(&p,&[],5).await.ok().map(|(_,s)|s.trim().to_owned()).filter(|s|valid_text(s,253)).unwrap_or_else(||"unknown".into())}else{"unknown".into()};
     let os_version=if platform==Platform::Macos{run("/usr/bin/sw_vers",&["-productVersion"],5).await.ok().map(|(_,s)|s.trim().to_string()).filter(|s|!s.is_empty()).unwrap_or_else(||"unknown".into())}else{let t=std::fs::read_to_string("/etc/os-release").unwrap_or_default();let s=os_release(&t,"PRETTY_NAME");if s.is_empty(){"Linux".into()}else{s}};
-    let mut i=Inventory{protocol:PROTOCOL,agent_version:AGENT_VERSION.into(),platform,hostname,os_version,arch:std::env::consts::ARCH.into(),packages:vec![],available:vec![],sources:vec![],reboot_required:None};
-    match platform{Platform::Linux=>linux(&mut i).await,Platform::Macos=>macos(&mut i).await};
+    Inventory{protocol:PROTOCOL,agent_version:AGENT_VERSION.into(),platform,hostname,os_version,arch:std::env::consts::ARCH.into(),packages:vec![],available:vec![],sources:vec![],reboot_required:None}
+}
+pub async fn collect()->Inventory{
+    let mut i=identity().await;
+    match i.platform{Platform::Linux=>linux(&mut i).await,Platform::Macos=>macos(&mut i).await};
     let mut seen=BTreeSet::new();i.packages.retain(|p|seen.insert((p.source.clone(),p.name.clone(),p.version.clone())));i.packages.sort_by(|a,b|(&a.source,&a.name,&a.version).cmp(&(&b.source,&b.name,&b.version)));let mut seen=BTreeSet::new();i.available.retain(|p|seen.insert((p.source.clone(),p.name.clone(),p.target.clone())));
     if i.packages.len()>=MAX_PACKAGES||i.available.len()>=MAX_PACKAGES{status(&mut i,"inventory_limit","unavailable","Inventory reached record limit; list may be incomplete")}
     i
