@@ -1,5 +1,5 @@
 use axum::{Router, Json, extract::{State,Path,DefaultBodyLimit}, http::{HeaderMap,StatusCode,header,HeaderValue,Request}, middleware::{self,Next}, response::{IntoResponse,Response,Html}, routing::{get,post}};
-use isec_update_center::{Inventory,Platform,JobKind,NewJob,Lease,JobResult,Outcome,now,valid_text,valid_inventory,EnrollmentRequest};
+use isec_update_center::{Inventory,Platform,JobKind,NewJob,Lease,JobResult,Outcome,now,valid_text,valid_inventory,EnrollmentRequest,updater::{UpdaterBundle,MAX_BUNDLE_BYTES}};
 use rusqlite::{Connection,params,OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json,Value};
@@ -8,7 +8,7 @@ use subtle::ConstantTimeEq;
 use std::{sync::{Arc,Mutex,MutexGuard},collections::{BTreeMap,BTreeSet},net::SocketAddr};
 use uuid::Uuid;
 
-#[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],ingest:Option<[u8;32]>}
+#[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],ingest:Option<[u8;32]>,updater:Option<Arc<UpdaterBundle>>}
 #[derive(Debug)]struct ApiError(StatusCode,&'static str);
 type Api<T=Value>=Result<Json<T>,ApiError>;
 impl IntoResponse for ApiError{fn into_response(self)->Response{(self.0,Json(json!({"error":self.1}))).into_response()}}
@@ -83,7 +83,7 @@ async fn enroll(State(s):State<App>,h:HeaderMap,Json(r):Json<EnrollmentRequest>)
     let mut c=db(&s)?;let tx=c.transaction()?;
     let existing:Option<(Vec<u8>,i64,Option<String>)>=tx.query_row("SELECT token_hash,revoked,(SELECT state FROM enrollments WHERE device_id=devices.id) FROM devices WHERE id=?1",[&r.device_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
     if let Some((hash,revoked,state))=existing{
-        if revoked==0&&bool::from(token.as_slice().ct_eq(hash.as_slice())){if let Some(state)=state{return Ok(Json(json!({"device_id":r.device_id,"approval":state})))}}
+        if revoked==0&&bool::from(token.as_slice().ct_eq(hash.as_slice())){if let Some(state)=state{return Ok(Json(json!({"device_id":r.device_id,"approval":state,"updater_public_key":s.updater.as_ref().map(|b|&b.public_key)})))}}
         return Err(conflict("device identity already exists"))
     }
     let k:Option<(String,bool)>=tx.query_row("SELECT id,auto_approve FROM enrollment_keys WHERE token_hash=?1 AND revoked=0 AND expires_at>?2 AND uses<max_uses",params![key.as_slice(),now()],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
@@ -95,7 +95,7 @@ async fn enroll(State(s):State<App>,h:HeaderMap,Json(r):Json<EnrollmentRequest>)
     tx.execute("INSERT INTO devices(id,label,platform,token_hash,created_at,last_seen) VALUES(?1,?2,?3,?4,?5,?5)",params![r.device_id,r.hostname,r.platform.as_str(),token.as_slice(),now()])?;
     tx.execute("INSERT INTO enrollments(device_id,key_id,state,metadata_json) VALUES(?1,?2,?3,?4)",params![r.device_id,key_id,state,meta.to_string()])?;
     tx.execute("UPDATE enrollment_keys SET uses=uses+1 WHERE id=?1",[&key_id])?;
-    audit(&tx,"agent","device.auto_enroll",&r.device_id,state)?;tx.commit()?;Ok(Json(json!({"device_id":r.device_id,"approval":state})))
+    audit(&tx,"agent","device.auto_enroll",&r.device_id,state)?;tx.commit()?;Ok(Json(json!({"device_id":r.device_id,"approval":state,"updater_public_key":s.updater.as_ref().map(|b|&b.public_key)})))
 }
 async fn approve(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api{
     admin(&s,&h)?;let mut c=db(&s)?;let tx=c.transaction()?;
@@ -137,6 +137,24 @@ async fn audit_log(State(s):State<App>,h:HeaderMap)->Api{admin(&s,&h)?;let c=db(
 async fn secure_headers(req:Request<axum::body::Body>,next:Next)->Response{let mut res=next.run(req).await;let h=res.headers_mut();for (k,v) in [("cache-control","no-store"),("x-content-type-options","nosniff"),("referrer-policy","no-referrer"),("x-frame-options","DENY"),("content-security-policy","default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")]{h.insert(axum::http::HeaderName::from_static(k),HeaderValue::from_static(v));}res}
 // The public TLS socket exposes exactly the agent protocol, never the operator
 // portal, credential issuance, findings ingestion or other administrative APIs.
+async fn download_updater(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>)->Api<UpdaterBundle>{
+    let c=db(&s)?;device_auth(&c,&id,&h)?;expire(&c)?;
+    let allowed:i64=c.query_row("SELECT count(*) FROM jobs WHERE id=?1 AND device_id=?2 AND kind='request_update' AND status='awaiting_user'",params![job,id],|r|r.get(0))?;
+    if allowed!=1{return Err(missing())}
+    let bundle=s.updater.as_ref().ok_or_else(||ApiError(StatusCode::SERVICE_UNAVAILABLE,"no approved updater published"))?;
+    Ok(Json((**bundle).clone()))
+}
+fn load_updater()->Result<Option<Arc<UpdaterBundle>>,Box<dyn std::error::Error>>{
+    let Some(path)=std::env::var_os("ISEC_UPDATER_BUNDLE") else{return Ok(None)};
+    let meta=std::fs::metadata(&path)?;
+    if !meta.is_file()||meta.len()>MAX_BUNDLE_BYTES as u64{return Err("invalid updater bundle file size".into())}
+    let raw=std::fs::read(path)?;
+    if raw.len()>MAX_BUNDLE_BYTES{return Err("updater bundle too large".into())}
+    let bundle:UpdaterBundle=serde_json::from_slice(&raw)?;
+    bundle.verify(&bundle.public_key)?;
+    println!("Approved updater loaded (sha256: {})",bundle.sha256());
+    Ok(Some(Arc::new(bundle)))
+}
 fn agent_routes()->Router<App>{
     Router::new()
         .route("/healthz",get(||async{Json(json!({"status":"ok","protocol":1}))}))
@@ -145,6 +163,7 @@ fn agent_routes()->Router<App>{
         .route("/api/v1/agent/{id}/inventory",post(submit_inventory))
         .route("/api/v1/agent/{id}/poll",post(poll))
         .route("/api/v1/agent/{id}/pending",get(pending))
+        .route("/api/v1/agent/{id}/jobs/{job}/updater",get(download_updater))
         .route("/api/v1/agent/{id}/jobs/{job}/claim",post(claim))
         .route("/api/v1/agent/{id}/jobs/{job}/result",post(result))
 }
@@ -198,7 +217,8 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     let ingest=if std::env::var_os("ISEC_INGEST_TOKEN").is_some(){let t=token_env("ISEC_INGEST_TOKEN")?;if t==admin{return Err("admin and ingest tokens must differ".into())}Some(t)}else{None};
     let path=std::env::var("ISEC_DB").unwrap_or_else(|_|"isec.db".into());private_database(&path)?;
     let c=Connection::open(path)?;initialize(&c)?;
-    let s=App{db:Arc::new(Mutex::new(c)),admin,ingest};
+    let updater=load_updater()?;
+    let s=App{db:Arc::new(Mutex::new(c)),admin,ingest,updater};
     let listener=tokio::net::TcpListener::bind(listen).await?;
     let tls=https_listener().await?;
     println!("ISEC Update Center http://{listen} (operator loopback only)");

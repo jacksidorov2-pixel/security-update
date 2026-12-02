@@ -1,5 +1,6 @@
 //! Versioned protocol shared by the read-only agent and management server.
 pub mod inventory;
+pub mod updater;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -50,6 +51,7 @@ pub struct AgentConfig {
     #[serde(default)] pub allow_local_http: bool,
     #[serde(default)] pub updater_path: Option<String>,
     #[serde(default)] pub ca_certificate: Option<String>,
+    #[serde(default)] pub updater_public_key: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

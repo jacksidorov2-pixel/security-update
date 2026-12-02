@@ -83,7 +83,7 @@ with tempfile.TemporaryDirectory() as work:
                 time.sleep(.1)
         else:
             raise AssertionError(f'TLS listener did not start: {last_error}')
-        assert b'0.2.1' in call(http, '/')
+        assert b'0.3.0' in call(http, '/')
         for path in ['/', '/app.js', '/style.css', '/api/v1/admin/devices',
                      '/api/v1/admin/enrollment-keys', '/api/v1/admin/audit']:
             tls(path, token=ADMIN, status=404)
