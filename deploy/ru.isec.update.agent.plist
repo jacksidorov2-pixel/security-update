@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>ru.isec.update.agent</string>
+<key>ProgramArguments</key><array><string>/usr/local/bin/isec-agent</string><string>run</string><string>--config</string><string>/Users/REPLACE_ME/.config/isec-update/agent.json</string></array>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+<key>ThrottleInterval</key><integer>30</integer>
+</dict></plist>

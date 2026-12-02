@@ -1,0 +1,19 @@
+[Unit]
+Description=ISEC Security Update Center server
+After=network.target
+[Service]
+User=isec-update
+Group=isec-update
+EnvironmentFile=/etc/isec-update/server.env
+WorkingDirectory=/var/lib/isec-update
+ExecStart=/usr/local/bin/isec-server
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/isec-update
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,50 @@
+name: Rust checks and pilot binaries
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: isec-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup default stable
+      - run: cargo test --all-targets
+      - run: cargo build --bins
+      - run: python3 tests/smoke.py
+      - run: node --check web/app.js
+      - run: cargo build --release --bins
+      - uses: actions/upload-artifact@v4
+        with:
+          name: isec-linux-x86_64
+          path: |
+            target/release/isec-agent
+            target/release/isec-server
+            Cargo.lock
+  macos:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup default stable
+      - run: cargo test --all-targets
+      - run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --bin isec-agent --target aarch64-apple-darwin
+          cargo build --release --bin isec-agent --target x86_64-apple-darwin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: isec-macos-agent-arm64
+          path: target/aarch64-apple-darwin/release/isec-agent
+      - uses: actions/upload-artifact@v4
+        with:
+          name: isec-macos-agent-x86_64
+          path: target/x86_64-apple-darwin/release/isec-agent

@@ -1,0 +1,65 @@
+//! Versioned protocol shared by the read-only agent and management server.
+pub mod inventory;
+use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const PROTOCOL: u32 = 1;
+pub const MAX_PACKAGES: usize = 25_000;
+pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs().min(i64::MAX as u64) as i64 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="lowercase")]
+pub enum Platform { Linux, Macos }
+impl Platform { pub fn as_str(self) -> &'static str { match self { Self::Linux=>"linux", Self::Macos=>"macos" } } }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Package { pub source: String, pub name: String, pub version: String }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Available { pub source: String, pub name: String, pub target: String }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceStatus { pub source: String, pub state: String, pub detail: String }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Inventory {
+    pub protocol: u32, pub agent_version: String, pub platform: Platform,
+    pub hostname: String, pub os_version: String, pub arch: String,
+    pub packages: Vec<Package>, pub available: Vec<Available>, pub sources: Vec<SourceStatus>,
+    pub reboot_required: Option<bool>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum JobKind { Scan, RequestUpdate }
+impl JobKind { pub fn as_str(self)->&'static str {match self {Self::Scan=>"scan",Self::RequestUpdate=>"request_update"}} }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewJob { pub kind: JobKind }
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Lease { pub id: String, pub kind: JobKind, pub nonce: String, pub expires_at: i64 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum Outcome { Scanned, AwaitingUser, Completed, ManualReview, Cancelled, Failed }
+impl Outcome { pub fn as_str(self)-> &'static str {match self {Self::Scanned|Self::Completed=>"succeeded",Self::AwaitingUser=>"awaiting_user",Self::ManualReview=>"manual_review",Self::Cancelled=>"cancelled",Self::Failed=>"failed"}} }
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobResult { pub nonce: String, pub outcome: Outcome, pub exit_code: Option<i32>, pub message: String }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+    pub server: String, pub device_id: String, pub token: String,
+    #[serde(default="default_interval")] pub interval_seconds: u64,
+    #[serde(default="default_inventory_interval")] pub inventory_interval_seconds: u64,
+    #[serde(default)] pub allow_local_http: bool,
+    #[serde(default)] pub updater_path: Option<String>,
+    #[serde(default)] pub ca_certificate: Option<String>,
+}
+fn default_interval()->u64{60}
+fn default_inventory_interval()->u64{3600}
+/// Reject control characters and bound all user/agent-provided text.
+pub fn valid_text(s:&str, max:usize)->bool { !s.is_empty() && s.len()<=max && !s.chars().any(char::is_control) }
+pub fn valid_inventory(i:&Inventory)->bool {
+    i.protocol==PROTOCOL && valid_text(&i.hostname,253) && valid_text(&i.os_version,200) && valid_text(&i.arch,32) && valid_text(&i.agent_version,40)
+        && i.packages.len()<=MAX_PACKAGES && i.available.len()<=MAX_PACKAGES && i.sources.len()<=40
+        && i.packages.iter().all(|p|valid_text(&p.source,32)&&valid_text(&p.name,300)&&valid_text(&p.version,300))
+        && i.available.iter().all(|p|valid_text(&p.source,32)&&valid_text(&p.name,300)&&valid_text(&p.target,300))
+        && i.sources.iter().all(|s|valid_text(&s.source,32)&&matches!(s.state.as_str(),"ok"|"unavailable"|"cached"|"not_supported")&&valid_text(&s.detail,300))
+}
+#[cfg(test)] mod tests { use super::*; #[test] fn protocol_rejects_arbitrary_command(){assert!(serde_json::from_str::<NewJob>(r#"{"kind":"scan","command":"sudo bash"}"#).is_err());assert!(serde_json::from_str::<NewJob>(r#"{"kind":"shell"}"#).is_err());} #[test] fn text_validation(){assert!(!valid_text("bad\nname",30));assert!(!valid_text("",3));assert!(valid_text("Firefox",20));} }

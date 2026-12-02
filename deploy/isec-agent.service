@@ -1,0 +1,11 @@
+[Unit]
+Description=ISEC read-only update inventory agent
+After=network-online.target
+[Service]
+ExecStart=/usr/local/bin/isec-agent run --config %h/.config/isec-update/agent.json
+Restart=on-failure
+RestartSec=15
+NoNewPrivileges=true
+UMask=0077
+[Install]
+WantedBy=default.target

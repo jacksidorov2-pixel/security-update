@@ -1,0 +1,52 @@
+//! The background process is read-only. Installation can only be initiated
+//! locally in a terminal, by claiming a typed request_update job.
+use isec_update_center::{AgentConfig,JobKind,Lease,JobResult,Outcome,inventory,valid_text,now};
+use reqwest::{Client,Method};
+use serde::{de::DeserializeOwned,Serialize};
+use serde_json::{Value,json};
+use std::{io::{self,Write,IsTerminal},path::{Path,PathBuf},time::Duration};
+use tokio::time::sleep;
+use url::Url;
+use uuid::Uuid;
+#[cfg(unix)]use std::os::unix::fs::MetadataExt;
+type Error=Box<dyn std::error::Error+Send+Sync>;
+struct Agent{config:AgentConfig,client:Client,base:String}
+impl Agent {
+    fn new(config:AgentConfig)->Result<Self,Error>{
+        let u=Url::parse(&config.server)?;let loopback=matches!(u.host_str(),Some("localhost"|"127.0.0.1"|"[::1]"));
+        if !(u.scheme()=="https"||config.allow_local_http&&u.scheme()=="http"&&loopback)||!u.username().is_empty()||u.password().is_some()||u.query().is_some()||u.fragment().is_some()||u.path()!="/"||u.host().is_none(){return Err("server must be an HTTPS origin (loopback HTTP only in explicit pilot mode)".into())}
+        if Uuid::parse_str(&config.device_id).is_err()||!valid_text(&config.token,512)||config.token.len()<32||config.token.chars().any(char::is_whitespace){return Err("invalid device credentials".into())}
+        if !(15..=300).contains(&config.interval_seconds)||!(60..=86400).contains(&config.inventory_interval_seconds){return Err("poll interval 15–300s; inventory 60–86400s".into())}
+        let mut builder=Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(90)).redirect(reqwest::redirect::Policy::none());
+        if let Some(path)=&config.ca_certificate{let pem=std::fs::read(path)?;builder=builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?)}
+        let base=format!("{}/api/v1/agent/{}",config.server.trim_end_matches('/'),config.device_id);Ok(Self{config,client:builder.build()?,base})
+    }
+    async fn call<T:DeserializeOwned,B:Serialize+?Sized>(&self,method:Method,path:&str,body:Option<&B>)->Result<T,Error>{
+        let mut r=self.client.request(method,format!("{}{}",self.base,path)).bearer_auth(&self.config.token);if let Some(b)=body{r=r.json(b)};let resp=r.send().await?;let status=resp.status();if !status.is_success(){return Err(format!("server returned HTTP {status}").into())}Ok(resp.json().await?)
+    }
+    async fn send_inventory(&self)->Result<(),Error>{let snapshot=tokio::time::timeout(Duration::from_secs(600),inventory::collect()).await?;let count=snapshot.packages.len();let _:Value=self.call(Method::POST,"/inventory",Some(&snapshot)).await?;println!("Inventory sent: {count} installed records");Ok(())}
+    async fn finish(&self,lease:&Lease,outcome:Outcome,code:Option<i32>,message:&str)->Result<(),Error>{let r=JobResult{nonce:lease.nonce.clone(),outcome,exit_code:code,message:message.into()};let path=format!("/jobs/{}/result",lease.id);let mut last=None;for delay in [0,2,5,10]{if delay>0{sleep(Duration::from_secs(delay)).await}let response:Result<Value,Error>=self.call(Method::POST,&path,Some(&r)).await;match response{Ok(_)=>return Ok(()),Err(e)=>last=Some(e)}}Err(last.unwrap_or_else(||"result delivery failed".into()))}
+    async fn poll(&self)->Result<(),Error>{let job:Option<Lease>=self.call(Method::POST,"/poll",Some(&json!({}))).await?;if let Some(job)=job{if Uuid::parse_str(&job.id).is_err()||job.expires_at<now(){return Err("invalid or expired task lease".into())}match job.kind{JobKind::Scan=>match self.send_inventory().await{Ok(())=>self.finish(&job,Outcome::Scanned,None,"Inventory received by server").await?,Err(_)=>self.finish(&job,Outcome::Failed,None,"Inventory collection or delivery failed").await?},JobKind::RequestUpdate=>{println!("Обновление назначено. Для запуска сотрудником: isec-agent update --config <путь к конфигу>");self.finish(&job,Outcome::AwaitingUser,None,"Waiting for employee to launch local updater").await?}}}Ok(())}
+    async fn pending(&self)->Result<Value,Error>{self.call::<Value,Value>(Method::GET,"/pending",None).await}
+    async fn local_update(&self)->Result<(),Error>{
+        if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("local interactive terminal required".into())}
+        let updater=self.config.updater_path.as_deref().ok_or("updater_path not configured; install reviewed script first")?;let updater=trusted_updater(updater)?;
+        let pending=self.pending().await?;let id=pending.get("jobs").and_then(Value::as_array).and_then(|a|a.first()).and_then(|j|j.get("id")).and_then(Value::as_str).ok_or("no update requests awaiting local user")?;Uuid::parse_str(id)?;
+        println!("ISEC: назначено обновление. Сохраните работу. Подключитесь к корпоративному VPN или офисной сети. Сам скрипт запросит подтверждение режима и установки.");print!("Запустить локальный Центр обновления? [y/N]: ");io::stdout().flush()?;let mut answer=String::new();io::stdin().read_line(&mut answer)?;if !matches!(answer.trim(),"y"|"Y"|"да"|"Да"|"1"){println!("Установка не начата. Задание остаётся доступным.");return Ok(())}
+        // Claim only after local consent. Nothing from the API is used as an executable or argument.
+        let lease:Lease=self.call(Method::POST,&format!("/jobs/{id}/claim"),Some(&json!({}))).await?;if lease.id!=id||lease.kind!=JobKind::RequestUpdate{return Err("invalid update lease".into())}
+        let result=tokio::process::Command::new("/bin/bash").arg(&updater).env("PATH","/usr/bin:/bin:/usr/sbin:/sbin").env_remove("BASH_ENV").env_remove("ENV").stdin(std::process::Stdio::inherit()).stdout(std::process::Stdio::inherit()).stderr(std::process::Stdio::inherit()).status().await;
+        let code=result.ok().and_then(|s|s.code()).unwrap_or(-1);let (outcome,message)=match code{0=>(Outcome::Completed,"Updater completed; CVE remediation requires verification"),2|3=>(Outcome::Cancelled,"Local update cancelled or network declined"),4=>(Outcome::ManualReview,"Manual review or reboot required"),_=>(Outcome::Failed,"Local updater returned an error")};
+        let inventory_result=self.send_inventory().await;if inventory_result.is_err(){eprintln!("Inventory could not be uploaded after update; result will still be reported")};self.finish(&lease,outcome,Some(code),message).await?;println!("Результат попытки передан в Центр обновлений (код {code}).");Ok(())
+    }
+}
+#[cfg(unix)]fn trusted_updater(path:&str)->Result<PathBuf,Error>{let p=Path::new(path);if !p.is_absolute(){return Err("updater path must be absolute".into())}let canonical=p.canonicalize()?;if canonical!=p{return Err("updater path must be canonical, without symlinks".into())}let meta=std::fs::metadata(&canonical)?;if !meta.is_file()||meta.uid()!=0||meta.mode()&0o022!=0{return Err("updater must be root-owned and not group/world writable".into())}for dir in canonical.ancestors().skip(1){let m=std::fs::metadata(dir)?;if !m.is_dir()||m.uid()!=0||m.mode()&0o022!=0{return Err("updater directory is not trusted".into())}}Ok(canonical)}
+#[cfg(not(unix))]fn trusted_updater(_: &str)->Result<PathBuf,Error>{Err("unsupported platform".into())}
+fn read_config(path:&Path)->Result<AgentConfig,Error>{let metadata=std::fs::symlink_metadata(path)?;if !metadata.is_file(){return Err("config must be a regular file, not a symlink".into())}#[cfg(unix)]{if metadata.mode()&0o077!=0{return Err("config permissions must be 0600 or stricter".into())}}
+    if metadata.len()>16384{return Err("config is too large".into())}Ok(serde_json::from_slice(&std::fs::read(path)?)?)}
+fn unprivileged()->Result<(),Error>{if !cfg!(any(target_os="linux",target_os="macos")){return Err("only Linux and macOS are supported".into())}let id=if Path::new("/usr/bin/id").is_file(){"/usr/bin/id"}else{"/bin/id"};let r=std::process::Command::new(id).arg("-u").output()?;if !r.status.success()||String::from_utf8_lossy(&r.stdout).trim()=="0"{return Err("do not start the agent as root; run under the employee or a dedicated unprivileged account".into())}Ok(())}
+#[tokio::main]async fn main()->Result<(),Error>{
+    let mut args=std::env::args().skip(1);let command=args.next().unwrap_or_else(||"help".into());if command=="help"||command=="--help"{println!("isec-agent run|once|pending|update --config /path/to/agent.json\nThe background agent is read-only. update requires local consent.");return Ok(())}if !matches!(command.as_str(),"run"|"once"|"pending"|"update"){return Err("unknown command".into())}if args.next().as_deref()!=Some("--config"){return Err("--config is required".into())}let p=PathBuf::from(args.next().ok_or("config path is required")?);if args.next().is_some(){return Err("unexpected arguments".into())}unprivileged()?;let agent=Agent::new(read_config(&p)?)?;
+    match command.as_str(){"once"=>{agent.send_inventory().await?;agent.poll().await?},"pending"=>println!("{}",serde_json::to_string_pretty(&agent.pending().await?)?),"update"=>agent.local_update().await?,"run"=>{let mut last=0i64;loop{let t=now();if t.saturating_sub(last)>=agent.config.inventory_interval_seconds as i64{match agent.send_inventory().await{Ok(())=>last=t,Err(e)=>eprintln!("Inventory failed: {e}")}}if let Err(e)=agent.poll().await{eprintln!("Polling failed: {e}")}sleep(Duration::from_secs(agent.config.interval_seconds)).await}},_=>unreachable!()}Ok(())
+}
+#[cfg(test)]mod tests{use super::*;fn config(server:&str)->AgentConfig{AgentConfig{server:server.into(),device_id:Uuid::new_v4().to_string(),token:"a".repeat(64),interval_seconds:60,inventory_interval_seconds:3600,allow_local_http:false,updater_path:None,ca_certificate:None}}#[test]fn rejects_insecure_and_redirect_urls(){assert!(Agent::new(config("http://example.org")).is_err());assert!(Agent::new(config("https://example.org/other")).is_err());assert!(Agent::new(config("https://user@example.org")).is_err());assert!(Agent::new(config("https://example.org")).is_ok());let mut c=config("http://127.0.0.1:8080");c.allow_local_http=true;assert!(Agent::new(c).is_ok());}}

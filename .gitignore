@@ -1,9 +1,8 @@
-.build/
-dist/
-.DS_Store
-__pycache__/
-ISEC-webhook.conf
-webhook.conf
-*.p12
-*.mobileprovision
+/target/
+*.db
+*.db-wal
+*.db-shm
 .env
+agent.json
+*.local.json
+.DS_Store
