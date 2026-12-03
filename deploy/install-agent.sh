@@ -55,9 +55,14 @@ PY
     cfg_dir="$home/.config/isec-update"
     cfg="$cfg_dir/agent.json"
     as_user() { runuser -u "$employee" -- env HOME="$home" "$@"; }
+    # EXIT runs after Bash unwinds main() on some failures. Keep cleanup state
+    # in global variables so that temporary enrollment secrets are removed.
+    cleanup_tmp="$tmp"; cleanup_employee="$employee"; cleanup_home="$home"; cleanup_user_key=''
     cleanup() {
-        if [[ -n "${user_key:-}" ]]; then as_user rm -f -- "$user_key" || true; fi
-        rm -rf -- "$tmp"
+        if [[ -n "${cleanup_user_key:-}" ]]; then
+            runuser -u "$cleanup_employee" -- env HOME="$cleanup_home" rm -f -- "$cleanup_user_key" || true
+        fi
+        if [[ -n "${cleanup_tmp:-}" ]]; then rm -rf -- "$cleanup_tmp"; fi
     }
     trap cleanup EXIT
     as_user mkdir -p -- "$cfg_dir"
@@ -115,7 +120,9 @@ if pin.exists() and pin.read_text().strip()!=m["public_key"]:raise SystemExit("�
 (p/"digest").write_text(m["sha256"])
 PY
         openssl pkeyutl -verify -pubin -inkey "$tmp/pub.der" -keyform DER -rawin -in "$tmp/payload" -sigfile "$tmp/sig" >/dev/null || fail 'Подпись агента не прошла проверку.'
-        printf 'Доступная подписанная версия: %s\n' "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$tmp/manifest.json")"
+        local published_version
+        published_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$tmp/manifest.json")"
+        printf 'Доступная подписанная версия: %s\n' "$published_version"
         fetch "$server/install/binary/$(cat "$tmp/digest")" "$tmp/agent" || fail 'Не удалось скачать бинарник.'
         python3 - "$tmp" <<'PY'
 import hashlib,json,pathlib,sys
@@ -125,10 +132,14 @@ if b.stat().st_size!=m["size"] or hashlib.sha256(b.read_bytes()).hexdigest()!=m[
 PY
         # The verified first-use trust anchor stays root-owned, and is never replaced.
         if [[ ! -e "$pin" ]]; then install -o root -g root -m 644 "$tmp/key.pub" "$pin"; fi
-        if [[ -f "$agent" ]]; then cp -a -- "$agent" "$agent.previous"; fi
         install -o root -g root -m 755 "$tmp/agent" "$agent.new"
+        version="$(as_user "$agent.new" --version 2>/dev/null || true)"
+        if [[ "$version" != "$published_version" ]]; then
+            rm -f -- "$agent.new"
+            fail "Версия бинарника не соответствует подписанному манифесту."
+        fi
+        if [[ -f "$agent" ]]; then cp -a -- "$agent" "$agent.previous"; fi
         mv -fT -- "$agent.new" "$agent"
-        version="$(as_user "$agent" --version)"
         printf 'Установлена версия агента: %s\n' "$version"
     else
         printf 'Агент %s уже установлен; бинарник сохраняется.\n' "$version"
@@ -136,9 +147,10 @@ PY
     printf '[2/4] Регистрация устройства\n'
     if ! as_user test -e "$cfg"; then
         user_key="$(as_user mktemp "$cfg_dir/.enroll.XXXXXX")"
+        cleanup_user_key="$user_key"
         printf '%s\n' "$key" | as_user tee "$user_key" >/dev/null
         as_user "$agent" enroll --server "$server" --config "$cfg" --key-file "$user_key" --defer-inventory
-        as_user rm -f -- "$user_key"; user_key=''
+        as_user rm -f -- "$user_key"; user_key=''; cleanup_user_key=''
     else
         printf 'Существующая регистрация сохранена.\n'
     fi
