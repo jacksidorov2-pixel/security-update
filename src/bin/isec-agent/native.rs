@@ -1,0 +1,202 @@
+use super::*;
+use isec_update_center::patch::{self,Assignment,Claim,Report,Plan};
+use tokio::process::Command;
+use std::process::Stdio;
+
+#[derive(Clone,Copy)]enum LocalUi{Terminal,Desktop}
+fn desktop_available()->bool{
+    cfg!(target_os="linux")&&Path::new("/usr/bin/zenity").is_file()&&Path::new("/usr/bin/pkexec").is_file()
+        &&(std::env::var_os("DISPLAY").is_some()||std::env::var_os("WAYLAND_DISPLAY").is_some())
+}
+fn apt_args(plan:&Plan,simulate:bool)->Vec<String>{
+    let mut args=vec![
+        "--no-remove","--only-upgrade","--no-install-recommends",
+        "-o","APT::Get::AllowUnauthenticated=false",
+        "-o","Acquire::AllowInsecureRepositories=false",
+        "-o","Acquire::AllowDowngradeToInsecureRepositories=false",
+        "-o","APT::Get::allow-Downgrades=false",
+        "-o","APT::Get::allow-Change-Held-Packages=false",
+    ].into_iter().map(str::to_owned).collect::<Vec<_>>();
+    args.push(if simulate{"--simulate"}else{"--assume-yes"}.into());
+    args.extend(["install".into(),"--".into()]);
+    args.extend(plan.updates.iter().map(|u|format!("{}={}",u.name,u.target)));
+    args
+}
+fn display_plan(plan:&Plan)->String{
+    let mut text=format!("Одобрено обновлений: {}\n\n",plan.updates.len());
+    for u in &plan.updates{text.push_str(&format!("{}: {} → {}\n",u.name,u.installed,u.target));}
+    text.push_str("\nСохраните работу. После установки может потребоваться перезагрузка.\n\nПодтвердите, что подключены к корпоративному VPN или офисной сети. Для установки может потребоваться пароль администратора.");
+    text
+}
+async fn prompt(plan:&Plan,ui:LocalUi)->Result<Option<&'static str>,Error>{
+    let text=display_plan(plan);
+    match ui{
+        LocalUi::Terminal=>{
+            println!("{text}");print!("Подключены к VPN/офисной сети и согласны установить указанные пакеты? [да/нет]: ");io::stdout().flush()?;
+            let mut answer=String::new();io::stdin().read_line(&mut answer)?;
+            Ok(if matches!(answer.trim(),"да"|"Да"|"y"|"Y"|"yes"){None}else{Some("deferred")})
+        }
+        LocalUi::Desktop=>{
+            // A scrollable, plain-text plan and an explicit checkbox avoid
+            // truncating a large set of packages on smaller screens.
+            let mut file=tempfile::NamedTempFile::new()?;
+            file.write_all(text.as_bytes())?;file.as_file().sync_all()?;
+            let out=Command::new("/usr/bin/zenity").args(["--text-info","--title=ISEC · Обновления безопасности","--width=760","--height=580","--timeout=120","--checkbox=Я подключён к корпоративному VPN или офисной сети и согласен на установку","--ok-label=Установить","--cancel-label=Напомнить через 4 часа","--filename"]).arg(file.path()).stdin(Stdio::null()).kill_on_drop(true).output().await?;
+            match out.status.code(){
+                Some(0)=>Ok(None),Some(5)=>Ok(Some("ignored")),
+                Some(1) if !String::from_utf8_lossy(&out.stderr).to_lowercase().contains("cannot open display")=>Ok(Some("deferred")),
+                _=>Err("desktop dialog unavailable".into())
+            }
+        }
+    }
+}
+async fn inform(ui:LocalUi,text:&str){
+    println!("{text}");
+    if matches!(ui,LocalUi::Desktop){
+        let _=Command::new("/usr/bin/zenity").args(["--info","--title=ISEC · Результат обновления","--no-markup","--width=560","--timeout=45","--text",text]).stdin(Stdio::null()).kill_on_drop(true).output().await;
+    }
+}
+async fn simulate(plan:&Plan)->Result<(),Error>{
+    if !patch::valid_plan(plan){return Err("invalid approved plan".into())}
+    // Prevent any downgrade even if an old or manipulated candidate was supplied.
+    for u in &plan.updates{
+        let st=Command::new("/usr/bin/dpkg").args(["--compare-versions",&u.target,"gt",&u.installed]).status().await?;
+        if !st.success(){return Err("approved target is not a newer Debian version".into())}
+    }
+    let out=tokio::time::timeout(Duration::from_secs(120),Command::new("/usr/bin/apt-get").args(apt_args(plan,true)).env_clear().env("PATH","/usr/sbin:/usr/bin:/sbin:/bin").env("LC_ALL","C").env("LANG","C").stdin(Stdio::null()).kill_on_drop(true).output()).await??;
+    if !out.status.success()||!patch::simulation_matches(plan,&String::from_utf8_lossy(&out.stdout)){
+        return Err("APT simulation differs from the approved plan; dependencies, versions or package state changed".into())
+    }
+    Ok(())
+}
+const INSTALLED_AGENT:&str="/usr/local/bin/isec-agent";
+async fn install(plan:&Plan,ui:LocalUi)->Result<i32,Error>{
+    let binary=match ui{LocalUi::Terminal=>"/usr/bin/sudo",LocalUi::Desktop=>"/usr/bin/pkexec"};
+    if !Path::new(binary).is_file(){return Err("system elevation tool unavailable".into())}
+    // Execute only the root-owned, installed native helper, never an arbitrary
+    // service/user-controlled executable or shell command.
+    let path=Path::new(INSTALLED_AGENT);
+    for p in path.ancestors(){
+        let meta=std::fs::symlink_metadata(p)?;
+        if meta.uid()!=0||meta.mode()&0o022!=0||(if p==path{!meta.is_file()}else{!meta.is_dir()}){
+            return Err("installed native helper is not root-owned and protected".into())
+        }
+    }
+    let mut cmd=Command::new(binary);
+    cmd.arg(INSTALLED_AGENT).arg("apply-native-apt").arg(serde_json::to_string(plan)?);
+    if matches!(ui,LocalUi::Terminal){
+        cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    }else{
+        cmd.stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    }
+    let st=cmd.status().await?;
+    Ok(st.code().unwrap_or(-1))
+}
+/// Short-lived root entry point. No enrollment credentials, remote API,
+/// arbitrary commands or shell. Re-simulate after authentication.
+pub(super) async fn apply_native(mut args:impl Iterator<Item=String>)->Result<(),Error>{
+    if !cfg!(target_os="linux"){return Err("Ubuntu only".into())}
+    let id=Command::new("/usr/bin/id").arg("-u").output().await?;
+    if !id.status.success()||String::from_utf8_lossy(&id.stdout).trim()!="0"{return Err("native helper requires system elevation".into())}
+    let raw=args.next().ok_or("missing plan")?;
+    if raw.len()>80_000||args.next().is_some(){return Err("invalid plan arguments".into())}
+    let plan:Plan=serde_json::from_str(&raw)?;
+    if !patch::valid_plan(&plan)||inventory::identity().await.distro_id.as_deref()!=Some("ubuntu"){return Err("invalid plan or unsupported distribution".into())}
+    simulate(&plan).await?;
+    let status=Command::new("/usr/bin/apt-get").args(apt_args(&plan,false))
+        .env_clear().env("PATH","/usr/sbin:/usr/bin:/sbin:/bin").env("LC_ALL","C").env("HOME","/root")
+        .env("DEBIAN_FRONTEND","noninteractive").stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit()).status().await?;
+    if !status.success(){std::process::exit(status.code().unwrap_or(1))}
+    Ok(())
+}
+impl Agent{
+    pub(super) async fn patch_pending(&self)->Result<Option<Assignment>,Error>{
+        self.call::<Option<Assignment>,Value>(Method::GET,"/patches/pending",None).await
+    }
+    async fn patch_report(&self,id:&str,report:&Report)->Result<String,Error>{
+        let mut last=None;
+        for delay in [0,2,5,10,30]{
+            if delay>0{sleep(Duration::from_secs(delay)).await}
+            match self.call::<Value,Report>(Method::POST,&format!("/patches/{id}/report"),Some(report)).await{
+                Ok(v)=>return Ok(v["status"].as_str().unwrap_or("unknown").to_owned()),Err(e)=>last=Some(e)
+            }
+        }
+        Err(last.unwrap_or_else(||"patch report delivery failed".into()))
+    }
+    pub(super) async fn local_patch(&self,manual:bool)->Result<(),Error>{
+        if !cfg!(target_os="linux"){if manual{println!("Нативное обновление macOS будет добавлено позже.");}return Ok(())}
+        let ui=if manual{
+            if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("interactive terminal required".into())}
+            LocalUi::Terminal
+        }else{
+            if !desktop_available(){return Ok(())}
+            LocalUi::Desktop
+        };
+        let Some(assignment)=self.patch_pending().await?else{if manual{println!("Одобренных обновлений нет.");}return Ok(())};
+        if !manual&&assignment.next_reminder>now(){return Ok(())}
+        Uuid::parse_str(&assignment.id)?;
+        if !patch::valid_plan(&assignment.plan){return Err("invalid assignment from server".into())}
+        if let Some(choice)=prompt(&assignment.plan,ui).await?{
+            if assignment.next_reminder<=now(){
+                let _:Value=self.call(Method::POST,&format!("/patches/{}/defer",assignment.id),Some(&json!({"choice":choice}))).await?;
+            }
+            println!("Установка отложена. Повторное уведомление через 4 часа.");
+            return Ok(())
+        }
+        // Consent is explicit, never inferred from a timer or remote payload.
+        let lease:Claim=self.call(Method::POST,&format!("/patches/{}/claim",assignment.id),Some(&json!({"consent":true,"network_confirmed":true,"plan":assignment.plan}))).await?;
+        if lease.id!=assignment.id||lease.plan!=assignment.plan||!valid_text(&lease.nonce,128){return Err("invalid patch lease".into())}
+        let before=tokio::time::timeout(Duration::from_secs(600),inventory::collect()).await.ok();
+        let preflight=if before.as_ref().is_some_and(|i|patch::matches_inventory(&lease.plan,i)){
+            simulate(&lease.plan).await
+        }else{Err("installed versions or cached update candidates changed; re-scan and approve again".into())};
+        let (exit_code,message)=match preflight{
+            Err(e)=>(None,format!("Installation not started: {e}")),
+            Ok(())=>{
+                println!("Начинается установка одобренных обновлений…");
+                // A desktop progress indication, without exposing raw apt output.
+                let mut progress=if matches!(ui,LocalUi::Desktop){
+                    Command::new("/usr/bin/zenity").args(["--progress","--pulsate","--auto-close","--no-cancel","--title=ISEC · Установка","--text=Установка одобренных обновлений. Дождитесь завершения."]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn().ok()
+                }else{None};
+                let result=install(&lease.plan,ui).await;
+                if let Some(child)=progress.as_mut(){drop(child.stdin.take());let _=child.kill().await;}
+                match result{
+                    Ok(0)=>(Some(0),"APT finished; package versions verified separately".into()),
+                    Ok(code)=>(Some(code),format!("APT or native authentication returned exit code {code}")),
+                    Err(e)=>(None,format!("Installation could not start: {e}")),
+                }
+            }
+        };
+        let after=tokio::time::timeout(Duration::from_secs(600),inventory::collect()).await.ok();
+        let verified=after.as_ref().is_some_and(patch::inventory_verified);
+        if let Some(snapshot)=&after{
+            if let Err(e)=self.call::<Value,_>(Method::POST,"/inventory",Some(snapshot)).await{eprintln!("Post-install inventory delivery failed: {e}")}
+        }
+        let report=Report{nonce:lease.nonce,exit_code,message:message.chars().filter(|c|!c.is_control()).take(200).collect(),reboot_required:after.as_ref().and_then(|i|i.reboot_required),inventory_verified:verified,
+            packages:patch::results(&lease.plan,after.as_ref().filter(|_|verified))};
+        let done=report.packages.iter().filter(|p|p.after.as_ref()==Some(&p.target)).count();
+        let state=self.patch_report(&lease.id,&report).await?;
+        let text=format!("Обновление завершено.\nПодтверждена целевая версия: {done} из {}.\nСтатус: {}.\n{}\nРезультат передан в отдел ИБ.",lease.plan.updates.len(),
+            match state.as_str(){"succeeded"=>"Установлено","reboot_required"=>"Необходима перезагрузка","failed"=>"Ошибка",_=>"Требуется проверка"},
+            if report.reboot_required==Some(true){"Сохраните работу и перезагрузите устройство вручную."}else{""});
+        inform(ui,&text).await;Ok(())
+    }
+    pub(super) async fn refresh_indexes(&self)->Result<(),Error>{
+        if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("interactive terminal required".into())}
+        if inventory::identity().await.distro_id.as_deref()!=Some("ubuntu"){return Err("Ubuntu only in this pilot".into())}
+        print!("Подключены к корпоративному VPN или офисной сети? Обновить индексы APT (без установки ПО)? [да/нет]: ");io::stdout().flush()?;
+        let mut answer=String::new();io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim(),"да"|"Да"|"y"|"Y"|"yes"){return Ok(())}
+        let status=Command::new("/usr/bin/sudo").args(["/usr/bin/apt-get","-o","Acquire::AllowInsecureRepositories=false","update"]).status().await?;
+        if !status.success(){return Err("APT index refresh failed".into())}
+        self.send_inventory().await
+    }
+}
+#[cfg(test)]mod tests{
+    use super::*;
+    #[test]fn no_shell_arguments(){
+        let p=Plan{updates:vec![patch::Update{name:"git:amd64".into(),installed:"1".into(),target:"2".into()}]};
+        let a=apt_args(&p,false);
+        assert!(a.contains(&"--no-remove".to_owned()));assert!(a.contains(&"--only-upgrade".to_owned()));assert_eq!(a.last().unwrap(),"git:amd64=2");
+    }
+}

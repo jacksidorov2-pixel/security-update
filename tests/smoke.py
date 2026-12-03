@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end server test via a local temporary database. No real update commands."""
-import json, os, subprocess, tempfile, time, urllib.request, urllib.error, socket, uuid
+import json, os, subprocess, tempfile, time, urllib.request, urllib.error, socket, uuid, sqlite3
 from pathlib import Path
 ADMIN='a'*64
 INGEST='i'*64
@@ -8,7 +8,13 @@ with socket.socket() as sock:
     sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
 base=f'http://127.0.0.1:{port}'
 with tempfile.TemporaryDirectory() as work:
-    env=dict(os.environ, ISEC_ADMIN_TOKEN=ADMIN,ISEC_INGEST_TOKEN=INGEST,ISEC_LISTEN=f'127.0.0.1:{port}',ISEC_DB=str(Path(work)/'test.db'))
+    env=dict(os.environ, ISEC_ADMIN_TOKEN=ADMIN,ISEC_VULN_SYNC='0',ISEC_LISTEN=f'127.0.0.1:{port}',ISEC_DB=str(Path(work)/'test.db'))
+    # Offline fixture uses the same normalized local feed schema.
+    feed=sqlite3.connect(str(Path(work)/'test.db.ubuntu-osv.sqlite'))
+    feed.executescript("CREATE TABLE metadata(fetched_at INTEGER); CREATE TABLE entries(release TEXT,source TEXT,cve TEXT,priority TEXT,fixed TEXT,versions TEXT);")
+    feed.execute("INSERT INTO metadata VALUES(?)",(int(time.time()),))
+    feed.execute("INSERT INTO entries VALUES(?,?,?,?,?,?)",("24.04","git","CVE-2025-1234","high","2.0",json.dumps(["1.0"])))
+    feed.commit();feed.close()
     p=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL)
     def call(path,token=None,body=None,method=None,status=200):
         data=json.dumps(body).encode() if body is not None else None
@@ -79,21 +85,65 @@ with tempfile.TemporaryDirectory() as work:
         detail=call(ap+'/'+id,ADMIN);assert detail['inventory']['packages'][0]['version']=='2.0';assert detail['changes'][0]['details']['items'][0]['before']==['1.0']
         # Failure to read a source must never create a false removal.
         call(agent+'/inventory',key,dict(snap,packages=[],sources=[{'source':'apt','state':'unavailable','detail':'test failure'}]));assert len(call(ap+'/'+id,ADMIN)['changes'])==1
-        f={'device_id':id,'critical':3,'high':7,'vulnerable_software':2,'observed_at':int(time.time())};call('/api/v1/ingest/findings',ADMIN,f,status=401);call('/api/v1/ingest/findings',INGEST,f);call('/api/v1/ingest/findings',INGEST,dict(f,observed_at=f['observed_at']-1),status=409)
+        call('/api/v1/ingest/findings',INGEST,{},status=404)
         job=call(ap+'/'+id+'/jobs',ADMIN,{'kind':'scan'});call(ap+'/'+id+'/jobs',ADMIN,{'kind':'scan'},status=409);call(ap+'/'+id+'/jobs',ADMIN,{'kind':'scan','command':'whoami'},status=422)
         lease=call(agent+'/poll',key,{});assert lease['id']==job['id'];result=f"{agent}/jobs/{job['id']}/result"
         report={'nonce':lease['nonce'],'outcome':'scanned','exit_code':None,'message':'Inventory received'};call(result,key,dict(report,nonce='invalid'),status=409);call(result,key,report);assert call(result,key,report)['duplicate']
         assert call(agent+'/poll',key,{}) is None
-        job=call(ap+'/'+id+'/jobs',ADMIN,{'kind':'request_update'});jid=job['id'];lease=call(agent+'/poll',key,{});call(f'{agent}/jobs/{jid}/claim',key,{},status=409)
-        call(f'{agent}/jobs/{jid}/result',key,{'nonce':lease['nonce'],'outcome':'awaiting_user','exit_code':None,'message':'Local consent required'})
-        assert call(agent+'/pending',key)['jobs'][0]['id']==jid
-        run=call(f'{agent}/jobs/{jid}/claim',key,{});assert run['nonce']!=lease['nonce'];call(f'{agent}/jobs/{jid}/claim',key,{},status=409)
-        call(f'{ap}/{id}/jobs/{jid}/cancel',ADMIN,{},status=409)
-        call(f'{agent}/jobs/{jid}/result',key,{'nonce':run['nonce'],'outcome':'completed','exit_code':4,'message':'invalid'},status=409)
-        call(f'{agent}/jobs/{jid}/result',key,{'nonce':run['nonce'],'outcome':'manual_review','exit_code':4,'message':'Manual review required'})
-        assert next(j for j in call(ap+'/'+id,ADMIN)['jobs'] if j['id']==jid)['status']=='manual_review'
+        # Legacy script assignment and delivery cannot be used after migration.
+        call(ap+'/'+id+'/jobs',ADMIN,{'kind':'request_update'},status=409)
+        call(agent+'/jobs/'+str(uuid.uuid4())+'/updater',key,status=404)
+        # Native approval is available only for exact versions in a fresh supported snapshot.
+        snap.update(agent_version='0.4.0',distro_id='ubuntu',distro_version='24.04',native_apt=True,
+                    packages=[{'source':'apt','name':'git:amd64','version':'1.0','source_package':'git','source_version':'1.0'}],
+                    available=[{'source':'apt','name':'git:amd64','target':'2.0'}],
+                    sources=[{'source':'apt','state':'ok','detail':'verified'},{'source':'apt_updates','state':'cached','detail':'cached'}])
+        call(agent+'/inventory',key,snap)
+        d=call(ap+'/'+id,ADMIN);assert d['assessment']['high']==1 and d['assessment']['items'][0]['cve']=='CVE-2025-1234'
+        patch_path=ap+'/'+id+'/patches'
+        plan={'updates':[{'name':'git:amd64','installed':'1.0','target':'2.0'}]}
+        call(patch_path,key,plan,status=401)
+        call(patch_path,ADMIN,{'updates':[{'name':'git:amd64','installed':'1.0','target':'3.0'}]},status=409)
+        call(patch_path,ADMIN,{'updates':[{'name':'--bad:amd64','installed':'1.0','target':'2.0'}]},status=400)
+        call(patch_path,ADMIN,dict(plan,command='sudo bash'),status=422)
+        job=call(patch_path,ADMIN,plan);jid=job['id'];patch=agent+'/patches/'+jid
+        call(patch_path,ADMIN,plan,status=409)
+        assert call(agent+'/patches/pending',key)['id']==jid
+        call(agent+'/patches/pending',other,status=401)
+        call(patch+'/claim',key,{'plan':plan,'consent':False,'network_confirmed':True},status=400)
+        call(patch+'/claim',key,{'plan':plan,'consent':True,'network_confirmed':False},status=400)
+        pending=call(agent+'/patches/pending',key)
+        assert pending['reminders']==0 and pending['next_reminder']<=time.time()
+        deferred=call(patch+'/defer',key,{'choice':'deferred'})
+        assert int(time.time())+14395<=deferred['next_reminder']<=int(time.time())+14405
+        call(patch+'/defer',key,{'choice':'ignored'},status=409)
+        assert call(agent+'/patches/pending',key)['reminders']==1
+        db=sqlite3.connect(str(Path(work)/'test.db'));db.execute("UPDATE patch_assignments SET next_reminder=? WHERE id=?",(int(time.time())-1,jid));db.commit();db.close()
+        call(patch+'/defer',key,{'choice':'ignored'})
+        assert call(agent+'/patches/pending',key)['reminders']==2
+        # A deferred assignment can still be voluntarily installed before the next reminder.
+        lease=call(patch+'/claim',key,{'plan':plan,'consent':True,'network_confirmed':True})
+        assert call(agent+'/patches/pending',key) is None
+        call(patch+'/claim',key,{'plan':plan,'consent':True,'network_confirmed':True},status=409)
+        call(patch_path+'/'+jid+'/cancel',ADMIN,{},status=409)
+        report={'nonce':lease['nonce'],'exit_code':0,'message':'verified','inventory_verified':True,'reboot_required':True,'packages':[{'name':'git:amd64','before':'1.0','target':'2.0','after':'2.0'}]}
+        call(patch+'/report',key,dict(report,nonce='invalid'),status=409)
+        call(patch+'/report',key,dict(report,packages=[]),status=400)
+        snap['packages'][0].update(version='2.0',source_version='2.0');snap['available']=[]
+        call(agent+'/inventory',key,snap)
+        assert call(patch+'/report',key,report)['status']=='reboot_required'
+        assert call(patch+'/report',key,report)['duplicate']
+        d=call(ap+'/'+id,ADMIN);assert d['patches'][0]['report']['packages'][0]['after']=='2.0'
+        assert d['assessment']['total']==0
+        # Cancellation prevents installation; old approvals cannot be claimed.
+        snap['packages'][0].update(version='1.0',source_version='1.0');snap['available']=[{'source':'apt','name':'git:amd64','target':'2.0'}]
+        call(agent+'/inventory',key,snap)
+        cancel=call(patch_path,ADMIN,plan)['id']
+        call(patch_path+'/'+cancel+'/cancel',ADMIN,{})
+        call(agent+'/patches/'+cancel+'/claim',key,{'plan':plan,'consent':True,'network_confirmed':True},status=409)
+        assert call(agent+'/patches/pending',key) is None
         assert len(call('/api/v1/admin/audit',ADMIN)['events'])>=5
         call(ap+'/'+id+'/revoke',ADMIN,{});call(agent+'/poll',key,{},status=401);call(ap+'/'+id+'/jobs',ADMIN,{'kind':'scan'},status=404)
-        print('PASS: enrollment keys, automatic registration, approval, CLI configuration, portal, authorization boundaries, isolated device credentials, inventory deltas, findings, typed jobs, nonce/transition checks, local claim, audit and revocation')
+        print('PASS: enrollment keys, automatic registration, approval, CLI configuration, portal, authorization boundaries, isolated device credentials, inventory deltas, Ubuntu OSV, typed scan and native patch assignment, reminders, consent, exact reports, audit and revocation')
     finally:
         p.terminate();p.wait(timeout=10)

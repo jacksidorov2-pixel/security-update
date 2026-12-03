@@ -1,6 +1,7 @@
 //! Versioned protocol shared by the read-only agent and management server.
 pub mod inventory;
-pub mod updater;
+pub mod patch;
+pub mod vulnerability;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,7 +15,7 @@ pub fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_def
 pub enum Platform { Linux, Macos }
 impl Platform { pub fn as_str(self) -> &'static str { match self { Self::Linux=>"linux", Self::Macos=>"macos" } } }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Package { pub source: String, pub name: String, pub version: String }
+pub struct Package { pub source: String, pub name: String, pub version: String, #[serde(default)] pub source_package: Option<String>, #[serde(default)] pub source_version: Option<String> }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Available { pub source: String, pub name: String, pub target: String }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +26,9 @@ pub struct Inventory {
     pub hostname: String, pub os_version: String, pub arch: String,
     pub packages: Vec<Package>, pub available: Vec<Available>, pub sources: Vec<SourceStatus>,
     pub reboot_required: Option<bool>,
+    #[serde(default)] pub distro_id: Option<String>,
+    #[serde(default)] pub distro_version: Option<String>,
+    #[serde(default)] pub native_apt: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="snake_case")]
@@ -67,8 +71,9 @@ fn default_inventory_interval()->u64{3600}
 pub fn valid_text(s:&str, max:usize)->bool { !s.is_empty() && s.len()<=max && !s.chars().any(char::is_control) }
 pub fn valid_inventory(i:&Inventory)->bool {
     i.protocol==PROTOCOL && valid_text(&i.hostname,253) && valid_text(&i.os_version,200) && valid_text(&i.arch,32) && valid_text(&i.agent_version,40)
+        && i.distro_id.as_ref().is_none_or(|s|valid_text(s,40)) && i.distro_version.as_ref().is_none_or(|s|valid_text(s,40))
         && i.packages.len()<=MAX_PACKAGES && i.available.len()<=MAX_PACKAGES && i.sources.len()<=40
-        && i.packages.iter().all(|p|valid_text(&p.source,32)&&valid_text(&p.name,300)&&valid_text(&p.version,300))
+        && i.packages.iter().all(|p|valid_text(&p.source,32)&&valid_text(&p.name,300)&&valid_text(&p.version,300)&&p.source_package.as_ref().is_none_or(|v|valid_text(v,300))&&p.source_version.as_ref().is_none_or(|v|valid_text(v,300)))
         && i.available.iter().all(|p|valid_text(&p.source,32)&&valid_text(&p.name,300)&&valid_text(&p.target,300))
         && i.sources.iter().all(|s|valid_text(&s.source,32)&&matches!(s.state.as_str(),"ok"|"unavailable"|"cached"|"not_supported")&&valid_text(&s.detail,300))
 }

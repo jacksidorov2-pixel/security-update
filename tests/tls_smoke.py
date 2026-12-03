@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory() as work:
     local, external = available_port(), available_port()
     while external == local:
         external = available_port()
-    env = dict(os.environ, ISEC_ADMIN_TOKEN=ADMIN, ISEC_INGEST_TOKEN=INGEST,
+    env = dict(os.environ, ISEC_ADMIN_TOKEN=ADMIN, ISEC_VULN_SYNC='0',
                ISEC_LISTEN=f'127.0.0.1:{local}', ISEC_DB=str(root/'test.db'),
                ISEC_HTTPS_LISTEN=f'127.0.0.1:{external}',
                ISEC_TLS_CERT=str(cert), ISEC_TLS_KEY=str(key))
@@ -83,9 +83,9 @@ with tempfile.TemporaryDirectory() as work:
                 time.sleep(.1)
         else:
             raise AssertionError(f'TLS listener did not start: {last_error}')
-        assert b'0.3.0' in call(http, '/')
+        assert b'0.4.0' in call(http, '/')
         for path in ['/', '/app.js', '/style.css', '/api/v1/admin/devices',
-                     '/api/v1/admin/enrollment-keys', '/api/v1/admin/audit']:
+                     '/api/v1/admin/enrollment-keys', '/api/v1/admin/audit', '/api/v1/admin/devices/test/patches']:
             tls(path, token=ADMIN, status=404)
         tls('/api/v1/admin/enrollment-keys', token=ADMIN, body={}, status=404)
         tls('/api/v1/ingest/findings', token=INGEST, body={}, status=404)
@@ -122,6 +122,7 @@ with tempfile.TemporaryDirectory() as work:
             call(http, '/api/v1/admin/devices/'+device['device_id']+'/approve', ADMIN, {})
             assert tls(ap+'/status',token=device['token'])['approval']=='approved'
             tls(ap+'/poll', token=device['token'], body={})
+            assert tls(ap+'/patches/pending',token=device['token']) is None
         print('PASS: native HTTPS, strict certificate validation, no plaintext, isolated admin routes, TLS agent registration')
     finally:
         p.terminate()

@@ -1,5 +1,5 @@
 use axum::{Router, Json, extract::{State,Path,DefaultBodyLimit}, http::{HeaderMap,StatusCode,header,HeaderValue,Request}, middleware::{self,Next}, response::{IntoResponse,Response,Html}, routing::{get,post}};
-use isec_update_center::{Inventory,Platform,JobKind,NewJob,Lease,JobResult,Outcome,now,valid_text,valid_inventory,EnrollmentRequest,updater::{UpdaterBundle,MAX_BUNDLE_BYTES}};
+use isec_update_center::{Inventory,Platform,JobKind,NewJob,Lease,JobResult,Outcome,now,valid_text,valid_inventory,EnrollmentRequest,vulnerability};
 use rusqlite::{Connection,params,OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json,Value};
@@ -7,8 +7,9 @@ use sha2::{Sha256,Digest};
 use subtle::ConstantTimeEq;
 use std::{sync::{Arc,Mutex,MutexGuard},collections::{BTreeMap,BTreeSet},net::SocketAddr};
 use uuid::Uuid;
+#[path="isec-server/patch_api.rs"] mod patch_api;
 
-#[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],ingest:Option<[u8;32]>,updater:Option<Arc<UpdaterBundle>>}
+#[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf}
 #[derive(Debug)]struct ApiError(StatusCode,&'static str);
 type Api<T=Value>=Result<Json<T>,ApiError>;
 impl IntoResponse for ApiError{fn into_response(self)->Response{(self.0,Json(json!({"error":self.1}))).into_response()}}
@@ -22,7 +23,6 @@ fn random_token()->String{format!("{}{}",Uuid::new_v4().simple(),Uuid::new_v4().
 fn db(s:&App)->Result<MutexGuard<'_,Connection>,ApiError>{s.db.lock().map_err(|_|ApiError(StatusCode::INTERNAL_SERVER_ERROR,"database unavailable"))}
 fn bearer(h:&HeaderMap)->Result<&str,ApiError>{h.get(header::AUTHORIZATION).and_then(|v|v.to_str().ok()).and_then(|v|v.strip_prefix("Bearer ")).filter(|v|v.len()>=32&&v.len()<=512).ok_or_else(denied)}
 fn admin(s:&App,h:&HeaderMap)->Result<(),ApiError>{if bool::from(digest(bearer(h)?).ct_eq(&s.admin)){Ok(())}else{Err(denied())}}
-fn ingest(s:&App,h:&HeaderMap)->Result<(),ApiError>{if let Some(token)=s.ingest{if bool::from(digest(bearer(h)?).ct_eq(&token)){return Ok(())}}Err(denied())}
 fn device_auth_any(c:&Connection,id:&str,h:&HeaderMap)->Result<(String,String),ApiError>{
     if Uuid::parse_str(id).is_err(){return Err(denied())}
     let t=digest(bearer(h)?);
@@ -42,14 +42,14 @@ CREATE TABLE IF NOT EXISTS enrollments(device_id TEXT PRIMARY KEY REFERENCES dev
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,device_id TEXT NOT NULL REFERENCES devices(id),kind TEXT NOT NULL,status TEXT NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,lease_until INTEGER,nonce TEXT,message TEXT NOT NULL DEFAULT '',exit_code INTEGER);
 CREATE INDEX IF NOT EXISTS jobs_device_status ON jobs(device_id,status,created_at);
 CREATE TABLE IF NOT EXISTS changes(id INTEGER PRIMARY KEY,device_id TEXT NOT NULL REFERENCES devices(id),ts INTEGER NOT NULL,details TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,ts INTEGER NOT NULL,actor TEXT NOT NULL,action TEXT NOT NULL,device_id TEXT NOT NULL,detail TEXT NOT NULL);")}
-fn expire(c:&Connection)->Result<(),ApiError>{let t=now();c.execute("UPDATE jobs SET status='manual_review',message='Lease expired during local update; verify the device before another attempt',updated_at=?1 WHERE status='running' AND lease_until<?1",[t])?;c.execute("UPDATE jobs SET status='expired',message='Task expired',updated_at=?1 WHERE status IN ('queued','leased','awaiting_user') AND expires_at<?1",[t])?;c.execute("UPDATE jobs SET status='queued',nonce=NULL,lease_until=NULL,updated_at=?1 WHERE status='leased' AND lease_until<?1 AND expires_at>=?1",[t])?;Ok(())}
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,ts INTEGER NOT NULL,actor TEXT NOT NULL,action TEXT NOT NULL,device_id TEXT NOT NULL,detail TEXT NOT NULL);")?;patch_api::initialize(c)}
+fn expire(c:&Connection)->Result<(),ApiError>{patch_api::expire(c)?;let t=now();c.execute("UPDATE jobs SET status='manual_review',message='Lease expired during local update; verify the device before another attempt',updated_at=?1 WHERE status='running' AND lease_until<?1",[t])?;c.execute("UPDATE jobs SET status='expired',message='Task expired',updated_at=?1 WHERE status IN ('queued','leased','awaiting_user') AND expires_at<?1",[t])?;c.execute("UPDATE jobs SET status='queued',nonce=NULL,lease_until=NULL,updated_at=?1 WHERE status='leased' AND lease_until<?1 AND expires_at>=?1",[t])?;Ok(())}
 fn parse_value(t:Option<String>)->Value{t.and_then(|v|serde_json::from_str(&v).ok()).unwrap_or(Value::Null)}
 fn device_row(r:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
-    let last_seen:Option<i64>=r.get(4)?;let inventory=parse_value(r.get(6)?);let findings=parse_value(r.get(7)?);let revoked=r.get::<_,i64>(8)?!=0;
+    let last_seen:Option<i64>=r.get(4)?;let inventory=parse_value(r.get(6)?);let revoked=r.get::<_,i64>(8)?!=0;
     let approval:String=r.get(9)?;let enrollment=parse_value(r.get(10)?);
     let package_count=inventory.get("packages").and_then(Value::as_array).map(Vec::len);let available=inventory.get("available").and_then(Value::as_array).map(Vec::len);
-    Ok(json!({"id":r.get::<_,String>(0)?,"label":r.get::<_,String>(1)?,"platform":r.get::<_,String>(2)?,"created_at":r.get::<_,i64>(3)?,"last_seen":last_seen,"inventory_at":r.get::<_,Option<i64>>(5)?,"revoked":revoked,"online":!revoked&&last_seen.is_some_and(|x|now().saturating_sub(x)<=360),"approval":approval,"enrollment":enrollment,"hostname":inventory.get("hostname").or_else(||enrollment.get("hostname")),"os_version":inventory.get("os_version").or_else(||enrollment.get("os_version")),"agent_version":inventory.get("agent_version").or_else(||enrollment.get("agent_version")),"package_count":package_count,"available_count":available,"reboot_required":inventory.get("reboot_required"),"findings":findings}))
+    Ok(json!({"id":r.get::<_,String>(0)?,"label":r.get::<_,String>(1)?,"platform":r.get::<_,String>(2)?,"created_at":r.get::<_,i64>(3)?,"last_seen":last_seen,"inventory_at":r.get::<_,Option<i64>>(5)?,"revoked":revoked,"online":!revoked&&last_seen.is_some_and(|x|now().saturating_sub(x)<=360),"approval":approval,"enrollment":enrollment,"hostname":inventory.get("hostname").or_else(||enrollment.get("hostname")),"os_version":inventory.get("os_version").or_else(||enrollment.get("os_version")),"agent_version":inventory.get("agent_version").or_else(||enrollment.get("agent_version")),"package_count":package_count,"available_count":available,"reboot_required":inventory.get("reboot_required")}))
 }
 const DEVICE_COLS:&str="id,label,platform,created_at,last_seen,inventory_at,inventory_json,findings_json,revoked,COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved'),(SELECT metadata_json FROM enrollments WHERE device_id=devices.id)";
 fn job_row(r:&rusqlite::Row<'_>)->rusqlite::Result<Value>{Ok(json!({"id":r.get::<_,String>(0)?,"device_id":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"created_at":r.get::<_,i64>(4)?,"expires_at":r.get::<_,i64>(5)?,"updated_at":r.get::<_,i64>(6)?,"message":r.get::<_,String>(7)?,"exit_code":r.get::<_,Option<i32>>(8)?}))}
@@ -77,13 +77,13 @@ async fn revoke_enrollment_key(State(s):State<App>,h:HeaderMap,Path(id):Path<Str
 }
 async fn enroll(State(s):State<App>,h:HeaderMap,Json(r):Json<EnrollmentRequest>)->Api{
     let key=digest(bearer(&h)?);let token=digest(&r.token);
-    if Uuid::parse_str(&r.device_id).is_err()||r.token.len()!=64||!r.token.bytes().all(|b|b.is_ascii_hexdigit())||token==key||token==s.admin||s.ingest==Some(token)||
+    if Uuid::parse_str(&r.device_id).is_err()||r.token.len()!=64||!r.token.bytes().all(|b|b.is_ascii_hexdigit())||token==key||token==s.admin||
         !valid_text(&r.hostname,253)||!valid_text(&r.os_version,200)||!valid_text(&r.arch,32)||!valid_text(&r.agent_version,40)||
         r.username.as_ref().is_some_and(|x|!valid_text(x,160))||r.hardware_uuid.as_ref().is_some_and(|x|Uuid::parse_str(x).is_err()){return Err(bad("invalid enrollment request"))}
     let mut c=db(&s)?;let tx=c.transaction()?;
     let existing:Option<(Vec<u8>,i64,Option<String>)>=tx.query_row("SELECT token_hash,revoked,(SELECT state FROM enrollments WHERE device_id=devices.id) FROM devices WHERE id=?1",[&r.device_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
     if let Some((hash,revoked,state))=existing{
-        if revoked==0&&bool::from(token.as_slice().ct_eq(hash.as_slice())){if let Some(state)=state{return Ok(Json(json!({"device_id":r.device_id,"approval":state,"updater_public_key":s.updater.as_ref().map(|b|&b.public_key)})))}}
+        if revoked==0&&bool::from(token.as_slice().ct_eq(hash.as_slice())){if let Some(state)=state{return Ok(Json(json!({"device_id":r.device_id,"approval":state})))}}
         return Err(conflict("device identity already exists"))
     }
     let k:Option<(String,bool)>=tx.query_row("SELECT id,auto_approve FROM enrollment_keys WHERE token_hash=?1 AND revoked=0 AND expires_at>?2 AND uses<max_uses",params![key.as_slice(),now()],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
@@ -95,7 +95,7 @@ async fn enroll(State(s):State<App>,h:HeaderMap,Json(r):Json<EnrollmentRequest>)
     tx.execute("INSERT INTO devices(id,label,platform,token_hash,created_at,last_seen) VALUES(?1,?2,?3,?4,?5,?5)",params![r.device_id,r.hostname,r.platform.as_str(),token.as_slice(),now()])?;
     tx.execute("INSERT INTO enrollments(device_id,key_id,state,metadata_json) VALUES(?1,?2,?3,?4)",params![r.device_id,key_id,state,meta.to_string()])?;
     tx.execute("UPDATE enrollment_keys SET uses=uses+1 WHERE id=?1",[&key_id])?;
-    audit(&tx,"agent","device.auto_enroll",&r.device_id,state)?;tx.commit()?;Ok(Json(json!({"device_id":r.device_id,"approval":state,"updater_public_key":s.updater.as_ref().map(|b|&b.public_key)})))
+    audit(&tx,"agent","device.auto_enroll",&r.device_id,state)?;tx.commit()?;Ok(Json(json!({"device_id":r.device_id,"approval":state})))
 }
 async fn approve(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api{
     admin(&s,&h)?;let mut c=db(&s)?;let tx=c.transaction()?;
@@ -106,10 +106,10 @@ async fn agent_status(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Ap
     let c=db(&s)?;let (_,state)=device_auth_any(&c,&id,&h)?;c.execute("UPDATE devices SET last_seen=?2 WHERE id=?1",params![id,now()])?;Ok(Json(json!({"approval":state})))
 }
 async fn create_device(State(s):State<App>,h:HeaderMap,Json(input):Json<NewDevice>)->Api{admin(&s,&h)?;if !valid_text(input.label.trim(),160){return Err(bad("invalid label"))}let mut c=db(&s)?;let tx=c.transaction()?;let id=Uuid::new_v4().to_string();let token=random_token();tx.execute("INSERT INTO devices(id,label,platform,token_hash,created_at) VALUES(?1,?2,?3,?4,?5)",params![id,input.label.trim(),input.platform.as_str(),digest(&token).as_slice(),now()])?;audit(&tx,"admin","device.enroll",&id,"Individual device credentials issued")?;tx.commit()?;Ok(Json(json!({"device_id":id,"token":token,"platform":input.platform}))) }
-async fn list_devices(State(s):State<App>,h:HeaderMap)->Api{admin(&s,&h)?;let c=db(&s)?;expire(&c)?;let mut q=c.prepare(&format!("SELECT {DEVICE_COLS} FROM devices ORDER BY revoked,label LIMIT 2000"))?;let rows=q.query_map([],device_row)?.collect::<Result<Vec<_>,_>>()?;let pending:i64=c.query_row("SELECT count(*) FROM jobs WHERE status IN ('queued','leased','awaiting_user','running')",[],|r|r.get(0))?;Ok(Json(json!({"devices":rows,"pending_jobs":pending,"server_time":now()}))) }
-async fn device_detail(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api{admin(&s,&h)?;let c=db(&s)?;expire(&c)?;let d=c.query_row(&format!("SELECT {DEVICE_COLS} FROM devices WHERE id=?1"),[&id],device_row).optional()?.ok_or_else(missing)?;let inv:Option<String>=c.query_row("SELECT inventory_json FROM devices WHERE id=?1",[&id],|r|r.get(0))?;let mut q=c.prepare(&format!("SELECT {JOB_COLS} FROM jobs WHERE device_id=?1 ORDER BY created_at DESC LIMIT 100"))?;let jobs=q.query_map([&id],job_row)?.collect::<Result<Vec<_>,_>>()?;let mut q=c.prepare("SELECT ts,details FROM changes WHERE device_id=?1 ORDER BY id DESC LIMIT 30")?;let changes=q.query_map([&id],|r|Ok(json!({"ts":r.get::<_,i64>(0)?,"details":parse_value(Some(r.get(1)?))})))?.collect::<Result<Vec<_>,_>>()?;Ok(Json(json!({"device":d,"inventory":parse_value(inv),"jobs":jobs,"changes":changes}))) }
-async fn revoke(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api{admin(&s,&h)?;let mut c=db(&s)?;let tx=c.transaction()?;if tx.execute("UPDATE devices SET revoked=1 WHERE id=?1",[&id])?==0{return Err(missing())}tx.execute("UPDATE jobs SET status='cancelled',message='Device revoked',updated_at=?2 WHERE device_id=?1 AND status IN ('queued','leased','awaiting_user')",params![id,now()])?;audit(&tx,"admin","device.revoke",&id,"Credentials revoked; running local work is not interrupted")?;tx.commit()?;Ok(Json(json!({"ok":true}))) }
-async fn create_job(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(j):Json<NewJob>)->Api{admin(&s,&h)?;let mut c=db(&s)?;let tx=c.transaction()?;expire(&tx)?;let active:Option<i64>=tx.query_row("SELECT revoked FROM devices WHERE id=?1",[&id],|r|r.get(0)).optional()?;if active!=Some(0){return Err(missing())}let approval:String=tx.query_row("SELECT COALESCE((SELECT state FROM enrollments WHERE device_id=?1),'approved')",[&id],|r|r.get(0))?;if approval!="approved"{return Err(conflict("device awaiting approval"))}let n:i64=tx.query_row("SELECT count(*) FROM jobs WHERE device_id=?1 AND kind=?2 AND status IN ('queued','leased','awaiting_user','running')",params![id,j.kind.as_str()],|r|r.get(0))?;if n>0{return Err(conflict("active task of this kind already exists"))}if j.kind==JobKind::RequestUpdate{let n:i64=tx.query_row("SELECT count(*) FROM jobs WHERE device_id=?1 AND kind='request_update' AND status='manual_review' AND message LIKE 'Lease expired%'",[&id],|r|r.get(0))?;if n>0{return Err(conflict("unresolved expired local update; review and close it first"))}}
+async fn list_devices(State(s):State<App>,h:HeaderMap)->Api{admin(&s,&h)?;let c=db(&s)?;expire(&c)?;let mut q=c.prepare(&format!("SELECT {DEVICE_COLS} FROM devices ORDER BY revoked,label LIMIT 2000"))?;let rows=q.query_map([],device_row)?.collect::<Result<Vec<_>,_>>()?;let pending:i64=c.query_row("SELECT (SELECT count(*) FROM jobs WHERE status IN ('queued','leased','awaiting_user','running'))+(SELECT count(*) FROM patch_assignments WHERE status IN ('awaiting_user','running'))",[],|r|r.get(0))?;Ok(Json(json!({"devices":rows,"pending_jobs":pending,"server_time":now()}))) }
+async fn device_detail(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api{admin(&s,&h)?;let (d,inv,jobs,changes,patches)={let c=db(&s)?;expire(&c)?;let d=c.query_row(&format!("SELECT {DEVICE_COLS} FROM devices WHERE id=?1"),[&id],device_row).optional()?.ok_or_else(missing)?;let inv:Option<String>=c.query_row("SELECT inventory_json FROM devices WHERE id=?1",[&id],|r|r.get(0))?;let mut q=c.prepare(&format!("SELECT {JOB_COLS} FROM jobs WHERE device_id=?1 ORDER BY created_at DESC LIMIT 100"))?;let jobs=q.query_map([&id],job_row)?.collect::<Result<Vec<_>,_>>()?;let mut q=c.prepare("SELECT ts,details FROM changes WHERE device_id=?1 ORDER BY id DESC LIMIT 30")?;let changes=q.query_map([&id],|r|Ok(json!({"ts":r.get::<_,i64>(0)?,"details":parse_value(Some(r.get(1)?))})))?.collect::<Result<Vec<_>,_>>()?;let patches=patch_api::list(&c,&id)?;(d,inv,jobs,changes,patches)};let inventory=inv.as_ref().and_then(|v|serde_json::from_str::<Inventory>(v).ok());let cache=s.vulnerability_cache.clone();let assessment=tokio::task::spawn_blocking(move||vulnerability::assess(&cache,inventory.as_ref())).await.unwrap_or_else(|_|json!({"status":"feed_unavailable","items":[]}));Ok(Json(json!({"device":d,"inventory":parse_value(inv),"jobs":jobs,"changes":changes,"patches":patches,"assessment":assessment}))) }
+async fn revoke(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api{admin(&s,&h)?;let mut c=db(&s)?;let tx=c.transaction()?;if tx.execute("UPDATE devices SET revoked=1 WHERE id=?1",[&id])?==0{return Err(missing())}tx.execute("UPDATE jobs SET status='cancelled',message='Device revoked',updated_at=?2 WHERE device_id=?1 AND status IN ('queued','leased','awaiting_user')",params![id,now()])?;patch_api::cancel_device(&tx,&id)?;audit(&tx,"admin","device.revoke",&id,"Credentials revoked; running local work is not interrupted")?;tx.commit()?;Ok(Json(json!({"ok":true}))) }
+async fn create_job(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(j):Json<NewJob>)->Api{admin(&s,&h)?;if j.kind!=JobKind::Scan{return Err(conflict("legacy updater retired; approve exact package versions instead"))}let mut c=db(&s)?;let tx=c.transaction()?;expire(&tx)?;let active:Option<i64>=tx.query_row("SELECT revoked FROM devices WHERE id=?1",[&id],|r|r.get(0)).optional()?;if active!=Some(0){return Err(missing())}let approval:String=tx.query_row("SELECT COALESCE((SELECT state FROM enrollments WHERE device_id=?1),'approved')",[&id],|r|r.get(0))?;if approval!="approved"{return Err(conflict("device awaiting approval"))}let n:i64=tx.query_row("SELECT count(*) FROM jobs WHERE device_id=?1 AND kind=?2 AND status IN ('queued','leased','awaiting_user','running')",params![id,j.kind.as_str()],|r|r.get(0))?;if n>0{return Err(conflict("active task of this kind already exists"))}if j.kind==JobKind::RequestUpdate{let n:i64=tx.query_row("SELECT count(*) FROM jobs WHERE device_id=?1 AND kind='request_update' AND status='manual_review' AND message LIKE 'Lease expired%'",[&id],|r|r.get(0))?;if n>0{return Err(conflict("unresolved expired local update; review and close it first"))}}
 let job=Uuid::new_v4().to_string();let t=now();let ttl=if j.kind==JobKind::Scan{3600}else{7*86400};tx.execute("INSERT INTO jobs(id,device_id,kind,status,created_at,expires_at,updated_at) VALUES(?1,?2,?3,'queued',?4,?5,?4)",params![job,id,j.kind.as_str(),t,t+ttl])?;audit(&tx,"admin","job.create",&id,j.kind.as_str())?;tx.commit()?;Ok(Json(json!({"id":job,"status":"queued"}))) }
 async fn cancel_job(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>)->Api{admin(&s,&h)?;let mut c=db(&s)?;let tx=c.transaction()?;expire(&tx)?;if tx.execute("UPDATE jobs SET status='cancelled',updated_at=?3,message='Closed by operator' WHERE id=?2 AND device_id=?1 AND (status IN ('queued','leased','awaiting_user') OR (status='manual_review' AND message LIKE 'Lease expired%'))",params![id,job,now()])?==0{return Err(conflict("job cannot be cancelled"))}audit(&tx,"admin","job.cancel",&id,&job)?;tx.commit()?;Ok(Json(json!({"ok":true}))) }
 fn inventory_delta(old:&Inventory,new:&Inventory)->Value{
@@ -124,47 +124,26 @@ async fn submit_inventory(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,
     let old:Option<String>=tx.query_row("SELECT inventory_json FROM devices WHERE id=?1",[&id],|r|r.get(0))?;if let Some(old)=old.and_then(|x|serde_json::from_str::<Inventory>(&x).ok()){let delta=inventory_delta(&old,&i);if delta.get("total").and_then(Value::as_u64).unwrap_or(0)>0{tx.execute("INSERT INTO changes(device_id,ts,details) VALUES(?1,?2,?3)",params![id,now(),delta.to_string()])?;tx.execute("DELETE FROM changes WHERE device_id=?1 AND id NOT IN (SELECT id FROM changes WHERE device_id=?1 ORDER BY id DESC LIMIT 100)",[&id])?;}}
     let serialized=serde_json::to_string(&i).map_err(|_|bad("invalid inventory"))?;tx.execute("UPDATE devices SET last_seen=?2,inventory_at=?2,inventory_json=?3 WHERE id=?1",params![id,now(),serialized])?;tx.commit()?;Ok(Json(json!({"ok":true,"server_time":now()})))
 }
-async fn poll(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api<Option<Lease>>{let mut c=db(&s)?;let tx=c.transaction()?;device_auth(&tx,&id,&h)?;expire(&tx)?;tx.execute("UPDATE devices SET last_seen=?2 WHERE id=?1",params![id,now()])?;let row:Option<(String,String,i64)>=tx.query_row("SELECT id,kind,expires_at FROM jobs WHERE device_id=?1 AND status='queued' ORDER BY created_at,id LIMIT 1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;let lease=if let Some((job,kind,expires))=row{let nonce=random_token();let until=(now()+900).min(expires);tx.execute("UPDATE jobs SET status='leased',nonce=?2,lease_until=?3,updated_at=?4 WHERE id=?1",params![job,nonce,until,now()])?;Some(Lease{id:job,kind:if kind=="scan"{JobKind::Scan}else{JobKind::RequestUpdate},nonce,expires_at:until})}else{None};tx.commit()?;Ok(Json(lease)) }
-async fn pending(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api{let c=db(&s)?;device_auth(&c,&id,&h)?;expire(&c)?;let mut q=c.prepare(&format!("SELECT {JOB_COLS} FROM jobs WHERE device_id=?1 AND status='awaiting_user' ORDER BY created_at LIMIT 20"))?;let jobs=q.query_map([&id],job_row)?.collect::<Result<Vec<_>,_>>()?;Ok(Json(json!({"jobs":jobs}))) }
-async fn claim(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>)->Api<Lease>{let mut c=db(&s)?;let tx=c.transaction()?;device_auth(&tx,&id,&h)?;expire(&tx)?;let running:i64=tx.query_row("SELECT count(*) FROM jobs WHERE device_id=?1 AND (status='running' OR (status='manual_review' AND message LIKE 'Lease expired%'))",[&id],|r|r.get(0))?;if running>0{return Err(conflict("another local update is running or unresolved"))}let nonce=random_token();let until=now()+24*3600;if tx.execute("UPDATE jobs SET status='running',nonce=?3,lease_until=?4,updated_at=?5,message='Local user claimed task' WHERE device_id=?1 AND id=?2 AND kind='request_update' AND status='awaiting_user'",params![id,job,nonce,until,now()])?==0{return Err(conflict("task is not awaiting local user"))}audit(&tx,"agent","update.claim",&id,&job)?;tx.commit()?;Ok(Json(Lease{id:job,kind:JobKind::RequestUpdate,nonce,expires_at:until})) }
+async fn poll(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api<Option<Lease>>{let mut c=db(&s)?;let tx=c.transaction()?;device_auth(&tx,&id,&h)?;expire(&tx)?;tx.execute("UPDATE devices SET last_seen=?2 WHERE id=?1",params![id,now()])?;let row:Option<(String,String,i64)>=tx.query_row("SELECT id,kind,expires_at FROM jobs WHERE device_id=?1 AND kind='scan' AND status='queued' ORDER BY created_at,id LIMIT 1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;let lease=if let Some((job,kind,expires))=row{let nonce=random_token();let until=(now()+900).min(expires);tx.execute("UPDATE jobs SET status='leased',nonce=?2,lease_until=?3,updated_at=?4 WHERE id=?1",params![job,nonce,until,now()])?;Some(Lease{id:job,kind:if kind=="scan"{JobKind::Scan}else{JobKind::RequestUpdate},nonce,expires_at:until})}else{None};tx.commit()?;Ok(Json(lease)) }
 async fn result(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>,Json(r):Json<JobResult>)->Api{
     if !valid_text(&r.message,500)||!valid_text(&r.nonce,128){return Err(bad("invalid result"))}let mut c=db(&s)?;let tx=c.transaction()?;device_auth(&tx,&id,&h)?;expire(&tx)?;let row:Option<(String,String,Option<String>,String,Option<i32>)>=tx.query_row("SELECT kind,status,nonce,message,exit_code FROM jobs WHERE device_id=?1 AND id=?2",params![id,job],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;let (kind,state,nonce,message,code)=row.ok_or_else(missing)?;if nonce.as_deref()!=Some(r.nonce.as_str()){return Err(conflict("task lease mismatch"))}let target=r.outcome.as_str();if state==target&&message==r.message&&code==r.exit_code{return Ok(Json(json!({"ok":true,"duplicate":true})))}
     let valid=match (kind.as_str(),state.as_str(),r.outcome){("scan","leased",Outcome::Scanned|Outcome::Failed)=>r.exit_code.is_none(),("request_update","leased",Outcome::AwaitingUser)=>r.exit_code.is_none(),("request_update","running",Outcome::Completed)=>r.exit_code==Some(0),("request_update","running",Outcome::ManualReview)=>r.exit_code==Some(4),("request_update","running",Outcome::Cancelled)=>matches!(r.exit_code,Some(2|3)),("request_update","running",Outcome::Failed)=>r.exit_code.is_some_and(|x|!matches!(x,0|2|3|4)),_=>false};if !valid{return Err(conflict("invalid task transition"))}tx.execute("UPDATE jobs SET status=?3,updated_at=?4,message=?5,exit_code=?6,lease_until=NULL WHERE device_id=?1 AND id=?2",params![id,job,target,now(),r.message,r.exit_code])?;tx.execute("UPDATE devices SET last_seen=?2 WHERE id=?1",params![id,now()])?;audit(&tx,"agent","job.result",&id,target)?;tx.commit()?;Ok(Json(json!({"ok":true})))
 }
-#[derive(Deserialize,serde::Serialize)]#[serde(deny_unknown_fields)]struct Findings{device_id:String,critical:u32,high:u32,vulnerable_software:u32,observed_at:i64}
-async fn findings(State(s):State<App>,h:HeaderMap,Json(f):Json<Findings>)->Api{ingest(&s,&h)?;if f.observed_at<=0||f.observed_at>now()+300||f.critical>1_000_000||f.high>1_000_000||f.vulnerable_software>100_000{return Err(bad("invalid findings"))}let mut c=db(&s)?;let tx=c.transaction()?;let old:Option<String>=tx.query_row("SELECT findings_json FROM devices WHERE id=?1 AND revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved'",[&f.device_id],|r|r.get(0)).optional()?.ok_or_else(missing)?;if old.and_then(|x|serde_json::from_str::<Findings>(&x).ok()).is_some_and(|x|x.observed_at>f.observed_at){return Err(conflict("older finding snapshot"))}let body=serde_json::to_string(&f).map_err(|_|bad("invalid findings"))?;tx.execute("UPDATE devices SET findings_json=?2 WHERE id=?1",params![f.device_id,body])?;audit(&tx,"ingest","findings.import",&f.device_id,"Lansweeper severity counts")?;tx.commit()?;Ok(Json(json!({"ok":true}))) }
 async fn audit_log(State(s):State<App>,h:HeaderMap)->Api{admin(&s,&h)?;let c=db(&s)?;let mut q=c.prepare("SELECT ts,actor,action,device_id,detail FROM audit ORDER BY id DESC LIMIT 200")?;let rows=q.query_map([],|r|Ok(json!({"ts":r.get::<_,i64>(0)?,"actor":r.get::<_,String>(1)?,"action":r.get::<_,String>(2)?,"device_id":r.get::<_,String>(3)?,"detail":r.get::<_,String>(4)?})))?.collect::<Result<Vec<_>,_>>()?;Ok(Json(json!({"events":rows}))) }
 async fn secure_headers(req:Request<axum::body::Body>,next:Next)->Response{let mut res=next.run(req).await;let h=res.headers_mut();for (k,v) in [("cache-control","no-store"),("x-content-type-options","nosniff"),("referrer-policy","no-referrer"),("x-frame-options","DENY"),("content-security-policy","default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")]{h.insert(axum::http::HeaderName::from_static(k),HeaderValue::from_static(v));}res}
 // The public TLS socket exposes exactly the agent protocol, never the operator
 // portal, credential issuance, findings ingestion or other administrative APIs.
-async fn download_updater(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>)->Api<UpdaterBundle>{
-    let c=db(&s)?;device_auth(&c,&id,&h)?;expire(&c)?;
-    let allowed:i64=c.query_row("SELECT count(*) FROM jobs WHERE id=?1 AND device_id=?2 AND kind='request_update' AND status='awaiting_user'",params![job,id],|r|r.get(0))?;
-    if allowed!=1{return Err(missing())}
-    let bundle=s.updater.as_ref().ok_or_else(||ApiError(StatusCode::SERVICE_UNAVAILABLE,"no approved updater published"))?;
-    Ok(Json((**bundle).clone()))
-}
-fn load_updater()->Result<Option<Arc<UpdaterBundle>>,Box<dyn std::error::Error>>{
-    let Some(path)=std::env::var_os("ISEC_UPDATER_BUNDLE") else{return Ok(None)};
-    let meta=std::fs::metadata(&path)?;
-    if !meta.is_file()||meta.len()>MAX_BUNDLE_BYTES as u64{return Err("invalid updater bundle file size".into())}
-    let raw=std::fs::read(path)?;
-    if raw.len()>MAX_BUNDLE_BYTES{return Err("updater bundle too large".into())}
-    let bundle:UpdaterBundle=serde_json::from_slice(&raw)?;
-    bundle.verify(&bundle.public_key)?;
-    println!("Approved updater loaded (sha256: {})",bundle.sha256());
-    Ok(Some(Arc::new(bundle)))
-}
 fn agent_routes()->Router<App>{
     Router::new()
-        .route("/healthz",get(||async{Json(json!({"status":"ok","protocol":1}))}))
+        .route("/healthz",get(||async{Json(json!({"status":"ok","protocol":1,"version":env!("CARGO_PKG_VERSION")}))}))
         .route("/api/v1/enroll",post(enroll).layer(DefaultBodyLimit::max(16*1024)))
         .route("/api/v1/agent/{id}/status",get(agent_status))
         .route("/api/v1/agent/{id}/inventory",post(submit_inventory))
         .route("/api/v1/agent/{id}/poll",post(poll))
-        .route("/api/v1/agent/{id}/pending",get(pending))
-        .route("/api/v1/agent/{id}/jobs/{job}/updater",get(download_updater))
-        .route("/api/v1/agent/{id}/jobs/{job}/claim",post(claim))
+        .route("/api/v1/agent/{id}/patches/pending",get(patch_api::pending))
+        .route("/api/v1/agent/{id}/patches/{job}/defer",post(patch_api::defer))
+        .route("/api/v1/agent/{id}/patches/{job}/claim",post(patch_api::claim))
+        .route("/api/v1/agent/{id}/patches/{job}/report",post(patch_api::report))
         .route("/api/v1/agent/{id}/jobs/{job}/result",post(result))
 }
 fn finalize_routes(routes:Router<App>,s:App)->Router{
@@ -185,7 +164,8 @@ fn router(s:App)->Router{
         .route("/api/v1/admin/devices/{id}/jobs",post(create_job))
         .route("/api/v1/admin/devices/{id}/jobs/{job}/cancel",post(cancel_job))
         .route("/api/v1/admin/audit",get(audit_log))
-        .route("/api/v1/ingest/findings",post(findings));
+        .route("/api/v1/admin/devices/{id}/patches",post(patch_api::approve_plan))
+        .route("/api/v1/admin/devices/{id}/patches/{job}/cancel",post(patch_api::cancel));
     finalize_routes(routes,s)
 }
 // Direct HTTPS is opt-in. All three parameters must be present; no fallback to
@@ -214,11 +194,11 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     let listen:SocketAddr=std::env::var("ISEC_LISTEN").unwrap_or_else(|_|"127.0.0.1:8080".into()).parse()?;
     if !listen.ip().is_loopback(){return Err("ISEC_LISTEN must be loopback; configure ISEC_HTTPS_LISTEN for agents".into())}
     let admin=token_env("ISEC_ADMIN_TOKEN")?;
-    let ingest=if std::env::var_os("ISEC_INGEST_TOKEN").is_some(){let t=token_env("ISEC_INGEST_TOKEN")?;if t==admin{return Err("admin and ingest tokens must differ".into())}Some(t)}else{None};
     let path=std::env::var("ISEC_DB").unwrap_or_else(|_|"isec.db".into());private_database(&path)?;
-    let c=Connection::open(path)?;initialize(&c)?;
-    let updater=load_updater()?;
-    let s=App{db:Arc::new(Mutex::new(c)),admin,ingest,updater};
+    let c=Connection::open(&path)?;initialize(&c)?;
+    let vulnerability_cache=vulnerability::cache_path(std::path::Path::new(&path));
+    let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone()};
+    if std::env::var("ISEC_VULN_SYNC").as_deref()!=Ok("0"){tokio::spawn(vulnerability::maintain(vulnerability_cache));}
     let listener=tokio::net::TcpListener::bind(listen).await?;
     let tls=https_listener().await?;
     println!("ISEC Update Center http://{listen} (operator loopback only)");
