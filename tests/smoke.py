@@ -262,8 +262,8 @@ with tempfile.TemporaryDirectory() as work:
             result=call(up+'/approve',ADMIN,selector)
             assert result['created']>=1
             pending=call(path+'/patches/pending',reg['token']);assert pending['plan']['updates'][0]['target']==target
-            for other,otherpath,_,_ in fixtures:
-                if other['device_id']!=reg['device_id']:assert call(otherpath+'/patches/pending',other['token']) is None
+            for other_device,otherpath,_,_ in fixtures:
+                if other_device['device_id']!=reg['device_id']:assert call(otherpath+'/patches/pending',other_device['token']) is None
             result=call(up+'/approve-os',ADMIN,{'os':os_group})
             assert result['extended']>=1
             pending=call(path+'/patches/pending',reg['token']);assert len(pending['plan']['updates'])==152
