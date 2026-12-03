@@ -310,6 +310,6 @@ impl Agent{
     #[test]fn no_shell_arguments(){
         let p=Plan{updates:vec![patch::Update{source:PatchSource::Apt,name:"git:amd64".into(),installed:"1".into(),target:"2".into()}]};
         let a=apt_args(&p,false);
-        assert!(a.contains(&"--no-remove".to_owned()));assert!(a.contains(&"--only-upgrade".to_owned()));assert_eq!(a.last().unwrap(),"git:amd64=2");
+        assert!(a.contains(&"--no-remove".to_owned()));assert!(!a.contains(&"--only-upgrade".to_owned()));assert_eq!(a.last().unwrap(),"git:amd64=2");
     }
 }

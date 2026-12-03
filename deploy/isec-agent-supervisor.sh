@@ -8,7 +8,16 @@ good=/usr/local/bin/isec-agent.known-good
 lock=/etc/isec-update/install.lock
 # Installation and the stable supervisor share a lock.
 [[ "$(id -u)" == 0 ]] || exit 1
-[[ ! -L "$lock" ]] || exit 1
+for directory in / /usr /usr/local /usr/local/bin /etc /etc/isec-update; do
+    [[ -d "$directory" && ! -L "$directory" && "$(stat -c %u "$directory")" == 0 ]] || exit 1
+    mode="$(stat -c %a "$directory")"
+    (( (8#$mode & 022) == 0 )) || exit 1
+done
+if [[ -e "$lock" || -L "$lock" ]]; then
+    [[ -f "$lock" && ! -L "$lock" && "$(stat -c %u "$lock")" == 0 ]] || exit 1
+    mode="$(stat -c %a "$lock")"
+    (( (8#$mode & 022) == 0 )) || exit 1
+fi
 exec 9>"$lock"
 flock -n 9 || exit 0
 trusted() {
@@ -20,14 +29,14 @@ trusted() {
 health() {
     local v major minor patch
     trusted "$1" || return 1
-    v="$(timeout 15s "$1" --version 2>/dev/null)" || return 1
+    v="$(timeout -k 5s 15s "$1" --version 2>/dev/null)" || return 1
     [[ "$v" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]] || return 1
     IFS=. read -r major minor patch <<< "$v"
     (( major > 0 || minor > 4 || (minor == 4 && patch >= 7) )) || return 1
     # 0.4.10+ explicitly checks the local startup/config/trust path without network.
     # Older, already deployed 0.4.7–0.4.9 understand only --version.
     if (( major > 0 || minor > 4 || (minor == 4 && patch >= 10) )); then
-        timeout 25s "$1" managed-health >/dev/null 2>&1 || return 1
+        timeout -k 5s 25s "$1" managed-health >/dev/null 2>&1 || return 1
     fi
 }
 copy_atomic() {
