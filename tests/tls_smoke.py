@@ -90,7 +90,7 @@ def verify_install_api(root, http, https, tls, manifest, candidate):
     mt='/install/manifest/x86_64'
     bt='/install/binary/'+manifest['sha256']
     script=tls('/install.sh')
-    assert b'@@USER_UNIT@@' not in script and b'@@UPDATER_UNIT@@' not in script and b'@@UPDATER_TIMER@@' not in script
+    assert b'@@USER_UNIT@@' not in script and b'@@UPDATER_UNIT@@' not in script and b'@@UPDATER_TIMER@@' not in script and b'@@SUPERVISOR@@' not in script
     assert b'--defer-inventory' in script and b'--version' in script
     subprocess.run(['bash','-n'],input=script,check=True)
     tls(mt,status=401)
@@ -161,15 +161,17 @@ def verify_managed_update(root, ca, http, https, device, tls):
     assert os.environ.get('GITHUB_ACTIONS') == 'true', 'privileged integration test is CI-only'
     installed = Path('/usr/local/bin/isec-agent')
     previous = Path('/usr/local/bin/isec-agent.previous')
+    good = Path('/usr/local/bin/isec-agent.known-good')
+    supervisor = Path.cwd()/'deploy/isec-agent-supervisor.sh'
     protected = Path('/etc/isec-update')
-    for path in (installed, previous, protected):
+    for path in (installed, previous, good, protected):
         assert not os.path.lexists(path), f'refusing to overwrite {path}'
     def sudo(*args, check=True):
         return subprocess.run(['sudo','-n',*map(str,args)], check=check, timeout=90)
     signing=root/'release-key'
     published=root/'agent-releases'
     subprocess.run(['target/debug/isec-server','release-keygen',str(signing)],check=True)
-    subprocess.run(['target/debug/isec-server','sign-agent-release',str(signing/'private.pkcs8'),candidate,'0.4.10','x86_64',str(published)],check=True)
+    subprocess.run(['target/debug/isec-server','sign-agent-release',str(signing/'private.pkcs8'),candidate,'0.4.11','x86_64',str(published)],check=True)
     manifest=json.loads((published/'current.json').read_text())
     ap='/api/v1/admin/devices/'+device['device_id']
     cfg=root/'root-updater.json'
@@ -216,19 +218,39 @@ def verify_managed_update(root, ca, http, https, device, tls):
         assert local_pub.read_text().strip()==manifest['public_key']
         server_pub.write_bytes((signing/'agent-release.pub').read_bytes())
         job=call(http,ap+'/releases',ADMIN,{'sha256':manifest['sha256']})
-        sudo(installed,'managed-update')  # signed payload, atomic install and report
-        assert subprocess.check_output([str(installed),'--version'],text=True).strip()=='0.4.10'
+        sudo('bash',supervisor)  # stable supervisor saves known-good and verifies candidate
+        assert subprocess.check_output([str(installed),'--version'],text=True).strip()=='0.4.11'
         assert installed.read_bytes()==Path(candidate).read_bytes()
         assert previous.read_bytes()==old.read_bytes()
         rs=call(http,ap,ADMIN)['agent_releases']
         assert next(x for x in rs if x['id']==job['id'])['status']=='installed_pending_restart'
-        sudo(installed,'managed-update')  # next timer invocation confirms actual new executable
+        sudo('bash',supervisor)  # next timer confirms new executable
         detail=call(http,ap,ADMIN)
-        assert detail['release_catalog']['managed_updater']['version']=='0.4.10'
+        assert detail['release_catalog']['managed_updater']['version']=='0.4.11'
         assert next(x for x in detail['agent_releases'] if x['id']==job['id'])['status']=='succeeded'
-        print('PASS: real root-only headless 0.4.9 -> 0.4.10 HTTPS auto-pin, immutable trust, agent replacement, backup and verified next execution',flush=True)
+        print('PASS: real root-only headless 0.4.10 -> 0.4.11 HTTPS auto-pin, immutable trust, agent replacement, backup and verified next execution',flush=True)
+        assert good.read_bytes()==Path(candidate).read_bytes()
+        # A valid signature and embedded version do not prove executable
+        # startup. Deliberately sign an invalid ELF fixture on disposable CI.
+        broken=root/'invalid-agent'
+        b=bytearray(64);b[:7]=b'\x7fELF\x02\x01\x01';b[16:18]=(3).to_bytes(2,'little');b[18:20]=(62).to_bytes(2,'little')
+        broken.write_bytes(b+b'\0ISEC-AGENT-IDENTITY-V1:0.4.12\0')
+        subprocess.run(['target/debug/isec-server','sign-agent-release',str(signing/'private.pkcs8'),str(broken),'0.4.12','x86_64',str(published)],check=True)
+        bad_manifest=json.loads((published/'current.json').read_text())
+        bad_job=call(http,ap+'/releases',ADMIN,{'sha256':bad_manifest['sha256']})
+        assert sudo('bash',supervisor,check=False).returncode!=0
+        assert installed.read_bytes()==Path(candidate).read_bytes()
+        assert good.read_bytes()==Path(candidate).read_bytes()
+        bad_result=next(x for x in call(http,ap,ADMIN)['agent_releases'] if x['id']==bad_job['id'])
+        assert bad_result['status']=='failed' and 'last-known-good restored' in bad_result['message'],bad_result
+        # Recovery remains possible if the installed file disappears between runs.
+        sudo('rm','-f',installed)
+        assert sudo('bash',supervisor,check=False).returncode!=0
+        assert installed.read_bytes()==Path(candidate).read_bytes()
+        print('PASS: independent supervisor restored signed-but-unlaunchable agent, reported rollback, recovered missing executable',flush=True)
+
     finally:
-        sudo('rm','-f',installed,previous,check=False)
+        sudo('rm','-f',installed,previous,good,check=False)
         sudo('rm','-rf',protected,check=False)
         for directory,uid,gid,mode in reversed(changed):
             sudo('chown',f'{uid}:{gid}',directory,check=False)
@@ -287,9 +309,9 @@ with tempfile.TemporaryDirectory() as work:
                 time.sleep(.1)
         else:
             raise AssertionError(f'TLS listener did not start: {last_error}')
-        assert b'0.4.9' in call(http, '/')
-        assert portal('/healthz')['version']=='0.4.9'
-        assert b'0.4.9' in portal('/')
+        assert b'0.4.10' in call(http, '/')
+        assert portal('/healthz')['version']=='0.4.10'
+        assert b'0.4.10' in portal('/')
         assert b'function' in portal('/app.js')
         assert portal('/style.css')
         portal('/api/v1/admin/devices',status=401)

@@ -16,6 +16,9 @@ pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
     let mut q=c.prepare("PRAGMA table_info(patch_assignments)")?;
     let columns=q.query_map([],|r|r.get::<_,String>(1))?.collect::<Result<Vec<_>,_>>()?;drop(q);
     for (name,sql) in [("received_at","ALTER TABLE patch_assignments ADD COLUMN received_at INTEGER"),("delivery_at","ALTER TABLE patch_assignments ADD COLUMN delivery_at INTEGER"),("delivery_state","ALTER TABLE patch_assignments ADD COLUMN delivery_state TEXT"),("proposal","ALTER TABLE patch_assignments ADD COLUMN proposal TEXT")]{if !columns.iter().any(|c|c==name){c.execute(sql,[])?;}}
+    // A previous 0.4.8/0.4.9 proposal has not started installation. Requeue
+    // the original scope so the employee consents again under the new policy.
+    c.execute("UPDATE patch_assignments SET status='awaiting_user',proposal=NULL,nonce=NULL,lease_until=NULL,next_reminder=?1,updated_at=?1,received_at=NULL,delivery_at=NULL,delivery_state=NULL,message='Dependency approval retired; waiting for employee consent' WHERE status='awaiting_operator'",[now()])?;
     Ok(())
 }
 pub(super) fn expire(c:&Connection)->Result<(),ApiError>{
@@ -136,44 +139,53 @@ fn verify_extension(c:&Connection,id:&str,old:&Plan,new:&Plan)->Result<(),ApiErr
     if !patch::matches_installed(new,&inv){return Err(conflict("installed package state differs from dependency proposal; scan and approve again"))}
     Ok(())
 }
-pub(super) async fn propose(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>,Json(input):Json<Proposal>)->Api{
+// The new agent records dependencies under the SAME lease after employee
+// consent. Legacy agents used propose and expect to stop; give them a new
+// employee prompt with the expanded plan, not an operator approval.
+pub(super) async fn resolve(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>,Json(input):Json<Proposal>)->Api{
     let mut c=db(&s)?;let tx=c.transaction()?;device_auth(&tx,&id,&h)?;expire(&tx)?;
     let row:Option<(String,String,Option<String>,Option<String>)>=tx.query_row("SELECT plan,status,nonce,proposal FROM patch_assignments WHERE id=?1 AND device_id=?2",params![job,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
     let(raw,state,nonce,previous)=row.ok_or_else(missing)?;
-    if nonce.as_deref()!=Some(input.nonce.as_str()){return Err(conflict("assignment nonce mismatch"))}
-    // Tolerate a duplicate delivery after the server committed the proposal.
-    if state=="awaiting_operator"&&previous.as_deref().and_then(|v|decode_plan(v).ok()).as_ref()==Some(&input.plan){return Ok(Json(json!({"status":"awaiting_operator"})))}
-    if state!="running"{return Err(conflict("assignment is not running"))}
+    if nonce.as_deref()!=Some(input.nonce.as_str())||state!="running"{return Err(conflict("assignment lease mismatch"))}
+    if let Some(previous)=previous{
+        if decode_plan(&previous)?!=input.plan{return Err(conflict("resolved plan already recorded"))}
+        return Ok(Json(json!({"status":"running"})))
+    }
     let old=decode_plan(&raw)?;verify_extension(&tx,&id,&old,&input.plan)?;
     let extra=input.plan.updates.len()-old.updates.len();
-    let t=now();tx.execute("UPDATE patch_assignments SET proposal=?3,status='awaiting_operator',lease_until=NULL,updated_at=?4,message=?5 WHERE id=?1 AND device_id=?2",params![job,id,serde_json::to_string(&input.plan).map_err(|_|bad("invalid proposal"))?,t,format!("APT requires {extra} additional packages; installation has NOT started")])?;
-    audit(&tx,"agent","patch.propose",&id,&format!("{job}: {extra} additional packages"))?;tx.commit()?;
-    Ok(Json(json!({"status":"awaiting_operator","additional":extra})))
+    tx.execute("UPDATE patch_assignments SET proposal=?3,updated_at=?4,message=?5 WHERE id=?1 AND device_id=?2",params![job,id,serde_json::to_string(&input.plan).map_err(|_|bad("invalid resolved plan"))?,now(),format!("Employee consent includes {extra} required APT dependencies")])?;
+    audit(&tx,"agent","patch.dependencies",&id,&format!("{job}: {extra} additional packages"))?;tx.commit()?;
+    Ok(Json(json!({"status":"running","additional":extra})))
 }
-pub(super) async fn approve_proposal(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>,Json(plan):Json<Plan>)->Api{
-    admin(&s,&h)?;let mut c=db(&s)?;let tx=c.transaction()?;expire(&tx)?;
-    let row:Option<(String,String)>=tx.query_row("SELECT plan,proposal FROM patch_assignments WHERE id=?1 AND device_id=?2 AND status='awaiting_operator' AND proposal IS NOT NULL",params![job,id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    let(raw,proposal)=row.ok_or_else(||conflict("dependency proposal no longer pending"))?;
-    let old=decode_plan(&raw)?;let approved=decode_plan(&proposal)?;
-    if plan!=approved{return Err(conflict("dependency proposal changed; refresh before approval"))}
-    verify_extension(&tx,&id,&old,&plan)?;
-    if super::release_api::active(&tx,&id)?{return Err(conflict("agent upgrade is active"))}
-    let t=now();tx.execute("UPDATE patch_assignments SET plan=?3,proposal=NULL,status='awaiting_user',next_reminder=?4,updated_at=?4,nonce=NULL,lease_until=NULL,received_at=NULL,delivery_at=NULL,delivery_state=NULL,message='Exact dependencies approved; new local consent required' WHERE id=?1 AND device_id=?2",params![job,id,proposal,t])?;
-    audit(&tx,"admin","patch.approve_dependencies",&id,&format!("{job}: {} packages",plan.updates.len()))?;tx.commit()?;
-    Ok(Json(json!({"status":"awaiting_user","packages":plan.updates.len()})))
+pub(super) async fn propose(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>,Json(input):Json<Proposal>)->Api{
+    let mut c=db(&s)?;let tx=c.transaction()?;device_auth(&tx,&id,&h)?;expire(&tx)?;
+    let row:Option<(String,String,Option<String>)>=tx.query_row("SELECT plan,status,nonce FROM patch_assignments WHERE id=?1 AND device_id=?2",params![job,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let(raw,state,nonce)=row.ok_or_else(missing)?;
+    // Legacy duplicate proposal after a committed response.
+    if state=="awaiting_user"&&nonce.as_deref()==Some(input.nonce.as_str())&&decode_plan(&raw)?==input.plan{return Ok(Json(json!({"status":"awaiting_user"})))}
+    if state!="running"||nonce.as_deref()!=Some(input.nonce.as_str()){return Err(conflict("assignment lease mismatch"))}
+    let old=decode_plan(&raw)?;verify_extension(&tx,&id,&old,&input.plan)?;
+    let extra=input.plan.updates.len()-old.updates.len();
+    tx.execute("UPDATE patch_assignments SET plan=?3,proposal=NULL,status='awaiting_user',lease_until=NULL,next_reminder=?4,updated_at=?4,received_at=NULL,delivery_at=NULL,delivery_state=NULL,message=?5 WHERE id=?1 AND device_id=?2",params![job,id,serde_json::to_string(&input.plan).map_err(|_|bad("invalid resolved plan"))?,now(),format!("Legacy agent: {extra} required APT dependencies; waiting for employee consent")])?;
+    audit(&tx,"agent","patch.dependencies_legacy",&id,&format!("{job}: {extra} additional packages"))?;tx.commit()?;
+    Ok(Json(json!({"status":"awaiting_user","additional":extra})))
 }
 pub(super) async fn report(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>,Json(r):Json<Report>)->Api{
     if !valid_text(&r.nonce,128)||!valid_text(&r.message,500)||r.packages.len()>patch::MAX_PLAN{return Err(bad("invalid report"))}
     let mut c=db(&s)?;let tx=c.transaction()?;device_auth(&tx,&id,&h)?;expire(&tx)?;
-    let row:Option<(String,String,Option<String>,Option<String>)>=tx.query_row("SELECT plan,status,nonce,report FROM patch_assignments WHERE id=?1 AND device_id=?2",params![job,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-    let (raw,state,nonce,old)=row.ok_or_else(missing)?;
+    let row:Option<(String,String,Option<String>,Option<String>,Option<String>)>=tx.query_row("SELECT plan,status,nonce,report,proposal FROM patch_assignments WHERE id=?1 AND device_id=?2",params![job,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+    let (raw,state,nonce,old,resolved)=row.ok_or_else(missing)?;
     if nonce.as_deref()!=Some(r.nonce.as_str()){return Err(conflict("assignment nonce mismatch"))}
     let stored=serde_json::to_string(&r).map_err(|_|bad("invalid report"))?;
     if state!="running"{
         if old.as_deref()==Some(stored.as_str()){return Ok(Json(json!({"ok":true,"duplicate":true,"status":state})))}
         return Err(conflict("assignment is not running"))
     }
-    let plan=decode_plan(&raw)?;let status=patch::report_status(&plan,&r).ok_or_else(||bad("report does not match approved packages"))?;
+    let initial=decode_plan(&raw)?;
+    let plan=resolved.as_deref().map(decode_plan).transpose()?.unwrap_or_else(||initial.clone());
+    // If the response to resolve was lost, no installation may have started.
+    // Accept an original-scope failure report only if no exit code was returned.
+    let status=patch::report_status(&plan,&r).or_else(||if r.exit_code.is_none(){patch::report_status(&initial,&r).filter(|v|*v=="manual_review")}else{None}).ok_or_else(||bad("report does not match recorded transaction"))?;
     tx.execute("UPDATE patch_assignments SET status=?3,updated_at=?4,lease_until=NULL,report=?5,message=?6 WHERE id=?1 AND device_id=?2",params![job,id,status,now(),stored,r.message])?;
     audit(&tx,"agent","patch.result",&id,&format!("{job}: {status}"))?;tx.commit()?;
     Ok(Json(json!({"ok":true,"status":status})))

@@ -245,40 +245,68 @@ with tempfile.TemporaryDirectory() as work:
             assert call(ap+'/'+reg['device_id']+'/patches/all',ADMIN,{})['status']=='already_approved'
             call(ap+'/'+reg['device_id']+'/patches/'+old['id']+'/cancel',ADMIN,{})
         print('PASS: fleet deduplicated CVEs across releases, distinct exact fixes, all 152 updates, old agent gate, stale consent rejected',flush=True)
-        # Dependency proposals require exact operator approval and fresh local consent.
+        # Catalog groups OS releases; individual and group approval keep exact
+        # per-device targets and never select the other OS group.
+        from urllib.parse import urlencode
+        up='/api/v1/admin/updates'
+        call(up,key,status=401)
+        catalog=call(up+'?'+urlencode({'q':'git:amd64'}),ADMIN)
+        group_rows=[r for r in catalog['items'] if r['name']=='git:amd64' and 'Ubuntu ' in r['os']]
+        assert len(group_rows)>=2,group_rows
+        for reg,path,inv,target in fixtures:
+            os_group='linux · '+inv['os_version']
+            items=call(up+'?'+urlencode({'os':os_group,'q':'git:amd64'}),ADMIN)['items']
+            item=next(r for r in items if r['target']==target)
+            selector={k:item[k] for k in ('os','source','name','target')}
+            assert call(up+'/detail?'+urlencode(selector),ADMIN)['devices'][0]['label']
+            result=call(up+'/approve',ADMIN,selector)
+            assert result['created']>=1
+            pending=call(path+'/patches/pending',reg['token']);assert pending['plan']['updates'][0]['target']==target
+            for other,otherpath,_,_ in fixtures:
+                if other['device_id']!=reg['device_id']:assert call(otherpath+'/patches/pending',other['token']) is None
+            result=call(up+'/approve-os',ADMIN,{'os':os_group})
+            assert result['extended']>=1
+            pending=call(path+'/patches/pending',reg['token']);assert len(pending['plan']['updates'])==152
+            call(ap+'/'+reg['device_id']+'/patches/'+pending['id']+'/cancel',ADMIN,{})
+        print('PASS: OS-grouped update registry, exact package approval, OS-scoped bulk approval',flush=True)
+        # One employee consent; expanded dependencies are audited under the
+        # same running lease, never need an operator action.
         reg,path,inv,target=fixtures[0]
-        inv=dict(inv,agent_version='0.4.8');call(path+'/inventory',reg['token'],inv)
+        inv=dict(inv,agent_version='0.4.10');call(path+'/inventory',reg['token'],inv)
         pp=ap+'/'+reg['device_id']+'/patches'
         original={'updates':[{'name':'git:amd64','installed':'1.0','target':'2.0'}]}
         expanded={'updates':original['updates']+[
             {'name':'pkg0001:amd64','installed':'1.0','target':'2.0'},
             {'name':'isec-newdep:all','installed':'','target':'1.0'}]}
-        # A new package cannot be approved directly as an ordinary catalog update.
         call(pp,ADMIN,expanded,status=409)
-        j=call(pp,ADMIN,original)['id'];pjob=path+'/patches/'+j;adminjob=pp+'/'+j
+        j=call(pp,ADMIN,original)['id'];pjob=path+'/patches/'+j
         lease=call(pjob+'/claim',reg['token'],{'plan':original,'consent':True,'network_confirmed':True})
         payload={'nonce':lease['nonce'],'plan':expanded}
-        call(pjob+'/propose',key,payload,status=401)
-        call(pjob+'/propose',reg['token'],dict(payload,nonce='wrong'),status=409)
-        call(pjob+'/propose',reg['token'],dict(payload,plan={'updates':[dict(original['updates'][0],target='3.0')]+expanded['updates'][1:]}),status=400)
-        assert call(pjob+'/propose',reg['token'],payload)['additional']==2
-        assert call(pjob+'/propose',reg['token'],payload)['status']=='awaiting_operator'
+        call(pjob+'/resolve',key,payload,status=401)
+        call(pjob+'/resolve',reg['token'],dict(payload,nonce='wrong'),status=409)
+        call(pjob+'/resolve',reg['token'],dict(payload,plan={'updates':[dict(original['updates'][0],target='3.0')]+expanded['updates'][1:]}),status=400)
+        assert call(pjob+'/resolve',reg['token'],payload)['additional']==2
+        assert call(pjob+'/resolve',reg['token'],payload)['status']=='running'
         assert call(path+'/patches/pending',reg['token']) is None
         call(pp+'/all',ADMIN,{},status=409)
         detail=next(p for p in call(ap+'/'+reg['device_id']+'/view/jobs',ADMIN)['patches'] if p['id']==j)
-        assert detail['status']=='awaiting_operator' and detail['plan']==original and detail['proposal']==expanded
-        call(adminjob+'/approve-dependencies',reg['token'],expanded,status=401)
-        call(adminjob+'/approve-dependencies',ADMIN,original,status=409)
-        assert call(adminjob+'/approve-dependencies',ADMIN,expanded)['status']=='awaiting_user'
-        pending=call(path+'/patches/pending',reg['token']);assert pending['plan']==expanded
-        call(pjob+'/claim',reg['token'],{'plan':original,'consent':True,'network_confirmed':True},status=409)
-        call(pjob+'/claim',reg['token'],{'plan':expanded,'consent':False,'network_confirmed':True},status=400)
-        new_lease=call(pjob+'/claim',reg['token'],{'plan':expanded,'consent':True,'network_confirmed':True})
-        assert new_lease['nonce']!=lease['nonce']
-        report={'nonce':new_lease['nonce'],'exit_code':0,'message':'synthetic verified','inventory_verified':True,'reboot_required':False,
+        assert detail['status']=='running' and detail['plan']==original and detail['proposal']==expanded
+        report={'nonce':lease['nonce'],'exit_code':0,'message':'synthetic verified','inventory_verified':True,'reboot_required':False,
                 'packages':[{'name':u['name'],'before':u['installed'],'target':u['target'],'after':u['target']} for u in expanded['updates']]}
+        call(pjob+'/report',reg['token'],dict(report,packages=report['packages'][:1]),status=400)
         assert call(pjob+'/report',reg['token'],report)['status']=='succeeded'
-        print('PASS: new dependency proposal; original targets preserved, authenticated explicit approval, fresh user consent, new package report',flush=True)
+        detail=next(p for p in call(ap+'/'+reg['device_id']+'/view/jobs',ADMIN)['patches'] if p['id']==j)
+        assert len(detail['report']['packages'])==3 and detail['plan']==original and detail['proposal']==expanded
+        # Older binaries stop after proposing, so automatically requeue the
+        # exact expanded plan for another employee consent, never the operator.
+        j=call(pp,ADMIN,original)['id'];pjob=path+'/patches/'+j
+        lease=call(pjob+'/claim',reg['token'],{'plan':original,'consent':True,'network_confirmed':True})
+        payload={'nonce':lease['nonce'],'plan':expanded}
+        assert call(pjob+'/propose',reg['token'],payload)['status']=='awaiting_user'
+        assert call(pjob+'/propose',reg['token'],payload)['status']=='awaiting_user'
+        assert call(path+'/patches/pending',reg['token'])['plan']==expanded
+        call(pp+'/'+j+'/cancel',ADMIN,{})
+        print('PASS: automatic dependency recording, exact expanded report, same lease and legacy consent compatibility',flush=True)
         # Disabled offline feed status is admin-only and cannot queue a job.
         call('/api/v1/admin/vulnerability-feed',key,status=401)
         assert call('/api/v1/admin/vulnerability-feed',ADMIN)['phase']=='disabled'
@@ -288,12 +316,12 @@ with tempfile.TemporaryDirectory() as work:
         kdir=Path(work)/'signing';release_dir=Path(work)/'agent-releases';payload=Path(work)/'fixture-agent'
         subprocess.run(['strip','-o',str(payload),'target/debug/isec-agent'],check=True)
         subprocess.run(['target/debug/isec-server','release-keygen',str(kdir)],check=True,timeout=10)
-        for wrong,v,arch in [(payload,'0.4.10','x86_64'),(payload,'0.4.9','aarch64'),(Path('target/debug/isec-server'),'0.4.9','x86_64')]:
+        for wrong,v,arch in [(payload,'0.4.11','x86_64'),(payload,'0.4.10','aarch64'),(Path('target/debug/isec-server'),'0.4.10','x86_64')]:
             wrong_dir=Path(work)/'wrong-release'
             result=subprocess.run(['target/debug/isec-server','sign-agent-release',str(kdir/'private.pkcs8'),str(wrong),v,arch,str(wrong_dir)],capture_output=True,timeout=20)
             assert result.returncode!=0 and not wrong_dir.exists(),result.stderr
 
-        subprocess.run(['target/debug/isec-server','sign-agent-release',str(kdir/'private.pkcs8'),str(payload),'0.4.9','x86_64',str(release_dir)],check=True,timeout=10,stdout=subprocess.DEVNULL)
+        subprocess.run(['target/debug/isec-server','sign-agent-release',str(kdir/'private.pkcs8'),str(payload),'0.4.10','x86_64',str(release_dir)],check=True,timeout=10,stdout=subprocess.DEVNULL)
         m=json.loads((release_dir/'current.json').read_text())
         rp=ap+'/'+id+'/releases'
         call(rp,ADMIN,{'sha256':m['sha256']},status=409)
@@ -337,10 +365,10 @@ with tempfile.TemporaryDirectory() as work:
         assert call(mp,key,hb)['manifest']==m
         rl=call(rpath+'/claim',key,{'sha256':m['sha256']})
         assert call(rpath+'/report',key,dict(rr,nonce=rl['nonce']))['status']=='installed_pending_restart'
-        assert call(mp,key,dict(hb,version='0.4.9')) is None # no employee session needed
+        assert call(mp,key,dict(hb,version='0.4.10')) is None # no employee session needed
         detail=call(ap+'/'+id,ADMIN)
         assert detail['agent_releases'][0]['status']=='succeeded'
-        assert detail['release_catalog']['managed_updater']['version']=='0.4.9'
+        assert detail['release_catalog']['managed_updater']['version']=='0.4.10'
         assert detail['device']['agent_version']=='0.4.1' # desktop inventory is independent
         call(rp,ADMIN,{'sha256':m['sha256']},status=409) # no same-version reinstall/downgrade
         assert len(call('/api/v1/admin/audit',ADMIN)['events'])>=5

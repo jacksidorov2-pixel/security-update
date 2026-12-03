@@ -126,7 +126,7 @@ fn inventory_delta(old:&Inventory,new:&Inventory)->Value{
 async fn submit_inventory(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(i):Json<Inventory>)->Api{
     if !valid_inventory(&i){return Err(bad("invalid inventory"))}let mut c=db(&s)?;let tx=c.transaction()?;let platform=device_auth(&tx,&id,&h)?;if platform!=i.platform.as_str(){return Err(bad("platform mismatch"))}
     let old:Option<String>=tx.query_row("SELECT inventory_json FROM devices WHERE id=?1",[&id],|r|r.get(0))?;if let Some(old)=old.and_then(|x|serde_json::from_str::<Inventory>(&x).ok()){let delta=inventory_delta(&old,&i);if delta.get("total").and_then(Value::as_u64).unwrap_or(0)>0{tx.execute("INSERT INTO changes(device_id,ts,details) VALUES(?1,?2,?3)",params![id,now(),delta.to_string()])?;tx.execute("DELETE FROM changes WHERE device_id=?1 AND id NOT IN (SELECT id FROM changes WHERE device_id=?1 ORDER BY id DESC LIMIT 100)",[&id])?;}}
-    let serialized=serde_json::to_string(&i).map_err(|_|bad("invalid inventory"))?;tx.execute("UPDATE devices SET last_seen=?2,inventory_at=?2,inventory_json=?3,inventory_revision=inventory_revision+1 WHERE id=?1",params![id,now(),serialized])?;release_api::observe(&tx,&id,&i)?;tx.commit()?;s.registry.wake.notify_one();Ok(Json(json!({"ok":true,"server_time":now()})))
+    let serialized=serde_json::to_string(&i).map_err(|_|bad("invalid inventory"))?;tx.execute("UPDATE devices SET last_seen=?2,inventory_at=?2,inventory_json=?3,inventory_revision=inventory_revision+1 WHERE id=?1",params![id,now(),serialized])?;tx.commit()?;s.registry.wake.notify_one();Ok(Json(json!({"ok":true,"server_time":now()})))
 }
 async fn poll(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api<Option<Lease>>{let mut c=db(&s)?;let tx=c.transaction()?;device_auth(&tx,&id,&h)?;expire(&tx)?;tx.execute("UPDATE devices SET last_seen=?2 WHERE id=?1",params![id,now()])?;let row:Option<(String,String,i64)>=tx.query_row("SELECT id,kind,expires_at FROM jobs WHERE device_id=?1 AND kind='scan' AND status='queued' ORDER BY created_at,id LIMIT 1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;let lease=if let Some((job,kind,expires))=row{let nonce=random_token();let until=(now()+900).min(expires);tx.execute("UPDATE jobs SET status='leased',nonce=?2,lease_until=?3,updated_at=?4 WHERE id=?1",params![job,nonce,until,now()])?;Some(Lease{id:job,kind:if kind=="scan"{JobKind::Scan}else{JobKind::RequestUpdate},nonce,expires_at:until})}else{None};tx.commit()?;Ok(Json(lease)) }
 async fn result(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>,Json(r):Json<JobResult>)->Api{
@@ -160,6 +160,7 @@ fn agent_routes()->Router<App>{
         .route("/api/v1/agent/{id}/patches/{job}/claim",post(patch_api::claim))
         .route("/api/v1/agent/{id}/patches/{job}/report",post(patch_api::report))
         .route("/api/v1/agent/{id}/patches/{job}/propose",post(patch_api::propose))
+        .route("/api/v1/agent/{id}/patches/{job}/resolve",post(patch_api::resolve))
         .route("/api/v1/agent/{id}/jobs/{job}/result",post(result))
 }
 fn finalize_routes(routes:Router<App>,s:App)->Router{
@@ -189,13 +190,16 @@ fn operator_routes()->Router<App>{
         .route("/api/v1/admin/devices/{id}/releases/{job}/cancel",post(release_api::cancel))
         .route("/api/v1/admin/devices/{id}/patches",post(patch_api::approve_plan))
         .route("/api/v1/admin/devices/{id}/patches/all",post(patch_api::approve_all_device))
+        .route("/api/v1/admin/updates",get(registry::updates))
+        .route("/api/v1/admin/updates/detail",get(registry::update_detail))
+        .route("/api/v1/admin/updates/approve",post(registry::approve_update))
+        .route("/api/v1/admin/updates/approve-os",post(registry::approve_os))
         .route("/api/v1/admin/updates/approve-all",post(registry::approve_all_updates))
         .route("/api/v1/admin/vulnerabilities",get(registry::list))
         .route("/api/v1/admin/vulnerabilities/approve-all",post(registry::approve_all_cves))
         .route("/api/v1/admin/vulnerabilities/{cve}",get(registry::detail))
         .route("/api/v1/admin/vulnerabilities/{cve}/approve",post(registry::approve_cve))
         .route("/api/v1/admin/devices/{id}/patches/{job}/cancel",post(patch_api::cancel))
-        .route("/api/v1/admin/devices/{id}/patches/{job}/approve-dependencies",post(patch_api::approve_proposal))
         .layer(tower_http::compression::CompressionLayer::new().gzip(true))
 }
 // Both TLS sockets reuse the same configured identity. Any partial or invalid

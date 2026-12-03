@@ -50,7 +50,7 @@ Description: Test
     subprocess.run(args+["update"],env=env,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60)
     common=["-s","--no-remove","--no-install-recommends"]
     for name,extra in [
-        ("selected.txt",["--only-upgrade","install","--","isec-demo:amd64=2.0"]),
+        ("selected.txt",["install","--","isec-demo:amd64=2.0"]),
         ("expanded.txt",["install","--","isec-demo:amd64=2.0","isec-common:all=2.0","isec-newdep:all=1.0"]),
         ("upgrade.txt",["--with-new-pkgs","upgrade"])]:
         result=subprocess.run(args+common+extra,env=env,check=True,capture_output=True,text=True,timeout=60)

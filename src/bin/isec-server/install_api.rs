@@ -17,6 +17,7 @@ fn published(s:&App)->Result<Manifest,ApiError>{
 pub(super) async fn script()->impl IntoResponse{
     let script=include_str!("../../../deploy/install-agent.sh")
         .replace("@@USER_UNIT@@",include_str!("../../../deploy/isec-agent.service").trim_end())
+        .replace("@@SUPERVISOR@@",include_str!("../../../deploy/isec-agent-supervisor.sh").trim_end())
         .replace("@@UPDATER_UNIT@@",include_str!("../../../deploy/isec-agent-updater.service").trim_end())
         .replace("@@UPDATER_TIMER@@",include_str!("../../../deploy/isec-agent-updater.timer").trim_end());
     ([(header::CONTENT_TYPE,"text/plain; charset=utf-8")],script)

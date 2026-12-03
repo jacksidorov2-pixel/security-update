@@ -170,7 +170,7 @@ pub fn report_status(p:&Plan,r:&Report)->Option<&'static str>{
 }
 /// Validate installed state independently of the conservative catalog. New
 /// packages are represented by an empty installed version; they are accepted
-/// only through an explicitly approved dependency proposal, never the catalog.
+/// only as consented and recorded required dependencies, never the catalog.
 pub fn matches_installed(p:&Plan,i:&Inventory)->bool{
     if !valid_plan(p)||i.distro_id.as_deref()!=Some("ubuntu"){return false}
     let installed=installed_map(i);
@@ -244,7 +244,7 @@ pub fn simulation_matches(p:&Plan,text:&str)->bool{
     actual.updates.len()==p.updates.len()&&p.updates.iter().all(|u|actual.updates.binary_search_by(|v|v.name.cmp(&u.name)).ok().is_some_and(|n|actual.updates[n]==*u))
 }
 /// Return the exact expanded transaction or a useful failure reason. The
-/// operator must explicitly approve any extras before execution.
+/// employee consents to required extras, which are recorded before execution.
 pub fn resolve_simulation(p:&Plan,text:&str)->Result<Plan,String>{
     let actual=simulation_plan(text)?;
     let map:BTreeMap<_,_>=actual.updates.iter().map(|u|(u.name.as_str(),u)).collect();

@@ -11,14 +11,23 @@ fn require_root()->Result<(),Error>{
 }
 /// Only the dedicated root system service reads this fixed configuration.
 /// Never read a user-controlled config, CA file, executable or shell command.
-pub(super) async fn managed()->Result<(),Error>{
+fn managed_agent(executable:&Path)->Result<Agent,Error>{
     require_root()?;
     release::trusted_path(Path::new(CONFIG),true)?;
-    release::trusted_path(Path::new(release::AGENT_PATH),true)?;
+    release::trusted_path(executable,true)?;
     let config=read_config(Path::new(CONFIG))?;
     if config.allow_local_http{return Err("managed updater requires HTTPS".into())}
     if let Some(ca)=&config.ca_certificate{release::trusted_path(Path::new(ca),true)?;}
-    let agent=Agent::new(config)?;
+    if Path::new(release::TRUST_PATH).exists(){release::pinned_key()?;}
+    Agent::new(config)
+}
+pub(super) fn health()->Result<(),Error>{
+    // Exercise the same config, TLS client construction and trust path as
+    // managed-update, but never perform a network request or install anything.
+    managed_agent(&std::env::current_exe()?)?; Ok(())
+}
+pub(super) async fn managed()->Result<(),Error>{
+    let agent=managed_agent(Path::new(release::AGENT_PATH))?;
     if agent.approved().await?{agent.managed_release().await?;}
     Ok(())
 }
@@ -92,9 +101,9 @@ impl Agent{
         let pin=self.acquire_pin().await?;
         // A poll is a heartbeat from the actual executable, independent of
         // the employee desktop/session. It also confirms a previous install.
-        let pending:Option<Assignment>=self.call(Method::POST,"/releases/managed-poll",Some(&json!({
-            "version":isec_update_center::AGENT_VERSION,"arch":std::env::consts::ARCH,"public_key":pin
-        }))).await?;
+        let mut heartbeat=json!({"version":isec_update_center::AGENT_VERSION,"arch":std::env::consts::ARCH,"public_key":pin});
+        if let Ok(reason)=std::env::var("ISEC_ROLLBACK_REASON"){heartbeat["rollback"]=json!(reason);}
+        let pending:Option<Assignment>=self.call(Method::POST,"/releases/managed-poll",Some(&heartbeat)).await?;
         let Some(a)=pending else{return Ok(())};
         Uuid::parse_str(&a.id)?;
         a.manifest.verify(&pin)?;

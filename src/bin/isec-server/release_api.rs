@@ -4,13 +4,13 @@ const ACTIVE:&str="('queued','running','installed_pending_restart')";
 const QUEUE_TTL:i64=7*86400;
 #[derive(Clone,Deserialize,serde::Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ManagedHeartbeat{version:String,arch:String,public_key:String}
+pub(super) struct ManagedHeartbeat{version:String,arch:String,public_key:String,#[serde(default,skip_serializing_if="Option::is_none")] rollback:Option<String>}
 impl ManagedHeartbeat{
-    fn valid(&self)->bool{release::version(&self.version).is_some_and(|v|v>=(0,4,2))&&matches!(self.arch.as_str(),"x86_64"|"aarch64")&&release::valid_public_key(&self.public_key)}
+    fn valid(&self)->bool{release::version(&self.version).is_some_and(|v|v>=(0,4,2))&&matches!(self.arch.as_str(),"x86_64"|"aarch64")&&release::valid_public_key(&self.public_key)&&self.rollback.as_ref().is_none_or(|v|valid_text(v,160))}
     fn eligible(&self,m:&Manifest)->bool{m.compatible(Platform::Linux,&self.arch,&self.version)&&self.public_key==m.public_key}
 }
 fn managed(c:&Connection,id:&str)->Result<Option<(ManagedHeartbeat,i64)>,ApiError>{
-    Ok(c.query_row("SELECT version,arch,public_key,last_seen FROM managed_updaters WHERE device_id=?1",[id],|r|Ok((ManagedHeartbeat{version:r.get(0)?,arch:r.get(1)?,public_key:r.get(2)?},r.get(3)?))).optional()?)
+    Ok(c.query_row("SELECT version,arch,public_key,last_seen FROM managed_updaters WHERE device_id=?1",[id],|r|Ok((ManagedHeartbeat{version:r.get(0)?,arch:r.get(1)?,public_key:r.get(2)?,rollback:None},r.get(3)?))).optional()?)
 }
 
 pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
@@ -100,16 +100,17 @@ pub(super) async fn managed_poll(State(s):State<App>,h:HeaderMap,Path(id):Path<S
     tx.execute("INSERT INTO managed_updaters(device_id,version,arch,public_key,last_seen) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(device_id) DO UPDATE SET version=excluded.version,arch=excluded.arch,public_key=excluded.public_key,last_seen=excluded.last_seen",params![id,r.version,r.arch,r.public_key,now()])?;
     tx.execute("UPDATE devices SET last_seen=?2 WHERE id=?1",params![id,now()])?;
     observe_version(&tx,&id,&r.version,Platform::Linux,&r.arch,Some(&r.public_key),"Confirmed by new managed updater heartbeat")?;
-    let pending_restart:Vec<(String,String)>={let mut q=tx.prepare("SELECT id,manifest FROM agent_releases WHERE device_id=?1 AND status='installed_pending_restart'")?;
-        let rows=q.query_map([&id],|row|Ok((row.get(0)?,row.get(1)?)))?.collect::<Result<Vec<_>,_>>()?;rows};
+    let pending_restart:Vec<(String,String)>={let mut q=tx.prepare("SELECT id,manifest FROM agent_releases WHERE device_id=?1 AND (status='installed_pending_restart' OR (status='running' AND ?2))")?;
+        let rows=q.query_map(params![id,r.rollback.is_some()],|row|Ok((row.get(0)?,row.get(1)?)))?.collect::<Result<Vec<_>,_>>()?;rows};
     for (job,raw) in pending_restart{
         let m=decode(&raw)?;
         if m.version!=r.version{
-            tx.execute("UPDATE agent_releases SET status='failed',message=?3,updated_at=?4 WHERE id=?1 AND device_id=?2 AND status='installed_pending_restart'",params![job,id,format!("Expected agent {}, actual managed updater {}; verify or restore previous binary",m.version,r.version),now()])?;
+            tx.execute("UPDATE agent_releases SET status='failed',message=?3,updated_at=?4 WHERE id=?1 AND device_id=?2 AND status IN ('installed_pending_restart','running')",params![job,id,format!("Expected agent {}, actual managed updater {}; {}",m.version,r.version,r.rollback.as_deref().unwrap_or("verify or restore previous binary")),now()])?;
             audit(&tx,"agent","release.version_mismatch",&id,&m.version)?;
         }
     }
 
+    if r.rollback.is_some(){tx.commit()?;return Ok(Json(None))}
     let row:Option<(String,String,i64)>=tx.query_row("SELECT id,manifest,next_reminder FROM agent_releases WHERE device_id=?1 AND status='queued' ORDER BY created_at LIMIT 1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     let pending=match row{Some((job,raw,next_reminder))=>{
         let m=decode(&raw)?;
@@ -150,11 +151,7 @@ pub(super) async fn report(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(
     tx.execute("UPDATE agent_releases SET status=?3,updated_at=?4,message=?5 WHERE device_id=?1 AND id=?2",params![id,job,status,now(),r.message])?;
     audit(&tx,"agent","release.report",&id,status)?;tx.commit()?;Ok(Json(json!({"status":status})))
 }
-/// Accept a new actual process version, from either the user inventory or
-/// the dedicated system updater. Reports alone never mark an install complete.
-pub(super) fn observe(c:&Connection,id:&str,i:&Inventory)->Result<(),ApiError>{
-    observe_version(c,id,&i.agent_version,i.platform,&i.arch,i.agent_release_key.as_deref(),"Confirmed by inventory from restarted agent")
-}
+/// Confirm only a subsequent actual managed updater heartbeat.
 fn observe_version(c:&Connection,id:&str,version:&str,platform:Platform,arch:&str,key:Option<&str>,message:&str)->Result<(),ApiError>{
     let rows:Vec<(String,String)>={let mut q=c.prepare("SELECT id,manifest FROM agent_releases WHERE device_id=?1 AND status IN ('running','installed_pending_restart','manual_review')")?;let rows=q.query_map([id],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<Vec<_>,_>>()?;rows};
     for (job,raw) in rows{

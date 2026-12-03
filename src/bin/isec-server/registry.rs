@@ -10,7 +10,8 @@ fn active_devices(c:&Connection)->Result<Vec<DeviceMeta>,ApiError>{
     let mut q=c.prepare("SELECT id,label,inventory_revision,inventory_at FROM devices WHERE revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved' ORDER BY label,id")?;
     let rows=q.query_map([],|r|Ok(DeviceMeta{id:r.get(0)?,label:r.get(1)?,revision:r.get(2)?,inventory_at:r.get(3)?}))?.collect::<Result<Vec<_>,_>>()?;Ok(rows)
 }
-struct Entry{revision:i64,status:String,os:String,counts:Value,findings:BTreeMap<String,Vec<Value>>,fixes:BTreeMap<String,Vec<Update>>}
+#[derive(Clone)]struct CatalogItem{source:String,name:String,target:String,installed:Option<String>,candidate:Option<Update>}
+struct Entry{revision:i64,status:String,os:String,os_group:String,updates:Vec<CatalogItem>,counts:Value,findings:BTreeMap<String,Vec<Value>>,fixes:BTreeMap<String,Vec<Update>>}
 #[derive(Clone,Default)]struct Snapshot{feed:Option<FeedStamp>,built_at:Option<i64>,entries:BTreeMap<String,Arc<Entry>>}
 #[derive(Default)]pub(super) struct RegistryState{cache:Mutex<Snapshot>,pub(super) wake:tokio::sync::Notify}
 pub(super) type Registry=Arc<RegistryState>;
@@ -29,6 +30,19 @@ fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>)->Entry{
     let os=inv.as_ref().map(|i|i.os_version.clone()).unwrap_or_default();
     let mut findings:BTreeMap<String,Vec<Value>>=BTreeMap::new();let mut fixes:BTreeMap<String,Vec<Update>>=BTreeMap::new();
     let candidates=inv.as_ref().map(patch::available_plan).unwrap_or(Plan{updates:vec![]});
+    // Available updates are indexed independently of CVE coverage. For
+    // unsupported sources, show the observation but never make it actionable.
+    let os_group=inv.as_ref().map(|i|format!("{} · {}",i.platform.as_str(),i.os_version)).unwrap_or_default();
+    let mut updates=Vec::new();
+    if let Some(i)=inv.as_ref(){
+        let exact:BTreeMap<_,_>=candidates.updates.iter().map(|u|((u.source.as_str(),u.name.as_str(),u.target.as_str()),u)).collect();
+        let mut installed=BTreeMap::new();for p in &i.packages{installed.entry((p.source.as_str(),p.name.as_str())).and_modify(|v|*v=None).or_insert(Some(p.version.as_str()));}
+        let mut seen=BTreeSet::new();
+        for a in &i.available{
+            if !seen.insert((&a.source,&a.name,&a.target)){continue}
+            updates.push(CatalogItem{source:a.source.clone(),name:a.name.clone(),target:a.target.clone(),installed:installed.get(&(a.source.as_str(),a.name.as_str())).copied().flatten().map(str::to_owned),candidate:exact.get(&(a.source.as_str(),a.name.as_str(),a.target.as_str())).map(|u|(**u).clone())});
+        }
+    }
     let apt:BTreeMap<_,_>=candidates.updates.iter().filter(|u|u.source==PatchSource::Apt).map(|u|(u.name.as_str(),u)).collect();
     if let Some(items)=assessment["items"].as_array(){for finding in items{
         let Some(cve)=finding["cve"].as_str()else{continue};findings.entry(cve.to_owned()).or_default().push(finding.clone());
@@ -43,7 +57,7 @@ fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>)->Entry{
         }}
     }}
     let counts=json!({"status":status,"total":assessment["cve_count"],"critical":assessment["critical"],"high":assessment["high"],"fetched_at":assessment["fetched_at"]});
-    Entry{revision:meta.revision,status,os,counts,findings,fixes}
+    Entry{revision:meta.revision,status,os,os_group,updates,counts,findings,fixes}
 }
 fn rebuild(s:&App)->Result<(),ApiError>{
     let feed=stamp(s);let old=snapshot(s);let devices={let c=db(s)?;active_devices(&c)?};let mut entries=BTreeMap::new();
@@ -114,3 +128,69 @@ fn bulk_cves(s:&App,cve:Option<&str>)->Result<Value,ApiError>{
 pub(super) async fn approve_cve(State(s):State<App>,h:HeaderMap,Path(cve):Path<String>)->Api{admin(&s,&h)?;Ok(Json(tokio::task::spawn_blocking(move||bulk_cves(&s,Some(&cve))).await.map_err(|_|bad("bulk approval failed"))??))}
 pub(super) async fn approve_all_cves(State(s):State<App>,h:HeaderMap)->Api{admin(&s,&h)?;Ok(Json(tokio::task::spawn_blocking(move||bulk_cves(&s,None)).await.map_err(|_|bad("bulk approval failed"))??))}
 pub(super) async fn approve_all_updates(State(s):State<App>,h:HeaderMap)->Api{admin(&s,&h)?;Ok(Json(tokio::task::spawn_blocking(move||->Result<Value,ApiError>{let devices={let c=db(&s)?;active_devices(&c)?};Ok(bulk_summary(devices.iter().map(|m|outcome(&s,m,None,None)).collect()))}).await.map_err(|_|bad("bulk approval failed"))??))}
+
+// Fleet patch catalog: group by observed OS, source, package and exact target.
+// Only lightweight cached rows are returned, never full inventory/CVE payloads.
+fn update_entry<'a>(snap:&'a Snapshot,m:&DeviceMeta)->Option<&'a Entry>{
+    snap.entries.get(&m.id).filter(|e|e.revision==m.revision&&!e.os_group.is_empty()).map(Arc::as_ref)
+}
+fn fresh(m:&DeviceMeta)->bool{m.inventory_at.is_some_and(|t|now().saturating_sub(t)<=patch::MAX_INVENTORY_AGE)}
+#[derive(Deserialize)]pub(super) struct UpdateFilter{#[serde(default)]os:String,#[serde(default)]q:String,#[serde(default)]offset:usize,#[serde(default="page_size")]limit:usize}
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct UpdateKey{os:String,source:String,name:String,target:String}
+impl UpdateKey{
+    fn valid(&self)->bool{valid_text(&self.os,300)&&valid_text(&self.source,64)&&valid_text(&self.name,255)&&valid_text(&self.target,255)}
+    fn matches(&self,e:&Entry,u:&CatalogItem)->bool{e.os_group==self.os&&u.source==self.source&&u.name==self.name&&u.target==self.target}
+}
+pub(super) async fn updates(State(s):State<App>,h:HeaderMap,Query(f):Query<UpdateFilter>)->Api{
+    admin(&s,&h)?;
+    let result=tokio::task::spawn_blocking(move||->Result<Value,ApiError>{
+        let devices={let c=db(&s)?;active_devices(&c)?};let snap=snapshot(&s);
+        let mut map=BTreeMap::<(String,String,String,String),(usize,usize)>::new();
+        let mut groups=BTreeMap::<String,(usize,usize,usize)>::new();
+        let mut indexing=0;
+        for m in &devices{
+            let Some(e)=update_entry(&snap,m)else{if m.inventory_at.is_some(){indexing+=1}continue};
+            let g=groups.entry(e.os_group.clone()).or_default();g.0+=1;
+            for u in &e.updates{
+                let eligible=fresh(m)&&u.candidate.is_some();g.1+=1;if eligible{g.2+=1}
+                let row=map.entry((e.os_group.clone(),u.source.clone(),u.name.clone(),u.target.clone())).or_default();row.0+=1;if eligible{row.1+=1}
+            }
+        }
+        let q=f.q.to_ascii_lowercase();
+        let rows:Vec<_>=map.into_iter().filter(|((os,source,name,target),_)|(f.os.is_empty()||os==&f.os)&&(q.is_empty()||[source,name,target].iter().any(|v|v.to_ascii_lowercase().contains(&q)))).collect();
+        let total=rows.len();let items:Vec<_>=rows.into_iter().skip(f.offset).take(f.limit.clamp(1,200)).map(|((os,source,name,target),(devices,eligible))|json!({"os":os,"source":source,"name":name,"target":target,"device_count":devices,"eligible_devices":eligible})).collect();
+        let groups:Vec<_>=groups.into_iter().map(|(os,(devices,updates,eligible))|json!({"os":os,"device_count":devices,"update_count":updates,"eligible_count":eligible})).collect();
+        Ok(json!({"groups":groups,"items":items,"total":total,"indexing":indexing,"devices":devices.len(),"indexed_at":snap.built_at}))
+    }).await.map_err(|_|bad("update catalog failed"))??;
+    Ok(Json(result))
+}
+pub(super) async fn update_detail(State(s):State<App>,h:HeaderMap,Query(k):Query<UpdateKey>)->Api{
+    admin(&s,&h)?;if !k.valid(){return Err(bad("invalid update key"))}
+    let devices={let c=db(&s)?;active_devices(&c)?};let snap=snapshot(&s);let mut rows=Vec::new();
+    for m in &devices{let Some(e)=update_entry(&snap,m)else{continue};for u in &e.updates{if k.matches(e,u){
+        rows.push(json!({"device_id":m.id,"label":m.label,"installed":u.installed,"target":u.target,"inventory_at":m.inventory_at,"eligible":fresh(m)&&u.candidate.is_some()}));
+    }}}
+    if rows.is_empty(){return Err(missing())}Ok(Json(json!({"devices":rows})))
+}
+fn bulk_updates(s:&App,os:&str,key:Option<&UpdateKey>)->Result<Value,ApiError>{
+    let devices={let c=db(s)?;active_devices(&c)?};let snap=snapshot(s);let mut rows=Vec::new();
+    for m in &devices{let Some(e)=update_entry(&snap,m)else{continue};
+        if e.os_group!=os{continue}
+        let matching:Vec<_>=e.updates.iter().filter(|u|key.is_none_or(|k|k.matches(e,u))).collect();
+        if matching.is_empty(){continue}
+        let updates:Vec<_>=matching.iter().filter_map(|u|u.candidate.clone()).collect();
+        if updates.is_empty()||!fresh(m){rows.push(json!({"device_id":m.id,"label":m.label,"result":{"status":"skipped","reason":"unsupported source or stale inventory"}}));continue}
+        rows.push(outcome(s,m,Some(Plan{updates}),Some(m.revision)));
+    }
+    if rows.is_empty(){return Err(conflict("no current matching updates; refresh catalog"))}
+    Ok(bulk_summary(rows))
+}
+pub(super) async fn approve_update(State(s):State<App>,h:HeaderMap,Json(k):Json<UpdateKey>)->Api{
+    admin(&s,&h)?;if !k.valid(){return Err(bad("invalid update key"))}
+    Ok(Json(tokio::task::spawn_blocking(move||bulk_updates(&s,&k.os,Some(&k))).await.map_err(|_|bad("bulk approval failed"))??))
+}
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct OsGroup{os:String}
+pub(super) async fn approve_os(State(s):State<App>,h:HeaderMap,Json(g):Json<OsGroup>)->Api{
+    admin(&s,&h)?;if !valid_text(&g.os,300){return Err(bad("invalid OS group"))}
+    Ok(Json(tokio::task::spawn_blocking(move||bulk_updates(&s,&g.os,None)).await.map_err(|_|bad("bulk approval failed"))??))
+}

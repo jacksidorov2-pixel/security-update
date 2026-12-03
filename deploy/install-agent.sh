@@ -41,7 +41,7 @@ main() {
     [[ "$key" =~ ^[[:xdigit:]]{64}$ ]] || fail 'Неверный формат ключа регистрации.'
     [[ -n "$employee" && "$employee" != root ]] || fail 'При запуске от root укажите имя сотрудника третьим аргументом.'
     local c
-    for c in curl python3 openssl systemctl runuser getent install flock mktemp; do
+    for c in curl python3 openssl systemctl runuser getent install flock mktemp timeout cmp stat sync; do
         command -v "$c" >/dev/null || fail "Требуется $c."
     done
     python3 -c 'import lzma' || fail 'Требуется Python 3 с поддержкой XZ (lzma).'
@@ -112,7 +112,7 @@ PY
     printf '[1/4] Проверка и установка агента ISEC\n'
     local agent=/usr/local/bin/isec-agent pin=/etc/isec-update/agent-release.pub version=''
     # Check trust of any existing binary and pin, including symlinks.
-    python3 - "$agent" "$agent.new" "$agent.previous" "$pin" /etc/isec-update/agent-updater.json /etc/systemd/system/isec-agent-updater.service /etc/systemd/system/isec-agent-updater.timer <<'PY'
+    python3 - "$agent" "$agent.new" "$agent.previous" /usr/local/bin/isec-agent-supervisor /usr/local/bin/isec-agent.known-good "$pin" /etc/isec-update/agent-updater.json /etc/systemd/system/isec-agent-updater.service /etc/systemd/system/isec-agent-updater.timer <<'PY'
 import os,stat,sys
 for p in sys.argv[1:]:
     if not os.path.lexists(p):continue
@@ -177,6 +177,11 @@ PY
             rm -f -- "$agent.new"
             fail "Версия бинарника не соответствует подписанному манифесту."
         fi
+        # Stop any legacy updater before swapping; the new supervisor shares
+        # the already-held installation lock.
+        if [[ -f /etc/systemd/system/isec-agent-updater.service ]]; then
+            systemctl stop isec-agent-updater.service
+        fi
         if [[ -f "$agent" ]]; then cp -a -- "$agent" "$agent.previous"; fi
         mv -fT -- "$agent.new" "$agent"
         printf 'Установлена версия агента: %s\n' "$version"
@@ -222,6 +227,10 @@ PY
 @@USER_UNIT@@
 ISEC_USER_UNIT
     as_user ln -sfn ../isec-agent.service "$user_units/default.target.wants/isec-agent.service"
+    cat > "$tmp/supervisor" <<'ISEC_SUPERVISOR'
+@@SUPERVISOR@@
+ISEC_SUPERVISOR
+    install -o root -g root -m 755 "$tmp/supervisor" /usr/local/bin/isec-agent-supervisor
     cat > "$tmp/updater.service" <<'ISEC_UPDATER_UNIT'
 @@UPDATER_UNIT@@
 ISEC_UPDATER_UNIT

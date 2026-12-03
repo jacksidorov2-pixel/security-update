@@ -31,7 +31,6 @@ fn apt_args(plan:&Plan,simulate:bool)->Vec<String>{
         "-o","APT::Get::allow-Downgrades=false",
         "-o","APT::Get::allow-Change-Held-Packages=false",
     ].into_iter().map(str::to_owned).collect::<Vec<_>>();
-    if plan.updates.iter().all(|u|!u.installed.is_empty()){args.push("--only-upgrade".into());}
     args.push(if simulate{"--simulate"}else{"--assume-yes"}.into());
     args.extend(["install".into(),"--".into()]);
     args.extend(plan.updates.iter().map(|u|format!("{}={}",u.name,u.target)));
@@ -40,7 +39,7 @@ fn apt_args(plan:&Plan,simulate:bool)->Vec<String>{
 fn display_plan(plan:&Plan)->String{
     let mut text=format!("Одобрено обновлений: {}\n\n",plan.updates.len());
     for u in &plan.updates{text.push_str(&format!("[{}] {}: {} → {}\n",u.source.as_str(),u.name,if u.installed.is_empty(){"новый пакет (зависимость)"}else{&u.installed},u.target));}
-    text.push_str("\nСохраните работу. После установки может потребоваться перезагрузка.\n\nПодтвердите, что подключены к корпоративному VPN или офисной сети. Для установки может потребоваться пароль администратора.");
+    text.push_str("\nAPT при необходимости установит или обновит обязательные зависимости. Их список и результат будут переданы в ИБ. Удаление пакетов и понижение версий запрещены.\n\nСохраните работу. После установки может потребоваться перезагрузка.\n\nПодтвердите, что подключены к корпоративному VPN или офисной сети. Для установки может потребоваться пароль администратора.");
     text
 }
 async fn prompt(plan:&Plan,ui:&LocalUi)->Result<Option<&'static str>,Error>{
@@ -235,19 +234,21 @@ impl Agent{
         let preflight=if before.as_ref().is_some_and(|i|patch::matches_installed(&lease.plan,i)){
             preflight(&lease.plan).await
         }else{Err("installed package state changed or inventory unavailable; re-scan and approve again".into())};
+        let mut effective=lease.plan.clone();
         let preflight=match preflight{
             Ok(resolved) if patch::extends_plan(&lease.plan,&resolved)=>{
-                // No privileged command has run yet. The server persists the
-                // exact additional packages and needs a new operator approval.
                 let extra=resolved.updates.len()-lease.plan.updates.len();
-                let result:Result<Value,Error>=async {
+                // Employee consent explicitly includes required dependencies.
+                // Persist the exact transaction for audit before elevation.
+                let result:Result<(),Error>=async {
                     let snapshot=before.as_ref().ok_or("inventory unavailable")?;
                     let _:Value=self.call(Method::POST,"/inventory",Some(snapshot)).await?;
-                    self.call(Method::POST,&format!("/patches/{}/propose",lease.id),Some(&json!({"nonce":lease.nonce,"plan":resolved}))).await
+                    let _:Value=self.call(Method::POST,&format!("/patches/{}/resolve",lease.id),Some(&json!({"nonce":lease.nonce,"plan":resolved}))).await?;
+                    Ok(())
                 }.await;
                 match result{
-                    Ok(_)=>{inform(&ui,&format!("Установка пока не началась.\nAPT обнаружил дополнительные необходимые пакеты: {extra}.\nПолный список передан в ИБ для одобрения. После одобрения появится новый запрос.")).await;return Ok(())},
-                    Err(e)=>Err(format!("APT requires {extra} additional packages; could not submit dependency proposal: {e}").into())
+                    Ok(())=>{effective=resolved;println!("APT: дополнительных обязательных пакетов: {extra}");Ok(())},
+                    Err(e)=>Err(format!("Could not record required dependencies: {e}").into())
                 }
             },
             Ok(resolved) if resolved.updates.len()==lease.plan.updates.len()=>Ok(()),
@@ -263,7 +264,7 @@ impl Agent{
                     let mut cmd=Command::new("/usr/bin/zenity");ui_env(&mut cmd,&ui);
                     cmd.args(["--progress","--pulsate","--auto-close","--no-cancel","--title=ISEC · Установка","--text=Установка одобренных обновлений. Дождитесь завершения."]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn().ok()
                 }else{None};
-                let result=install(&lease.plan,&ui).await;
+                let result=install(&effective,&ui).await;
                 if let Some(child)=progress.as_mut(){drop(child.stdin.take());let _=child.kill().await;}
                 match result{
                     Ok((0,_))=>(Some(0),"Native updater finished; package versions verified separately".into()),
@@ -273,17 +274,17 @@ impl Agent{
             }
         };
         let after=tokio::time::timeout(Duration::from_secs(600),inventory::collect()).await.ok();
-        let verified=after.as_ref().is_some_and(|i|patch::plan_verified(&lease.plan,i));
+        let verified=after.as_ref().is_some_and(|i|patch::plan_verified(&effective,i));
         if let Some(snapshot)=&after{
             if let Err(e)=self.call::<Value,_>(Method::POST,"/inventory",Some(snapshot)).await{eprintln!("Post-install inventory delivery failed: {e}")}
         }
         let report=Report{nonce:lease.nonce,exit_code,message:diagnostic(&message,480),reboot_required:after.as_ref().and_then(|i|i.reboot_required),inventory_verified:verified,
-            packages:patch::results(&lease.plan,after.as_ref())};
+            packages:patch::results(&effective,after.as_ref())};
         let done=report.packages.iter().filter(|p|p.after.as_ref()==Some(&p.target)).count();
         let state=self.patch_report(&lease.id,&report).await?;
         let heading=if message.starts_with("Installation not started:")||message.starts_with("Installation could not start:"){"Установка не началась."}else{"Обновление завершилось."};
         let reason=if state=="succeeded"||state=="reboot_required" {String::new()}else{format!("\nПричина: {}\n",report.message)};
-        let text=format!("{heading}\nПодтверждена целевая версия: {done} из {}.\nСтатус: {}.{reason}\n{}\nРезультат передан в отдел ИБ.",lease.plan.updates.len(),
+        let text=format!("{heading}\nПодтверждена целевая версия: {done} из {}.\nДополнительных зависимостей: {}.\nСтатус: {}.{reason}\n{}\nРезультат передан в отдел ИБ.",effective.updates.len(),effective.updates.len()-lease.plan.updates.len(),
             match state.as_str(){"succeeded"=>"Установлено","reboot_required"=>"Необходима перезагрузка","failed"=>"Ошибка",_=>"Требуется проверка"},
             if report.reboot_required==Some(true){"Сохраните работу и перезагрузите устройство вручную."}else{""});
         inform(&ui,&text).await;Ok(())
