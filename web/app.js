@@ -77,27 +77,29 @@ function drawVulnerabilities(c,a,feed){
 }
 function drawAgentReleases(c,d,inv){
   title(c,'Обновление самого агента');
-  c.append(row('Установленная версия','',d.agent_version||'—'));
-  if(inv?.agent_release_key)c.append(row('Ключ подписи установлен','Отпечаток публичного ключа',inv.agent_release_key.slice(0,16)+'…'));
-  else c.append(el('p','muted','Для централизованного обновления требуется агент 0.4.1 и однократная установка доверенного публичного ключа.'));
-  const cat=detail.release_catalog;
+  c.append(row('Версия пользовательского агента','По последней инвентаризации',d.agent_version||'—'));
+  const cat=detail.release_catalog, worker=cat?.managed_updater;
+  c.append(el('p','muted','Тихое обновление только самого агента. Установка ОС и приложений по-прежнему требует согласия сотрудника.'));
+  if(worker){
+    c.append(row('Системный модуль обновления',worker.online?'На связи · '+time(worker.last_seen):'Последняя связь: '+time(worker.last_seen),worker.version));
+    c.append(row('Доверенный ключ подписи','Отпечаток публичного ключа',worker.public_key.slice(0,16)+'…'));
+  }else c.append(el('p','warning','Требуется агент 0.4.2 и однократное развёртывание системного модуля обновления.'));
   if(cat?.status==='published'){
     const m=cat.manifest;
     c.append(row('Опубликованная версия',m.platform+' · '+m.arch+' · '+(m.size/1048576).toFixed(1)+' МБ',m.version));
     c.append(el('p','muted','SHA-256: '+m.sha256));
     const b=button('↑ Назначить обновление агента',async()=>{
-      if(!confirm('Назначить подписанное обновление агента до '+m.version+'? Сотрудник подтвердит установку.'))return;
+      if(!confirm('Назначить подписанное обновление агента до '+m.version+'? Установка и перезапуск выполнятся в фоне, без действий сотрудника.'))return;
       try{await api('/devices/'+d.id+'/releases','POST',{sha256:m.sha256});await refresh()}catch(e){error(e)}
     },'primary');
     b.disabled=!cat.eligible||d.revoked||d.approval!=='approved';
-    c.append(b);if(!cat.eligible)c.append(el('p','muted','Текущая версия, архитектура или ключ подписи не подходят для этого релиза.'));
+    c.append(b);if(!cat.eligible)c.append(el('p','muted','Системный модуль не настроен, давно не выходил на связь, либо версия, архитектура или ключ не подходят.'));
   }else c.append(el('p','muted','На сервере ещё не опубликован подписанный релиз агента.'));
   title(c,'История назначений агента');
   for(const r of detail.agent_releases||[]){
-    const body=add(el('div'),el('b','','Версия '+r.manifest.version),el('small','',time(r.created_at)),el('small','',r.message||'Ожидает сотрудника'));
-    if(r.status==='awaiting_user')body.append(el('small','','Следующее уведомление: '+time(r.next_reminder)));
-    const side=add(el('div'),pill(labels[r.status]||r.status,r.status==='succeeded'?'ok':'warning'));
-    if(['awaiting_user','manual_review'].includes(r.status))side.append(button('Закрыть',async()=>{if(confirm('Отозвать задание обновления агента?'))try{await api('/devices/'+d.id+'/releases/'+r.id+'/cancel','POST');await refresh()}catch(e){error(e)}}));
+    const body=add(el('div'),el('b','','Версия '+r.manifest.version),el('small','',time(r.created_at)),el('small','',r.message||'Ожидает системного модуля'));
+    const side=add(el('div'),pill(r.status==='succeeded'?'Новая версия подтверждена':labels[r.status]||r.status,r.status==='succeeded'?'ok':r.status==='failed'?'bad':'warning'));
+    if(['queued','manual_review'].includes(r.status))side.append(button('Закрыть',async()=>{if(confirm('Отозвать задание обновления агента?'))try{await api('/devices/'+d.id+'/releases/'+r.id+'/cancel','POST');await refresh()}catch(e){error(e)}}));
     c.append(add(el('div','list-row'),body,side));
   }
 }

@@ -19,7 +19,20 @@ jobs:
       - run: cargo test --all-targets
       - run: cargo build --bins
       - run: python3 tests/smoke.py
-      - run: python3 tests/tls_smoke.py
+      - name: Verify real headless signed agent upgrade
+        run: |
+          cp Cargo.toml target/managed-test-Cargo.toml
+          cp Cargo.lock target/managed-test-Cargo.lock
+          cp target/debug/isec-agent target/managed-old
+          trap 'cp target/managed-test-Cargo.toml Cargo.toml; cp target/managed-test-Cargo.lock Cargo.lock; cp target/managed-old target/debug/isec-agent' EXIT
+          sed -i 's/^version = "0.4.2"/version = "0.4.3"/' Cargo.toml
+          cargo build --bin isec-agent
+          cp target/debug/isec-agent target/managed-candidate
+          strip target/managed-candidate target/managed-old
+          cp target/managed-test-Cargo.toml Cargo.toml
+          cp target/managed-test-Cargo.lock Cargo.lock
+          cp target/managed-old target/debug/isec-agent
+          ISEC_MANAGED_TEST_BINARY="$PWD/target/managed-candidate" python3 tests/tls_smoke.py
       - name: Verify live Canonical OSV archive
         run: python3 tests/osv_live_smoke.py
         timeout-minutes: 10
@@ -28,7 +41,7 @@ jobs:
       - name: Stage pilot bundle
         run: |
           mkdir -p dist
-          cp target/release/isec-agent target/release/isec-server deploy/isec-agent.service deploy/isec-server.service README.md Cargo.lock dist/
+          cp target/release/isec-agent target/release/isec-server deploy/isec-agent.service deploy/isec-agent-updater.service deploy/isec-agent-updater.timer deploy/isec-server.service README.md Cargo.lock dist/
       - uses: actions/upload-artifact@v4
         with:
           name: isec-linux-x86_64

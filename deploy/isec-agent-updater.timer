@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll the ISEC server for approved signed agent releases
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+Unit=isec-agent-updater.service
+
+[Install]
+WantedBy=timers.target

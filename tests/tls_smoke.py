@@ -39,6 +39,54 @@ def call(base, path, token=None, body=None, status=200, context=None, method=Non
         assert err.code == status, (path, err.code, status, err.read())
         return None
 
+def verify_managed_update(root, ca, http, https, device, tls):
+    """Run the same fixed-path, root-only command as the timer on an ephemeral CI runner."""
+    candidate = os.environ.get('ISEC_MANAGED_TEST_BINARY')
+    if not candidate:
+        return
+    assert os.environ.get('GITHUB_ACTIONS') == 'true', 'privileged integration test is CI-only'
+    installed = Path('/usr/local/bin/isec-agent')
+    previous = Path('/usr/local/bin/isec-agent.previous')
+    protected = Path('/etc/isec-update')
+    for path in (installed, previous, protected):
+        assert not os.path.lexists(path), f'refusing to overwrite {path}'
+    def sudo(*args, check=True):
+        return subprocess.run(['sudo','-n',*map(str,args)], check=check, timeout=90)
+    signing=root/'release-key'
+    published=root/'agent-releases'
+    subprocess.run(['target/debug/isec-server','release-keygen',str(signing)],check=True)
+    subprocess.run(['target/debug/isec-server','sign-agent-release',str(signing/'private.pkcs8'),candidate,'0.4.3','x86_64',str(published)],check=True)
+    manifest=json.loads((published/'current.json').read_text())
+    ap='/api/v1/admin/devices/'+device['device_id']
+    cfg=root/'root-updater.json'
+    cfg.write_text(json.dumps(dict(device,ca_certificate='/etc/isec-update/server-ca.pem')))
+    cfg.chmod(0o600)
+    old=Path('target/debug/isec-agent')
+    try:
+        sudo('install','-d','-o','root','-g','root','-m','755',protected)
+        sudo('install','-o','root','-g','root','-m','644',ca,protected/'server-ca.pem')
+        sudo('install','-o','root','-g','root','-m','644',signing/'agent-release.pub',protected/'agent-release.pub')
+        sudo('install','-o','root','-g','root','-m','600',cfg,protected/'agent-updater.json')
+        sudo('install','-o','root','-g','root','-m','755',old,installed)
+        assert subprocess.run([str(installed),'managed-update'],capture_output=True,timeout=10).returncode!=0
+        sudo(installed,'managed-update')  # actual root heartbeat without desktop
+        assert call(http,ap,ADMIN)['release_catalog']['eligible']
+        job=call(http,ap+'/releases',ADMIN,{'sha256':manifest['sha256']})
+        sudo(installed,'managed-update')  # signed payload, atomic install and report
+        assert subprocess.check_output([str(installed),'--version'],text=True).strip()=='0.4.3'
+        assert installed.read_bytes()==Path(candidate).read_bytes()
+        assert previous.read_bytes()==old.read_bytes()
+        rs=call(http,ap,ADMIN)['agent_releases']
+        assert next(x for x in rs if x['id']==job['id'])['status']=='installed_pending_restart'
+        sudo(installed,'managed-update')  # next timer invocation confirms actual new executable
+        detail=call(http,ap,ADMIN)
+        assert detail['release_catalog']['managed_updater']['version']=='0.4.3'
+        assert next(x for x in detail['agent_releases'] if x['id']==job['id'])['status']=='succeeded'
+        print('PASS: real root-only headless 0.4.2 -> 0.4.3 HTTPS agent replacement, backup and verified next execution',flush=True)
+    finally:
+        sudo('rm','-f',installed,previous,check=False)
+        sudo('rm','-rf',protected,check=False)
+
 with tempfile.TemporaryDirectory() as work:
     root = Path(work)
     ca, ca_key = root/'ca.pem', root/'ca.key'
@@ -83,7 +131,7 @@ with tempfile.TemporaryDirectory() as work:
                 time.sleep(.1)
         else:
             raise AssertionError(f'TLS listener did not start: {last_error}')
-        assert b'0.4.1' in call(http, '/')
+        assert b'0.4.2' in call(http, '/')
         for path in ['/', '/app.js', '/style.css', '/api/v1/admin/devices',
                      '/api/v1/admin/enrollment-keys', '/api/v1/admin/audit', '/api/v1/admin/devices/test/patches', '/api/v1/admin/vulnerability-feed', '/api/v1/admin/devices/test/releases']:
             tls(path, token=ADMIN, status=404)
@@ -123,6 +171,7 @@ with tempfile.TemporaryDirectory() as work:
             assert tls(ap+'/status',token=device['token'])['approval']=='approved'
             tls(ap+'/poll', token=device['token'], body={})
             assert tls(ap+'/patches/pending',token=device['token']) is None
+            verify_managed_update(root,ca,http,https,device,tls)
         print('PASS: native HTTPS, strict certificate validation, no plaintext, isolated admin routes, TLS agent registration')
     finally:
         p.terminate()
