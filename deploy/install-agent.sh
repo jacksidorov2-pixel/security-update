@@ -110,9 +110,9 @@ if c.get("server","").rstrip("/")!=sys.argv[2] or c.get("allow_local_http") or c
 PY
     fi
     printf '[1/4] Проверка и установка агента ISEC\n'
-    local agent=/usr/local/bin/isec-agent pin=/etc/isec-update/agent-release.pub version=''
+    local agent=/usr/local/bin/isec-agent previous=/usr/local/bin/isec-agent.previous pin=/etc/isec-update/agent-release.pub version=''
     # Check trust of any existing binary and pin, including symlinks.
-    python3 - "$agent" "$agent.new" "$agent.previous" /usr/local/bin/isec-agent-supervisor /usr/local/bin/isec-agent.known-good "$pin" /etc/isec-update/agent-updater.json /etc/systemd/system/isec-agent-updater.service /etc/systemd/system/isec-agent-updater.timer <<'PY'
+    python3 - "$agent" "$agent.new" "$previous" /usr/local/bin/isec-agent.payload /usr/local/bin/isec-agent.payload.new /usr/local/bin/isec-agent-supervisor /usr/local/bin/isec-agent.known-good "$pin" /etc/isec-update/agent-updater.json /etc/systemd/system/isec-agent-updater.service /etc/systemd/system/isec-agent-updater.timer <<'PY'
 import os,stat,sys
 for p in sys.argv[1:]:
     if not os.path.lexists(p):continue
@@ -120,6 +120,12 @@ for p in sys.argv[1:]:
     if s.st_uid!=0 or s.st_mode&0o022 or not stat.S_ISREG(s.st_mode):
         raise SystemExit(f"Незащищённый файл: {p}")
 PY
+    # A legacy station may already have the remotely migrated dispatcher.
+    # Preserve it and update only the signed payload during manual maintenance.
+    local entry_prefix=$'#!/bin/bash\n# ISEC_STABLE_ENTRYPOINT_V1\n'
+    if [[ -f "$agent" ]] && cmp -n "${#entry_prefix}" -s <(printf '%s' "$entry_prefix") "$agent"; then
+        agent=/usr/local/bin/isec-agent.payload
+    fi
     if [[ -f "$agent" ]]; then version="$(as_user "$agent" --version 2>/dev/null || true)"; fi
     if [[ "$upgrade" == 1 ]] || ! python3 - "$version" <<'PY'
 import re,sys
@@ -182,7 +188,7 @@ PY
         if [[ -f /etc/systemd/system/isec-agent-updater.service ]]; then
             systemctl stop isec-agent-updater.service
         fi
-        if [[ -f "$agent" ]]; then cp -a -- "$agent" "$agent.previous"; fi
+        if [[ -f "$agent" ]]; then cp -a -- "$agent" "$previous"; fi
         mv -fT -- "$agent.new" "$agent"
         printf 'Установлена версия агента: %s\n' "$version"
     else

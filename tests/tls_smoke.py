@@ -163,15 +163,18 @@ def verify_managed_update(root, ca, http, https, device, tls):
     previous = Path('/usr/local/bin/isec-agent.previous')
     good = Path('/usr/local/bin/isec-agent.known-good')
     supervisor = Path.cwd()/'deploy/isec-agent-supervisor.sh'
+    payload = Path('/usr/local/bin/isec-agent.payload')
+    installed_supervisor = Path('/usr/local/bin/isec-agent-supervisor')
+    unit = Path('/etc/systemd/system/isec-agent-updater.service')
     protected = Path('/etc/isec-update')
-    for path in (installed, previous, good, protected):
+    for path in (installed, previous, good, protected, payload, installed_supervisor, unit):
         assert not os.path.lexists(path), f'refusing to overwrite {path}'
     def sudo(*args, check=True):
         return subprocess.run(['sudo','-n',*map(str,args)], check=check, timeout=90)
     signing=root/'release-key'
     published=root/'agent-releases'
     subprocess.run(['target/debug/isec-server','release-keygen',str(signing)],check=True)
-    subprocess.run(['target/debug/isec-server','sign-agent-release',str(signing/'private.pkcs8'),candidate,'0.4.11','x86_64',str(published)],check=True)
+    subprocess.run(['target/debug/isec-server','sign-agent-release',str(signing/'private.pkcs8'),candidate,'0.4.12','x86_64',str(published)],check=True)
     manifest=json.loads((published/'current.json').read_text())
     ap='/api/v1/admin/devices/'+device['device_id']
     cfg=root/'root-updater.json'
@@ -217,40 +220,63 @@ def verify_managed_update(root, ca, http, https, device, tls):
         sudo(installed,'managed-update')
         assert local_pub.read_text().strip()==manifest['public_key']
         server_pub.write_bytes((signing/'agent-release.pub').read_bytes())
-        job=call(http,ap+'/releases',ADMIN,{'sha256':manifest['sha256']})
-        sudo('bash',supervisor)  # stable supervisor saves known-good and verifies candidate
+        # A fresh 0.4.11 direct installation still works under the current supervisor.
+        sudo('bash',supervisor)
+        assert good.read_bytes()==old.read_bytes()
+        # Simulate the original unit left on a station upgraded remotely.
+        legacy = root/'legacy.service'
+        legacy.write_text('[Service]\nExecStart=/usr/local/bin/isec-agent managed-update\nProtectSystem=strict\nReadWritePaths=/usr/local/bin /etc/isec-update\n')
+        sudo('install','-o','root','-g','root','-m','644',legacy,unit)
+        sudo(installed,'managed-update')
+        entry_bytes=installed.read_bytes()
+        assert entry_bytes.startswith(b'#!/bin/bash\n# ISEC_STABLE_ENTRYPOINT_V1\n')
+        assert entry_bytes==(Path.cwd()/'deploy/isec-agent-entrypoint.sh').read_bytes()
+        assert installed_supervisor.read_bytes()==supervisor.read_bytes()
+        assert payload.read_bytes()==old.read_bytes()
+        assert good.read_bytes()==old.read_bytes()
+        assert unit.read_bytes()==legacy.read_bytes()
         assert subprocess.check_output([str(installed),'--version'],text=True).strip()=='0.4.11'
-        assert installed.read_bytes()==Path(candidate).read_bytes()
+        print('PASS: existing systemd unit migrated automatically without modification',flush=True)
+        job=call(http,ap+'/releases',ADMIN,{'sha256':manifest['sha256']})
+        sudo(installed,'managed-update')  # unchanged legacy command now calls supervisor
+        assert subprocess.check_output([str(installed),'--version'],text=True).strip()=='0.4.12'
+        assert payload.read_bytes()==Path(candidate).read_bytes()
+        assert installed.read_bytes()==entry_bytes
+        assert unit.read_bytes()==legacy.read_bytes()
         assert previous.read_bytes()==old.read_bytes()
         rs=call(http,ap,ADMIN)['agent_releases']
         assert next(x for x in rs if x['id']==job['id'])['status']=='installed_pending_restart'
-        sudo('bash',supervisor)  # next timer confirms new executable
+        sudo(installed,'managed-update')  # next timer confirms new executable
         detail=call(http,ap,ADMIN)
-        assert detail['release_catalog']['managed_updater']['version']=='0.4.11'
+        assert detail['release_catalog']['managed_updater']['version']=='0.4.12'
         assert next(x for x in detail['agent_releases'] if x['id']==job['id'])['status']=='succeeded'
-        print('PASS: real root-only headless 0.4.10 -> 0.4.11 HTTPS auto-pin, immutable trust, agent replacement, backup and verified next execution',flush=True)
+        print('PASS: real root-only headless 0.4.11 -> 0.4.12 HTTPS auto-pin, immutable trust, agent replacement, backup and verified next execution',flush=True)
         assert good.read_bytes()==Path(candidate).read_bytes()
         # A valid signature and embedded version do not prove executable
         # startup. Deliberately sign an invalid ELF fixture on disposable CI.
         broken=root/'invalid-agent'
         b=bytearray(64);b[:7]=b'\x7fELF\x02\x01\x01';b[16:18]=(3).to_bytes(2,'little');b[18:20]=(62).to_bytes(2,'little')
-        broken.write_bytes(b+b'\0ISEC-AGENT-IDENTITY-V1:0.4.12\0')
-        subprocess.run(['target/debug/isec-server','sign-agent-release',str(signing/'private.pkcs8'),str(broken),'0.4.12','x86_64',str(published)],check=True)
+        broken.write_bytes(b+b'\0ISEC-AGENT-IDENTITY-V1:0.4.13\0')
+        subprocess.run(['target/debug/isec-server','sign-agent-release',str(signing/'private.pkcs8'),str(broken),'0.4.13','x86_64',str(published)],check=True)
         bad_manifest=json.loads((published/'current.json').read_text())
         bad_job=call(http,ap+'/releases',ADMIN,{'sha256':bad_manifest['sha256']})
-        assert sudo('bash',supervisor,check=False).returncode!=0
-        assert installed.read_bytes()==Path(candidate).read_bytes()
+        assert sudo(installed,'managed-update',check=False).returncode!=0
+        assert payload.read_bytes()==Path(candidate).read_bytes()
+        assert installed.read_bytes()==entry_bytes
+        assert unit.read_bytes()==legacy.read_bytes()
         assert good.read_bytes()==Path(candidate).read_bytes()
         bad_result=next(x for x in call(http,ap,ADMIN)['agent_releases'] if x['id']==bad_job['id'])
         assert bad_result['status']=='failed' and 'last-known-good restored' in bad_result['message'],bad_result
         # Recovery remains possible if the installed file disappears between runs.
-        sudo('rm','-f',installed)
-        assert sudo('bash',supervisor,check=False).returncode!=0
-        assert installed.read_bytes()==Path(candidate).read_bytes()
+        sudo('rm','-f',payload)
+        assert sudo(installed,'managed-update',check=False).returncode!=0
+        assert payload.read_bytes()==Path(candidate).read_bytes()
+        assert installed.read_bytes()==entry_bytes
+        assert unit.read_bytes()==legacy.read_bytes()
         print('PASS: independent supervisor restored signed-but-unlaunchable agent, reported rollback, recovered missing executable',flush=True)
 
     finally:
-        sudo('rm','-f',installed,previous,good,check=False)
+        sudo('rm','-f',installed,previous,good,payload,installed_supervisor,unit,check=False)
         sudo('rm','-rf',protected,check=False)
         for directory,uid,gid,mode in reversed(changed):
             sudo('chown',f'{uid}:{gid}',directory,check=False)
@@ -309,9 +335,9 @@ with tempfile.TemporaryDirectory() as work:
                 time.sleep(.1)
         else:
             raise AssertionError(f'TLS listener did not start: {last_error}')
-        assert b'0.4.10' in call(http, '/')
-        assert portal('/healthz')['version']=='0.4.10'
-        assert b'0.4.10' in portal('/')
+        assert b'0.4.11' in call(http, '/')
+        assert portal('/healthz')['version']=='0.4.11'
+        assert b'0.4.11' in portal('/')
         assert b'function' in portal('/app.js')
         assert portal('/style.css')
         portal('/api/v1/admin/devices',status=401)

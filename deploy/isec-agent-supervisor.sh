@@ -3,7 +3,8 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 umask 077
-agent=/usr/local/bin/isec-agent
+entry=/usr/local/bin/isec-agent
+agent="$entry"
 good=/usr/local/bin/isec-agent.known-good
 lock=/etc/isec-update/install.lock
 # Installation and the stable supervisor share a lock.
@@ -26,6 +27,12 @@ trusted() {
     mode="$(stat -c %a "$1")"
     (( (8#$mode & 022) == 0 ))
 }
+# Detect the immutable compatibility entrypoint. This remains true even
+# if the payload is missing or cannot execute, so restoration targets it.
+prefix=$'#!/bin/bash\n# ISEC_STABLE_ENTRYPOINT_V1\n'
+if trusted "$entry" && cmp -n "${#prefix}" -s <(printf '%s' "$prefix") "$entry"; then
+    agent=/usr/local/bin/isec-agent.payload
+fi
 health() {
     local v major minor patch
     trusted "$1" || return 1
@@ -33,6 +40,9 @@ health() {
     [[ "$v" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]] || return 1
     IFS=. read -r major minor patch <<< "$v"
     (( major > 0 || minor > 4 || (minor == 4 && patch >= 7) )) || return 1
+    if [[ "$agent" != "$entry" ]]; then
+        (( major > 0 || minor > 4 || (minor == 4 && patch >= 11) )) || return 1
+    fi
     # 0.4.10+ explicitly checks the local startup/config/trust path without network.
     # Older, already deployed 0.4.7–0.4.9 understand only --version.
     if (( major > 0 || minor > 4 || (minor == 4 && patch >= 10) )); then

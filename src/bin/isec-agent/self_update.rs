@@ -2,6 +2,13 @@ use super::*;
 use isec_update_center::release::{self,Assignment,Claim,Manifest};
 
 const CONFIG:&str="/etc/isec-update/agent-updater.json";
+const PAYLOAD:&str="/usr/local/bin/isec-agent.payload";
+const SUPERVISOR:&str="/usr/local/bin/isec-agent-supervisor";
+const GOOD:&str="/usr/local/bin/isec-agent.known-good";
+const LEGACY_UNIT:&str="/etc/systemd/system/isec-agent-updater.service";
+const LOCK:&str="/etc/isec-update/install.lock";
+const ENTRYPOINT:&[u8]=include_bytes!("../../../deploy/isec-agent-entrypoint.sh");
+const SUPERVISOR_SCRIPT:&[u8]=include_bytes!("../../../deploy/isec-agent-supervisor.sh");
 
 fn require_root()->Result<(),Error>{
     if !cfg!(target_os="linux"){return Err("managed agent updater only supports Linux".into())}
@@ -26,22 +33,86 @@ pub(super) fn health()->Result<(),Error>{
     // managed-update, but never perform a network request or install anything.
     managed_agent(&std::env::current_exe()?)?; Ok(())
 }
+// The old system service may modify only /usr/local/bin and /etc/isec-update.
+// Leave that service and its sandbox intact. The compatibility entrypoint
+// dispatches old ExecStart=... managed-update to a stable watchdog.
+pub(super) fn installed_path()->Option<PathBuf>{
+    let p=std::env::current_exe().ok()?;
+    (p==Path::new(release::AGENT_PATH)||p==Path::new(PAYLOAD)).then_some(p)
+}
+fn legacy_unit()->Result<bool,Error>{
+    let path=Path::new(LEGACY_UNIT);
+    match std::fs::symlink_metadata(path){
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),
+        Err(e)=>Err(e.into()),
+        Ok(_)=>{
+            release::trusted_path(path,true)?;
+            let raw=release::read_bounded(path,64*1024)?;
+            Ok(std::str::from_utf8(&raw)?.lines().any(|l|l.trim()=="ExecStart=/usr/local/bin/isec-agent managed-update"))
+        }
+    }
+}
+fn protected_optional(path:&Path)->Result<(),Error>{
+    match std::fs::symlink_metadata(path){
+        Ok(_)=>release::trusted_path(path,true),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),
+        Err(e)=>Err(e.into())
+    }
+}
+/// Run only under the fixed installer lock, via the installed signed agent.
+/// Write the dispatch entrypoint LAST; every prior failure leaves the old
+/// service's executable in place. The former direct-layout backup is retained
+/// for manual recovery, but cannot be used as a payload rollback.
+pub(super) fn migrate_legacy()->Result<(),Error>{
+    require_root()?;
+    let entry=Path::new(release::AGENT_PATH);
+    if installed_path().as_deref()!=Some(entry)||!legacy_unit()?{return Err("legacy migration requires old service and installed direct agent".into())}
+    managed_agent(entry)?;
+    let parent=entry.parent().ok_or("missing agent directory")?;
+    release::trusted_path(parent,false)?;
+    for path in [PAYLOAD,SUPERVISOR,GOOD]{protected_optional(Path::new(path))?}
+    let bytes=release::read_bounded(entry,release::MAX_BINARY)?;
+    release::verify_identity(&bytes,isec_update_center::AGENT_VERSION,std::env::consts::ARCH)?;
+    // The current signed binary has launched and initialized successfully.
+    write_executable(parent,Path::new(PAYLOAD),&bytes)?;
+    write_executable(parent,Path::new(GOOD),&bytes)?;
+    write_executable(parent,Path::new(SUPERVISOR),SUPERVISOR_SCRIPT)?;
+    std::fs::File::open(parent)?.sync_all()?;
+    write_executable(parent,entry,ENTRYPOINT)?;
+    std::fs::File::open(parent)?.sync_all()?;
+    println!("ISEC: migrated legacy service to independent Supervisor; systemd unit unchanged");
+    Ok(())
+}
 pub(super) async fn managed()->Result<(),Error>{
-    let agent=managed_agent(Path::new(release::AGENT_PATH))?;
-    if agent.approved().await?{agent.managed_release().await?;}
+    require_root()?;
+    let path=installed_path().ok_or("managed update must run from a fixed installed path")?;
+    let agent=managed_agent(&path)?;
+    if path==Path::new(release::AGENT_PATH)&&legacy_unit()?{
+        release::trusted_path(Path::new(LOCK).parent().ok_or("missing lock directory")?,false)?;
+        protected_optional(Path::new(LOCK))?;
+        let status=std::process::Command::new("/usr/bin/flock")
+            .args(["-n",LOCK,release::AGENT_PATH,"managed-migrate"]).status()?;
+        if !status.success(){return Err("legacy supervisor migration failed or installer lock busy; retry on next timer".into())}
+        // Release the flock child before starting the watchdog itself. Stop
+        // this old process from ever replacing the new stable entrypoint.
+        #[cfg(target_os="linux")]{use std::os::unix::process::CommandExt;
+            return Err(std::process::Command::new(SUPERVISOR).exec().into())}
+        #[cfg(not(target_os="linux"))]{return Err("Linux required".into())}
+    }
+    if agent.approved().await?{agent.managed_release(&path).await?;}
     Ok(())
 }
 
 /// The ordinary user process notices an atomic replacement, then lets its
-/// existing Restart=on-failure user unit start the new binary. No root
-/// access to the user's session, and no restart while a local patch is active.
-pub(super) fn replaced()->bool{
+/// existing Restart=on-failure user unit start the new binary. Capture the
+/// actual installed executable at startup; current_exe can later be deleted.
+pub(super) fn replaced(path:&Path)->bool{
     #[cfg(target_os="linux")]{
         let running=std::fs::metadata("/proc/self/exe");
-        let installed=std::fs::metadata(release::AGENT_PATH);
+        let installed=std::fs::metadata(path);
         matches!((running,installed),(Ok(a),Ok(b)) if a.dev()!=b.dev()||a.ino()!=b.ino())
     }
-    #[cfg(not(target_os="linux"))]{false}
+    #[cfg(not(target_os="linux"))]{let _=path;false}
 }
 fn write_executable(parent:&Path,path:&Path,bytes:&[u8])->Result<(),Error>{
     #[cfg(unix)]use std::os::unix::fs::PermissionsExt;
@@ -97,7 +168,7 @@ impl Agent{
         println!("Initial agent signing key pinned from trusted HTTPS server");
         release::pinned_key()
     }
-    async fn managed_release(&self)->Result<(),Error>{
+    async fn managed_release(&self,path:&Path)->Result<(),Error>{
         let pin=self.acquire_pin().await?;
         // A poll is a heartbeat from the actual executable, independent of
         // the employee desktop/session. It also confirms a previous install.
@@ -112,8 +183,8 @@ impl Agent{
         if claim.id!=a.id||claim.manifest!=a.manifest||!valid_text(&claim.nonce,128){return Err("invalid agent release lease".into())}
         let attempt:Result<(),Error>=async{
             let bytes=self.download_release(&claim,&pin).await?;
-            release::trusted_path(Path::new(release::AGENT_PATH),true)?;
-            install_signed(Path::new(release::AGENT_PATH),&claim.manifest,&pin,&bytes,isec_update_center::AGENT_VERSION)
+            release::trusted_path(path,true)?;
+            install_signed(path,&claim.manifest,&pin,&bytes,isec_update_center::AGENT_VERSION)
         }.await;
         let installed=attempt.is_ok();
         let message=match &attempt{Ok(())=>"Signed binary installed; awaiting new managed updater heartbeat".to_owned(),Err(e)=>format!("Agent update failed: {e}")};
