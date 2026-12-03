@@ -1,0 +1,60 @@
+//! Lightweight tab-specific operator queries; CVE matching only on demand.
+use super::*;
+use std::{collections::VecDeque,time::{SystemTime,Instant,Duration}};
+#[derive(Clone,PartialEq,Eq)]pub(super) struct CacheKey{inventory:[u8;32],modified:SystemTime,size:u64}
+pub(super) type AssessmentCache=Arc<Mutex<VecDeque<(CacheKey,Instant,Value)>>>;
+fn assessment_key(path:&std::path::Path,raw:&str)->Option<CacheKey>{
+    let m=std::fs::metadata(path).ok()?;Some(CacheKey{inventory:digest(raw),modified:m.modified().ok()?,size:m.len()})
+}
+async fn assess(s:&App,raw:Option<String>)->Value{
+    let key=raw.as_ref().and_then(|r|assessment_key(&s.vulnerability_cache,r));
+    if let Some(k)=&key{if let Ok(c)=s.assessment_cache.lock(){
+        if let Some((_,_,v))=c.iter().find(|(old,at,_)|old==k&&at.elapsed()<Duration::from_secs(300)){return v.clone()}
+    }}
+    let path=s.vulnerability_cache.clone();
+    let value=tokio::task::spawn_blocking(move||{let inv=raw.and_then(|r|serde_json::from_str::<Inventory>(&r).ok());vulnerability::assess(&path,inv.as_ref())}).await.unwrap_or_else(|_|json!({"status":"feed_unavailable","items":[]}));
+    if matches!(value.get("status").and_then(Value::as_str),Some("ok"|"stale"|"release_not_covered")){
+        if let (Some(k),Ok(mut c))=(key,s.assessment_cache.lock()){
+            c.retain(|(old,_,_)|old!=&k);c.push_front((k,Instant::now(),value.clone()));c.truncate(24);
+        }
+    }
+    value
+}
+fn inventory_raw(c:&Connection,id:&str)->Result<Option<String>,ApiError>{
+    c.query_row("SELECT inventory_json FROM devices WHERE id=?1",[id],|r|r.get(0)).optional()?.ok_or_else(missing)
+}
+pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):Path<(String,String)>)->Api{
+    admin(&s,&h)?;
+    if section=="vulnerabilities"{
+        let raw={let c=db(&s)?;inventory_raw(&c,&id)?};
+        return Ok(Json(json!({"assessment":assess(&s,raw).await,"feed_sync":s.feed_sync.status()})))
+    }
+    if matches!(section.as_str(),"inventory"|"updates"){
+        let raw={let c=db(&s)?;inventory_raw(&c,&id)?};
+        let value=tokio::task::spawn_blocking(move||{
+            let mut inv=raw.and_then(|r|serde_json::from_str::<Inventory>(&r).ok());
+            if let Some(i)=inv.as_mut(){if section=="inventory"{i.available.clear()}else{
+                let names: BTreeSet<_>=i.available.iter().map(|p|(&p.source,&p.name)).collect();
+                i.packages.retain(|p|names.contains(&(&p.source,&p.name)));
+            }}
+            json!({"inventory":inv})
+        }).await.map_err(|_|bad("inventory view failed"))?;
+        return Ok(Json(value))
+    }
+    let c=db(&s)?;
+    let exists:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1)",[&id],|r|r.get(0))?;
+    if !exists{return Err(missing())}expire(&c)?;
+    match section.as_str(){
+        "jobs"=>{
+            let mut q=c.prepare(&format!("SELECT {JOB_COLS} FROM jobs WHERE device_id=?1 ORDER BY created_at DESC LIMIT 100"))?;
+            let jobs=q.query_map([&id],job_row)?.collect::<Result<Vec<_>,_>>()?;
+            Ok(Json(json!({"jobs":jobs,"patches":patch_api::list(&c,&id)?})))
+        },
+        "agent"=>Ok(Json(json!({"agent_releases":release_api::list(&c,&id)?,"release_catalog":release_api::catalog(&s,&c,&id)?}))),
+        "changes"=>{
+            let mut q=c.prepare("SELECT ts,details FROM changes WHERE device_id=?1 ORDER BY id DESC LIMIT 30")?;
+            let rows=q.query_map([&id],|r|Ok(json!({"ts":r.get::<_,i64>(0)?,"details":parse_value(Some(r.get(1)?))})))?.collect::<Result<Vec<_>,_>>()?;
+            Ok(Json(json!({"changes":rows})))
+        },_=>Err(missing())
+    }
+}

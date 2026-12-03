@@ -10,8 +10,9 @@ use uuid::Uuid;
 #[path="isec-server/patch_api.rs"] mod patch_api;
 #[path="isec-server/release_api.rs"] mod release_api;
 #[path="isec-server/install_api.rs"] mod install_api;
+#[path="isec-server/view_api.rs"] mod view_api;
 
-#[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache}
+#[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache,assessment_cache:view_api::AssessmentCache}
 #[derive(Debug)]struct ApiError(StatusCode,&'static str);
 type Api<T=Value>=Result<Json<T>,ApiError>;
 impl IntoResponse for ApiError{fn into_response(self)->Response{(self.0,Json(json!({"error":self.1}))).into_response()}}
@@ -154,6 +155,7 @@ fn agent_routes()->Router<App>{
         .route("/api/v1/agent/{id}/releases/{job}/report",post(release_api::report))
         .route("/api/v1/agent/{id}/patches/pending",get(patch_api::pending))
         .route("/api/v1/agent/{id}/patches/{job}/defer",post(patch_api::defer))
+        .route("/api/v1/agent/{id}/patches/{job}/delivery",post(patch_api::delivery))
         .route("/api/v1/agent/{id}/patches/{job}/claim",post(patch_api::claim))
         .route("/api/v1/agent/{id}/patches/{job}/report",post(patch_api::report))
         .route("/api/v1/agent/{id}/jobs/{job}/result",post(result))
@@ -175,6 +177,7 @@ fn operator_routes()->Router<App>{
         .route("/api/v1/admin/devices/{id}/approve",post(approve))
         .route("/api/v1/admin/devices",get(list_devices).post(create_device))
         .route("/api/v1/admin/devices/{id}",get(device_detail))
+        .route("/api/v1/admin/devices/{id}/view/{section}",get(view_api::section))
         .route("/api/v1/admin/devices/{id}/revoke",post(revoke))
         .route("/api/v1/admin/devices/{id}/jobs",post(create_job))
         .route("/api/v1/admin/devices/{id}/jobs/{job}/cancel",post(cancel_job))
@@ -184,6 +187,7 @@ fn operator_routes()->Router<App>{
         .route("/api/v1/admin/devices/{id}/releases/{job}/cancel",post(release_api::cancel))
         .route("/api/v1/admin/devices/{id}/patches",post(patch_api::approve_plan))
         .route("/api/v1/admin/devices/{id}/patches/{job}/cancel",post(patch_api::cancel))
+        .layer(tower_http::compression::CompressionLayer::new().gzip(true))
 }
 // Both TLS sockets reuse the same configured identity. Any partial or invalid
 // configuration fails closed, before starting any listener.
@@ -241,7 +245,7 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     let vulnerability_cache=vulnerability::cache_path(std::path::Path::new(&path));
     let enabled=std::env::var("ISEC_VULN_SYNC").as_deref()!=Ok("0");
     let feed_sync=vulnerability::SyncState::new(enabled);
-    let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),release_dir,install_cache:Default::default()};
+    let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),release_dir,install_cache:Default::default(),assessment_cache:Default::default()};
     if enabled{tokio::spawn(vulnerability::maintain(vulnerability_cache,feed_sync));}
     let listener=tokio::net::TcpListener::bind(listen).await?;
     let (agent_tls,portal_tls)=https_listeners().await?;

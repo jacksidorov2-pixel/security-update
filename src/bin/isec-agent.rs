@@ -11,7 +11,8 @@ use uuid::Uuid;
 type Error=Box<dyn std::error::Error+Send+Sync>;
 #[path="isec-agent/native.rs"] mod native;
 #[path="isec-agent/self_update.rs"] mod self_update;
-struct Agent{config:AgentConfig,client:Client,base:String}
+#[derive(Clone)]
+struct Agent{config:AgentConfig,client:Client,base:String,inventory_gate:std::sync::Arc<tokio::sync::Mutex<()>>}
 impl Agent {
     fn new(config:AgentConfig)->Result<Self,Error>{
         let u=Url::parse(&config.server)?;let loopback=matches!(u.host_str(),Some("localhost"|"127.0.0.1"|"[::1]"));
@@ -20,7 +21,7 @@ impl Agent {
         if !(15..=300).contains(&config.interval_seconds)||!(60..=86400).contains(&config.inventory_interval_seconds){return Err("poll interval 15–300s; inventory 60–86400s".into())}
         let mut builder=Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(90)).redirect(reqwest::redirect::Policy::none());
         if let Some(path)=&config.ca_certificate{let pem=std::fs::read(path)?;builder=builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?)}
-        let base=format!("{}/api/v1/agent/{}",config.server.trim_end_matches('/'),config.device_id);Ok(Self{config,client:builder.build()?,base})
+        let base=format!("{}/api/v1/agent/{}",config.server.trim_end_matches('/'),config.device_id);Ok(Self{config,client:builder.build()?,base,inventory_gate:Default::default()})
     }
     async fn call<T:DeserializeOwned,B:Serialize+?Sized>(&self,method:Method,path:&str,body:Option<&B>)->Result<T,Error>{
         let mut r=self.client.request(method,format!("{}{}",self.base,path)).bearer_auth(&self.config.token);if let Some(b)=body{r=r.json(b)};let resp=r.send().await?;let status=resp.status();if !status.is_success(){return Err(format!("server returned HTTP {status}").into())}Ok(resp.json().await?)
@@ -29,7 +30,7 @@ impl Agent {
         let result:Value=self.call::<Value,Value>(Method::GET,"/status",None).await?;
         match result.get("approval").and_then(Value::as_str){Some("approved")=>Ok(true),Some("pending")=>Ok(false),_=>Err("invalid approval status".into())}
     }
-    async fn send_inventory(&self)->Result<(),Error>{let snapshot=tokio::time::timeout(Duration::from_secs(600),inventory::collect()).await?;let count=snapshot.packages.len();let _:Value=self.call(Method::POST,"/inventory",Some(&snapshot)).await?;println!("Inventory sent: {count} installed records");Ok(())}
+    async fn send_inventory(&self)->Result<(),Error>{let _guard=self.inventory_gate.lock().await;let snapshot=tokio::time::timeout(Duration::from_secs(600),inventory::collect()).await?;let count=snapshot.packages.len();let _:Value=self.call(Method::POST,"/inventory",Some(&snapshot)).await?;println!("Inventory sent: {count} installed records");Ok(())}
     async fn finish(&self,lease:&Lease,outcome:Outcome,code:Option<i32>,message:&str)->Result<(),Error>{let r=JobResult{nonce:lease.nonce.clone(),outcome,exit_code:code,message:message.into()};let path=format!("/jobs/{}/result",lease.id);let mut last=None;for delay in [0,2,5,10]{if delay>0{sleep(Duration::from_secs(delay)).await}let response:Result<Value,Error>=self.call(Method::POST,&path,Some(&r)).await;match response{Ok(_)=>return Ok(()),Err(e)=>last=Some(e)}}Err(last.unwrap_or_else(||"result delivery failed".into()))}
     async fn poll(&self)->Result<(),Error>{let job:Option<Lease>=self.call(Method::POST,"/poll",Some(&json!({}))).await?;if let Some(job)=job{if Uuid::parse_str(&job.id).is_err()||job.expires_at<now(){return Err("invalid or expired task lease".into())}match job.kind{JobKind::Scan=>match self.send_inventory().await{Ok(())=>self.finish(&job,Outcome::Scanned,None,"Inventory received by server").await?,Err(_)=>self.finish(&job,Outcome::Failed,None,"Inventory collection or delivery failed").await?},JobKind::RequestUpdate=>{println!("Устаревшее задание обновления не выполняется; назначьте точные версии через новый портал.");self.finish(&job,Outcome::AwaitingUser,None,"Legacy task ignored; use exact package assignments").await?}}}Ok(())}
 }
@@ -102,6 +103,31 @@ async fn enroll(mut args:impl Iterator<Item=String>)->Result<(),Error>{
 fn unprivileged()->Result<(),Error>{if !cfg!(any(target_os="linux",target_os="macos")){return Err("only Linux and macOS are supported".into())}let id=if Path::new("/usr/bin/id").is_file(){"/usr/bin/id"}else{"/bin/id"};let r=std::process::Command::new(id).arg("-u").output()?;if !r.status.success()||String::from_utf8_lossy(&r.stdout).trim()=="0"{return Err("do not start the agent as root; run under the employee or a dedicated unprivileged account".into())}Ok(())}
 #[tokio::main]async fn main()->Result<(),Error>{
     let mut args=std::env::args().skip(1);let command=args.next().unwrap_or_else(||"help".into());if command=="--version"{println!("{}",isec_update_center::AGENT_VERSION);return Ok(())}if command=="managed-update"{if args.next().is_some(){return Err("managed-update accepts no arguments".into())}return self_update::managed().await}if command=="help"||command=="--help"{println!("isec-agent enroll --server https://updates.example.internal --config /path/to/agent.json\nisec-agent run|once|pending|update|refresh --config /path/to/agent.json\nmanaged-update (root system service only)\nAPT/Snap installation requires explicit local consent and native authentication.");return Ok(())}if command=="apply-native-apt"{return native::apply_native(args).await}if command=="enroll"{unprivileged()?;return enroll(args).await}if !matches!(command.as_str(),"run"|"once"|"pending"|"update"|"refresh"){return Err("unknown command".into())}if args.next().as_deref()!=Some("--config"){return Err("--config is required".into())}let p=PathBuf::from(args.next().ok_or("config path is required")?);if args.next().is_some(){return Err("unexpected arguments".into())}unprivileged()?;let agent=Agent::new(read_config(&p)?)?;
-    match command.as_str(){"once"=>{if agent.approved().await?{agent.send_inventory().await?;agent.poll().await?}else{println!("Ожидает одобрения в портале.")}},"pending"=>println!("{}",serde_json::to_string_pretty(&agent.patch_pending().await?)?),"update"=>agent.local_patch(true).await?,"refresh"=>agent.refresh_indexes().await?,"run"=>{let installed=std::env::current_exe().ok().is_some_and(|p|p==Path::new(isec_update_center::release::AGENT_PATH));let mut last=0i64;loop{if installed&&self_update::replaced(){println!("Agent binary replaced; restarting user service");std::process::exit(75)}match agent.approved().await{Ok(true)=>{},Ok(false)=>{println!("Ожидает одобрения в портале.");sleep(Duration::from_secs(agent.config.interval_seconds)).await;continue},Err(e)=>{eprintln!("Connection failed: {e}");sleep(Duration::from_secs(agent.config.interval_seconds)).await;continue}}let t=now();if t.saturating_sub(last)>=agent.config.inventory_interval_seconds as i64{match agent.send_inventory().await{Ok(())=>last=t,Err(e)=>eprintln!("Inventory failed: {e}")}}if let Err(e)=agent.poll().await{eprintln!("Polling failed: {e}")}if let Err(e)=agent.local_patch(false).await{eprintln!("Native patch interaction failed: {e}")}sleep(Duration::from_secs(agent.config.interval_seconds)).await}},_=>unreachable!()}Ok(())
+    match command.as_str(){"once"=>{if agent.approved().await?{agent.send_inventory().await?;agent.poll().await?}else{println!("Ожидает одобрения в портале.")}},"pending"=>println!("{}",serde_json::to_string_pretty(&agent.patch_pending().await?)?),"update"=>agent.local_patch(true).await?,"refresh"=>agent.refresh_indexes().await?,"run"=>{
+        let installed=std::env::current_exe().ok().is_some_and(|p|p==Path::new(isec_update_center::release::AGENT_PATH));
+        let worker=agent.clone();
+        // Inventory/scan requests can take minutes on slow connections. They
+        // must never delay receipt or presentation of an approved patch plan.
+        tokio::spawn(async move{
+            let mut last=0i64;
+            loop{
+                if matches!(worker.approved().await,Ok(true)){
+                    if let Err(e)=worker.poll().await{eprintln!("Polling failed: {e}")}
+                    let t=now();if t.saturating_sub(last)>=worker.config.inventory_interval_seconds as i64{
+                        match worker.send_inventory().await{Ok(())=>last=t,Err(e)=>eprintln!("Inventory failed: {e}")}
+                    }
+                }
+                sleep(Duration::from_secs(worker.config.interval_seconds)).await;
+            }
+        });
+        loop{
+            if installed&&self_update::replaced(){println!("Agent binary replaced; restarting user service");std::process::exit(75)}
+            match agent.approved().await{
+                Ok(true)=>{if let Err(e)=agent.local_patch(false).await{eprintln!("Native patch interaction failed: {e}")}},
+                Ok(false)=>println!("Ожидает одобрения в портале."),Err(e)=>eprintln!("Connection failed: {e}")
+            }
+            sleep(Duration::from_secs(agent.config.interval_seconds)).await;
+        }
+    },_=>unreachable!()}Ok(())
 }
 #[cfg(test)]mod tests{use super::*;fn config(server:&str)->AgentConfig{AgentConfig{server:server.into(),device_id:Uuid::new_v4().to_string(),token:"a".repeat(64),interval_seconds:60,inventory_interval_seconds:3600,allow_local_http:false,updater_path:None,ca_certificate:None,updater_public_key:None}}#[test]fn rejects_insecure_and_redirect_urls(){assert!(Agent::new(config("http://example.org")).is_err());assert!(Agent::new(config("https://example.org/other")).is_err());assert!(Agent::new(config("https://user@example.org")).is_err());assert!(Agent::new(config("https://example.org")).is_ok());let mut c=config("http://127.0.0.1:8080");c.allow_local_http=true;assert!(Agent::new(c).is_ok());}}

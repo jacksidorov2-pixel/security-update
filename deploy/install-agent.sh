@@ -33,7 +33,9 @@ download_agent() {
     return 1
 }
 main() {
-    [[ $# -ge 2 && $# -le 3 ]] || fail 'Использование: install.sh HTTPS_SERVER REGISTRATION_KEY [USER]'
+    local upgrade=0
+    if [[ "${1:-}" == --upgrade ]]; then upgrade=1;shift;fi
+    [[ $# -ge 2 && $# -le 3 ]] || fail 'Использование: install.sh [--upgrade] HTTPS_SERVER REGISTRATION_KEY [USER]'
     [[ "$(id -u)" == 0 ]] || fail 'Первоначальная установка требует root (sudo).'
     local server="${1%/}" key="$2" employee="${3:-${SUDO_USER:-}}"
     [[ "$key" =~ ^[[:xdigit:]]{64}$ ]] || fail 'Неверный формат ключа регистрации.'
@@ -119,7 +121,7 @@ for p in sys.argv[1:]:
         raise SystemExit(f"Незащищённый файл: {p}")
 PY
     if [[ -f "$agent" ]]; then version="$(as_user "$agent" --version 2>/dev/null || true)"; fi
-    if ! python3 - "$version" <<'PY'
+    if [[ "$upgrade" == 1 ]] || ! python3 - "$version" <<'PY'
 import re,sys
 v=sys.argv[1]
 raise SystemExit(0 if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",v) and tuple(map(int,v.split(".")))>=(0,4,4) else 1)
@@ -128,13 +130,15 @@ PY
         printf 'Authorization: Bearer %s\n' "$key" > "$tmp/auth"
         fetch() { curl -q --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 180 --fail --silent --show-error --header @"$tmp/auth" "$1" -o "$2"; }
         fetch "$server/install/manifest/$arch" "$tmp/manifest.json" || fail 'Не удалось получить подписанную сборку; проверьте ключ и публикацию на сервере.'
-        python3 - "$tmp" "$arch" "$pin" <<'PY'
+        python3 - "$tmp" "$arch" "$pin" "$version" <<'PY'
 import json,re,sys,pathlib
 p=pathlib.Path(sys.argv[1]); m=json.loads((p/"manifest.json").read_text())
 required={"version","platform","arch","size","sha256","public_key","signature"}
 if set(m)!=required or m["platform"]!="linux" or m["arch"]!=sys.argv[2]:raise SystemExit("Неверная платформа/архитектура.")
 v=m["version"]
 if not isinstance(v,str) or not re.fullmatch(r"[0-9]{1,10}\.[0-9]{1,10}\.[0-9]{1,10}",v) or tuple(map(int,v.split(".")))<(0,4,4):raise SystemExit("Неподдерживаемая версия агента.")
+current=sys.argv[4]
+if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",current) and tuple(map(int,v.split(".")))<tuple(map(int,current.split("."))):raise SystemExit("Понижение версии агента запрещено.")
 if type(m["size"]) is not int or not 0<m["size"]<=32*1024*1024:raise SystemExit("Неверный размер бинарника.")
 for key,n in (("sha256",64),("public_key",64),("signature",128)):
     if not isinstance(m[key],str) or not re.fullmatch(f"[0-9a-f]{{{n}}}",m[key]):raise SystemExit("Неверный манифест.")

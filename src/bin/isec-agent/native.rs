@@ -4,11 +4,24 @@ use isec_update_center::patch::{self,Assignment,Claim,Report,Plan,PatchSource,Up
 use tokio::process::Command;
 use std::process::Stdio;
 
-#[derive(Clone,Copy)]enum LocalUi{Terminal,Desktop}
-pub(super) fn desktop_available()->bool{
-    cfg!(target_os="linux")&&Path::new("/usr/bin/zenity").is_file()&&Path::new("/usr/bin/pkexec").is_file()
-        &&(std::env::var_os("DISPLAY").is_some()||std::env::var_os("WAYLAND_DISPLAY").is_some())
+enum LocalUi{Terminal,Desktop(Vec<(String,String)>)}
+const DESKTOP_KEYS:&[&str]=&["DISPLAY","WAYLAND_DISPLAY","XAUTHORITY","DBUS_SESSION_BUS_ADDRESS","XDG_RUNTIME_DIR","XDG_SESSION_TYPE"];
+async fn desktop_environment()->Result<Vec<(String,String)>,&'static str>{
+    if !Path::new("/usr/bin/zenity").is_file(){return Err("missing_zenity")}
+    if !Path::new("/usr/bin/pkexec").is_file(){return Err("missing_pkexec")}
+    let mut vars=std::collections::BTreeMap::new();
+    for &key in DESKTOP_KEYS{if let Ok(v)=std::env::var(key){if !v.is_empty(){vars.insert(key.to_owned(),v);}}}
+    // The user service can start before GNOME/KDE exports session variables.
+    // Read the current user manager environment, never evaluate it as shell.
+    if let Ok(Ok(out))=tokio::time::timeout(Duration::from_secs(3),Command::new("/usr/bin/systemctl").args(["--user","show-environment"]).kill_on_drop(true).output()).await{
+        if out.status.success(){for line in String::from_utf8_lossy(&out.stdout).lines(){
+            if let Some((key,value))=line.split_once('='){if DESKTOP_KEYS.contains(&key)&&!value.is_empty()&&!value.chars().any(char::is_control){vars.insert(key.to_owned(),value.to_owned());}}
+        }}
+    }
+    if !vars.contains_key("DISPLAY")&&!vars.contains_key("WAYLAND_DISPLAY"){return Err("waiting_session")}
+    Ok(vars.into_iter().collect())
 }
+fn ui_env(cmd:&mut Command,ui:&LocalUi){if let LocalUi::Desktop(env)=ui{cmd.envs(env.iter().map(|(k,v)|(k,v)));}}
 fn apt_args(plan:&Plan,simulate:bool)->Vec<String>{
     let mut args=vec![
         "--no-remove","--only-upgrade","--no-install-recommends",
@@ -29,7 +42,7 @@ fn display_plan(plan:&Plan)->String{
     text.push_str("\nСохраните работу. После установки может потребоваться перезагрузка.\n\nПодтвердите, что подключены к корпоративному VPN или офисной сети. Для установки может потребоваться пароль администратора.");
     text
 }
-async fn prompt(plan:&Plan,ui:LocalUi)->Result<Option<&'static str>,Error>{
+async fn prompt(plan:&Plan,ui:&LocalUi)->Result<Option<&'static str>,Error>{
     let text=display_plan(plan);
     match ui{
         LocalUi::Terminal=>{
@@ -37,12 +50,13 @@ async fn prompt(plan:&Plan,ui:LocalUi)->Result<Option<&'static str>,Error>{
             let mut answer=String::new();io::stdin().read_line(&mut answer)?;
             Ok(if matches!(answer.trim(),"да"|"Да"|"y"|"Y"|"yes"){None}else{Some("deferred")})
         }
-        LocalUi::Desktop=>{
+        LocalUi::Desktop(_)=>{
             // A scrollable, plain-text plan and an explicit checkbox avoid
             // truncating a large set of packages on smaller screens.
             let mut file=tempfile::NamedTempFile::new()?;
             file.write_all(text.as_bytes())?;file.as_file().sync_all()?;
-            let out=Command::new("/usr/bin/zenity").args(["--text-info","--title=ISEC · Обновления безопасности","--width=760","--height=580","--timeout=120","--checkbox=Я подключён к корпоративному VPN или офисной сети и согласен на установку","--ok-label=Установить","--cancel-label=Напомнить через 4 часа","--filename"]).arg(file.path()).stdin(Stdio::null()).kill_on_drop(true).output().await?;
+            let mut cmd=Command::new("/usr/bin/zenity");ui_env(&mut cmd,ui);
+            let out=cmd.args(["--text-info","--title=ISEC · Обновления безопасности","--width=760","--height=580","--timeout=120","--checkbox=Я подключён к корпоративному VPN или офисной сети и согласен на установку","--ok-label=Установить","--cancel-label=Напомнить через 4 часа","--filename"]).arg(file.path()).stdin(Stdio::null()).kill_on_drop(true).output().await?;
             match out.status.code(){
                 Some(0)=>Ok(None),Some(5)=>Ok(Some("ignored")),
                 Some(1) if !String::from_utf8_lossy(&out.stderr).to_lowercase().contains("cannot open display")=>Ok(Some("deferred")),
@@ -51,10 +65,11 @@ async fn prompt(plan:&Plan,ui:LocalUi)->Result<Option<&'static str>,Error>{
         }
     }
 }
-async fn inform(ui:LocalUi,text:&str){
+async fn inform(ui:&LocalUi,text:&str){
     println!("{text}");
-    if matches!(ui,LocalUi::Desktop){
-        let _=Command::new("/usr/bin/zenity").args(["--info","--title=ISEC · Результат обновления","--no-markup","--width=560","--timeout=45","--text",text]).stdin(Stdio::null()).kill_on_drop(true).output().await;
+    if matches!(ui,LocalUi::Desktop(_)){
+        let mut cmd=Command::new("/usr/bin/zenity");ui_env(&mut cmd,ui);
+        let _=cmd.args(["--info","--title=ISEC · Результат обновления","--no-markup","--width=560","--timeout=45","--text",text]).stdin(Stdio::null()).kill_on_drop(true).output().await;
     }
 }
 async fn simulate(plan:&Plan)->Result<(),Error>{
@@ -103,8 +118,8 @@ async fn apply_snap(u:&Update)->Result<(),Error>{
     Ok(())
 }
 const INSTALLED_AGENT:&str="/usr/local/bin/isec-agent";
-async fn install(plan:&Plan,ui:LocalUi)->Result<i32,Error>{
-    let binary=match ui{LocalUi::Terminal=>"/usr/bin/sudo",LocalUi::Desktop=>"/usr/bin/pkexec"};
+async fn install(plan:&Plan,ui:&LocalUi)->Result<i32,Error>{
+    let binary=match ui{LocalUi::Terminal=>"/usr/bin/sudo",LocalUi::Desktop(_)=>"/usr/bin/pkexec"};
     if !Path::new(binary).is_file(){return Err("system elevation tool unavailable".into())}
     // Execute only the root-owned, installed native helper, never an arbitrary
     // service/user-controlled executable or shell command.
@@ -115,7 +130,7 @@ async fn install(plan:&Plan,ui:LocalUi)->Result<i32,Error>{
             return Err("installed native helper is not root-owned and protected".into())
         }
     }
-    let mut cmd=Command::new(binary);
+    let mut cmd=Command::new(binary);ui_env(&mut cmd,ui);
     cmd.arg(INSTALLED_AGENT).arg("apply-native-apt").arg(serde_json::to_string(plan)?);
     if matches!(ui,LocalUi::Terminal){
         cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
@@ -156,6 +171,9 @@ impl Agent{
     pub(super) async fn patch_pending(&self)->Result<Option<Assignment>,Error>{
         self.call::<Option<Assignment>,Value>(Method::GET,"/patches/pending",None).await
     }
+    async fn patch_delivery(&self,id:&str,state:&str)->Result<(),Error>{
+        let _:Value=self.call(Method::POST,&format!("/patches/{id}/delivery"),Some(&json!({"state":state}))).await?;Ok(())
+    }
     async fn patch_report(&self,id:&str,report:&Report)->Result<String,Error>{
         let mut last=None;
         for delay in [0,2,5,10,30]{
@@ -168,24 +186,35 @@ impl Agent{
     }
     pub(super) async fn local_patch(&self,manual:bool)->Result<(),Error>{
         if !cfg!(target_os="linux"){if manual{println!("Нативное обновление macOS будет добавлено позже.");}return Ok(())}
-        let ui=if manual{
-            if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("interactive terminal required".into())}
-            LocalUi::Terminal
-        }else{
-            if !desktop_available(){return Ok(())}
-            LocalUi::Desktop
-        };
         let Some(assignment)=self.patch_pending().await?else{if manual{println!("Одобренных обновлений нет.");}return Ok(())};
         if !manual&&assignment.next_reminder>now(){return Ok(())}
         Uuid::parse_str(&assignment.id)?;
         if !patch::valid_plan(&assignment.plan){return Err("invalid assignment from server".into())}
-        if let Some(choice)=prompt(&assignment.plan,ui).await?{
+        println!("Задание {} получено: {} пакетов",assignment.id,assignment.plan.updates.len());
+        let ui=if manual{
+            if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("interactive terminal required".into())}
+            LocalUi::Terminal
+        }else{
+            match desktop_environment().await{
+                Ok(env)=>LocalUi::Desktop(env),
+                Err(reason)=>{self.patch_delivery(&assignment.id,reason).await?;println!("Ожидается возможность показать уведомление: {reason}");return Ok(())}
+            }
+        };
+        self.patch_delivery(&assignment.id,"presenting").await?;
+        let choice=match prompt(&assignment.plan,&ui).await{
+            Ok(v)=>v,Err(e)=>{let _=self.patch_delivery(&assignment.id,"dialog_error").await;return Err(e)}
+        };
+        if let Some(choice)=choice{
             if assignment.next_reminder<=now(){
                 let _:Value=self.call(Method::POST,&format!("/patches/{}/defer",assignment.id),Some(&json!({"choice":choice}))).await?;
             }
             println!("Установка отложена. Повторное уведомление через 4 часа.");
             return Ok(())
         }
+        // Prevent an older periodic inventory from overwriting the verified
+        // post-install snapshot. Displaying the consent prompt never waits on it.
+        self.patch_delivery(&assignment.id,"consent_waiting_scan").await?;
+        let _guard=self.inventory_gate.lock().await;
         // Consent is explicit, never inferred from a timer or remote payload.
         let lease:Claim=self.call(Method::POST,&format!("/patches/{}/claim",assignment.id),Some(&json!({"consent":true,"network_confirmed":true,"plan":assignment.plan}))).await?;
         if lease.id!=assignment.id||lease.plan!=assignment.plan||!valid_text(&lease.nonce,128){return Err("invalid patch lease".into())}
@@ -198,10 +227,11 @@ impl Agent{
             Ok(())=>{
                 println!("Начинается установка одобренных обновлений…");
                 // A desktop progress indication, without exposing raw apt output.
-                let mut progress=if matches!(ui,LocalUi::Desktop){
-                    Command::new("/usr/bin/zenity").args(["--progress","--pulsate","--auto-close","--no-cancel","--title=ISEC · Установка","--text=Установка одобренных обновлений. Дождитесь завершения."]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn().ok()
+                let mut progress=if matches!(&ui,LocalUi::Desktop(_)){
+                    let mut cmd=Command::new("/usr/bin/zenity");ui_env(&mut cmd,&ui);
+                    cmd.args(["--progress","--pulsate","--auto-close","--no-cancel","--title=ISEC · Установка","--text=Установка одобренных обновлений. Дождитесь завершения."]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn().ok()
                 }else{None};
-                let result=install(&lease.plan,ui).await;
+                let result=install(&lease.plan,&ui).await;
                 if let Some(child)=progress.as_mut(){drop(child.stdin.take());let _=child.kill().await;}
                 match result{
                     Ok(0)=>(Some(0),"Native updater finished; package versions verified separately".into()),
@@ -222,7 +252,7 @@ impl Agent{
         let text=format!("Обновление завершено.\nПодтверждена целевая версия: {done} из {}.\nСтатус: {}.\n{}\nРезультат передан в отдел ИБ.",lease.plan.updates.len(),
             match state.as_str(){"succeeded"=>"Установлено","reboot_required"=>"Необходима перезагрузка","failed"=>"Ошибка",_=>"Требуется проверка"},
             if report.reboot_required==Some(true){"Сохраните работу и перезагрузите устройство вручную."}else{""});
-        inform(ui,&text).await;Ok(())
+        inform(&ui,&text).await;Ok(())
     }
     pub(super) async fn refresh_indexes(&self)->Result<(),Error>{
         if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("interactive terminal required".into())}

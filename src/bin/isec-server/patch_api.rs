@@ -12,7 +12,11 @@ pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
     );
     CREATE INDEX IF NOT EXISTS patch_device_status ON patch_assignments(device_id,status,created_at);
     UPDATE jobs SET status='cancelled', message='Legacy script task retired in 0.4.0'
-        WHERE kind='request_update' AND status IN ('queued','leased','awaiting_user');")
+        WHERE kind='request_update' AND status IN ('queued','leased','awaiting_user');")?;
+    let mut q=c.prepare("PRAGMA table_info(patch_assignments)")?;
+    let columns=q.query_map([],|r|r.get::<_,String>(1))?.collect::<Result<Vec<_>,_>>()?;drop(q);
+    for (name,sql) in [("received_at","ALTER TABLE patch_assignments ADD COLUMN received_at INTEGER"),("delivery_at","ALTER TABLE patch_assignments ADD COLUMN delivery_at INTEGER"),("delivery_state","ALTER TABLE patch_assignments ADD COLUMN delivery_state TEXT")]{if !columns.iter().any(|c|c==name){c.execute(sql,[])?;}}
+    Ok(())
 }
 pub(super) fn expire(c:&Connection)->Result<(),ApiError>{
     c.execute("UPDATE patch_assignments SET status='manual_review',message='Lease expired: verify device before retry',updated_at=?1 WHERE status='running' AND lease_until<?1",[now()])?;
@@ -22,11 +26,11 @@ pub(super) fn cancel_device(c:&Connection,id:&str)->Result<(),ApiError>{
     c.execute("UPDATE patch_assignments SET status='cancelled',message='Device revoked',updated_at=?2 WHERE device_id=?1 AND status='awaiting_user'",params![id,now()])?;Ok(())
 }
 pub(super) fn list(c:&Connection,id:&str)->Result<Vec<Value>,ApiError>{
-    let mut q=c.prepare("SELECT id,plan,status,created_at,updated_at,next_reminder,reminders,report,message FROM patch_assignments WHERE device_id=?1 ORDER BY created_at DESC LIMIT 100")?;
+    let mut q=c.prepare("SELECT id,plan,status,created_at,updated_at,next_reminder,reminders,report,message,received_at,delivery_at,delivery_state FROM patch_assignments WHERE device_id=?1 ORDER BY created_at DESC LIMIT 100")?;
     let rows=q.query_map([id],|r|Ok(json!({
         "id":r.get::<_,String>(0)?,"plan":parse_value(Some(r.get(1)?)),"status":r.get::<_,String>(2)?,
         "created_at":r.get::<_,i64>(3)?,"updated_at":r.get::<_,i64>(4)?,"next_reminder":r.get::<_,i64>(5)?,
-        "reminders":r.get::<_,u32>(6)?,"report":parse_value(r.get(7)?),"message":r.get::<_,String>(8)?
+        "reminders":r.get::<_,u32>(6)?,"report":parse_value(r.get(7)?),"message":r.get::<_,String>(8)?,"received_at":r.get::<_,Option<i64>>(9)?,"delivery_at":r.get::<_,Option<i64>>(10)?,"delivery_state":r.get::<_,Option<String>>(11)?
     })))?.collect::<Result<Vec<_>,_>>()?;
     Ok(rows)
 }
@@ -63,15 +67,23 @@ pub(super) async fn cancel(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(
 }
 pub(super) async fn pending(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api<Option<Assignment>>{
     let c=db(&s)?;device_auth(&c,&id,&h)?;expire(&c)?;
-    let row:Option<(String,String,i64,u32)>=c.query_row("SELECT id,plan,next_reminder,reminders FROM patch_assignments WHERE device_id=?1 AND status='awaiting_user' ORDER BY created_at LIMIT 1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+    let row:Option<(String,String,i64,u32)>=c.query_row("SELECT id,plan,next_reminder,reminders FROM patch_assignments WHERE device_id=?1 AND status='awaiting_user' ORDER BY created_at,id LIMIT 1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
     Ok(Json(match row{Some((id,raw,next_reminder,reminders))=>Some(Assignment{id,plan:decode_plan(&raw)?,next_reminder,reminders}),None=>None}))
+}
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct Delivery{pub state:String}
+pub(super) async fn delivery(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>,Json(d):Json<Delivery>)->Api{
+    if !matches!(d.state.as_str(),"received"|"missing_zenity"|"missing_pkexec"|"waiting_session"|"presenting"|"dialog_error"|"consent_waiting_scan"){return Err(bad("invalid delivery state"))}
+    let c=db(&s)?;device_auth(&c,&id,&h)?;
+    let t=now();
+    if c.execute("UPDATE patch_assignments SET received_at=COALESCE(received_at,?3),delivery_at=?3,delivery_state=?4 WHERE device_id=?1 AND id=?2 AND status='awaiting_user'",params![id,job,t,d.state])?!=1{return Err(conflict("assignment no longer pending"))}
+    Ok(Json(json!({"ok":true})))
 }
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct Defer{pub choice:String}
 pub(super) async fn defer(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>,Json(d):Json<Defer>)->Api{
     if !matches!(d.choice.as_str(),"deferred"|"ignored"){return Err(bad("invalid local choice"))}
     let mut c=db(&s)?;let tx=c.transaction()?;device_auth(&tx,&id,&h)?;
     let t=now();
-    if tx.execute("UPDATE patch_assignments SET next_reminder=?3,reminders=reminders+1,updated_at=?4,message=?5 WHERE device_id=?1 AND id=?2 AND status='awaiting_user' AND next_reminder<=?4",params![id,job,t+patch::REMINDER_SECONDS,t,d.choice])?!=1{return Err(conflict("reminder not due or assignment no longer pending"))}
+    if tx.execute("UPDATE patch_assignments SET next_reminder=?3,reminders=reminders+1,updated_at=?4,message=?5,received_at=COALESCE(received_at,?4),delivery_at=?4,delivery_state='deferred' WHERE device_id=?1 AND id=?2 AND status='awaiting_user' AND next_reminder<=?4",params![id,job,t+patch::REMINDER_SECONDS,t,d.choice])?!=1{return Err(conflict("reminder not due or assignment no longer pending"))}
     audit(&tx,"agent","patch.defer",&id,&format!("{job}: {}",d.choice))?;tx.commit()?;
     Ok(Json(json!({"next_reminder":t+patch::REMINDER_SECONDS})))
 }
@@ -83,7 +95,7 @@ pub(super) async fn claim(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(S
     let plan=decode_plan(&raw.ok_or_else(||conflict("assignment no longer pending"))?)?;
     if plan!=input.plan{return Err(conflict("approved plan changed"))}
     let nonce=random_token();let t=now();
-    if tx.execute("UPDATE patch_assignments SET status='running',nonce=?3,lease_until=?4,updated_at=?5,message='Local consent; VPN or office network confirmed' WHERE device_id=?1 AND id=?2 AND status='awaiting_user'",params![id,job,nonce,t+RUNNING_LEASE,t])?!=1{return Err(conflict("assignment no longer pending"))}
+    if tx.execute("UPDATE patch_assignments SET status='running',nonce=?3,lease_until=?4,updated_at=?5,received_at=COALESCE(received_at,?5),delivery_at=?5,delivery_state='consented',message='Local consent; VPN or office network confirmed' WHERE device_id=?1 AND id=?2 AND status='awaiting_user'",params![id,job,nonce,t+RUNNING_LEASE,t])?!=1{return Err(conflict("assignment no longer pending"))}
     audit(&tx,"agent","patch.claim",&id,&job)?;tx.commit()?;
     Ok(Json(Claim{id:job,plan,nonce}))
 }

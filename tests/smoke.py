@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end server test via a local temporary database. No real update commands."""
-import json, os, subprocess, tempfile, time, urllib.request, urllib.error, socket, uuid, sqlite3, tarfile, io
+import gzip, json, os, subprocess, tempfile, time, urllib.request, urllib.error, socket, uuid, sqlite3, tarfile, io
 from pathlib import Path
 ADMIN='a'*64
 INGEST='i'*64
@@ -169,6 +169,36 @@ with tempfile.TemporaryDirectory() as work:
         call(spath+'/report',key,dict(sr,packages=[dict(sr['packages'][0],source='apt')]),status=400)
         snap['packages'][-1]['version']='20261106@rev3177';snap['available']=[];call(agent+'/inventory',key,snap)
         assert call(spath+'/report',key,sr)['status']=='succeeded'
+        # A complete 100-package assignment and scoped device views; no real installation.
+        large=dict(snap,agent_version='0.4.6',hostname='AUTO-LINUX',packages=[{'source':'apt','name':f'pkg{i:04d}:amd64','version':'1.0','source_package':f'pkg{i:04d}','source_version':'1.0'} for i in range(1500)],available=[{'source':'apt','name':f'pkg{i:04d}:amd64','target':'2.0'} for i in range(100)])
+        call(epath+'/inventory',etoken,large)
+        view=ap+'/'+eid+'/view/'
+        assert len(call(view+'inventory',ADMIN)['inventory']['packages'])==1500
+        uv=call(view+'updates',ADMIN);assert len(uv['inventory']['packages'])==100 and len(uv['inventory']['available'])==100 and 'assessment' not in uv
+        assert set(call(view+'jobs',ADMIN))=={'jobs','patches'}
+        assert set(call(view+'vulnerabilities',ADMIN))=={'assessment','feed_sync'}
+        assert set(call(view+'agent',ADMIN))=={'agent_releases','release_catalog'}
+        assert set(call(view+'changes',ADMIN))=={'changes'}
+        call(view+'inventory',etoken,status=401)
+        req=urllib.request.Request(base+view+'inventory',headers={'Authorization':'Bearer '+ADMIN,'Accept-Encoding':'gzip'})
+        with urllib.request.urlopen(req,timeout=10) as r:
+            assert r.headers.get('Content-Encoding')=='gzip';compressed=r.read();raw=gzip.decompress(compressed)
+            assert len(json.loads(raw)['inventory']['packages'])==1500 and len(compressed)*3<len(raw),(len(compressed),len(raw))
+            print(f'PASS: inventory gzip {len(raw)} -> {len(compressed)} bytes',flush=True)
+        plan100={'updates':[{'source':'apt','name':f'pkg{i:04d}:amd64','installed':'1.0','target':'2.0'} for i in range(100)]}
+        p100=call(ap+'/'+eid+'/patches',ADMIN,plan100)['id'];delivery=epath+'/patches/'+p100+'/delivery'
+        assert len(call(epath+'/patches/pending',etoken)['plan']['updates'])==100
+        pview=lambda:next(p for p in call(view+'jobs',ADMIN)['patches'] if p['id']==p100)
+        assert pview()['received_at'] is None
+        call(delivery,key,{'state':'presenting'},status=401)
+        call(delivery,etoken,{'state':'invented'},status=400)
+        call(delivery,etoken,{'state':'waiting_session'});assert pview()['received_at'] and pview()['delivery_state']=='waiting_session'
+        call(delivery,etoken,{'state':'presenting'});assert pview()['delivery_state']=='presenting' and pview()['status']=='awaiting_user'
+        # No delivery state may silently authorize execution.
+        call(epath+'/patches/'+p100+'/claim',etoken,{'plan':plan100,'consent':False,'network_confirmed':True},status=400)
+        call(ap+'/'+eid+'/patches/'+p100+'/cancel',ADMIN,{})
+        call(delivery,etoken,{'state':'presenting'},status=409)
+        print('PASS: 100 exact packages, authenticated delivery receipt, pending/desktop states, no implicit consent',flush=True)
         # Disabled offline feed status is admin-only and cannot queue a job.
         call('/api/v1/admin/vulnerability-feed',key,status=401)
         assert call('/api/v1/admin/vulnerability-feed',ADMIN)['phase']=='disabled'
