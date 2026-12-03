@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end server test via a local temporary database. No real update commands."""
-import json, os, subprocess, tempfile, time, urllib.request, urllib.error, socket, uuid, sqlite3
+import json, os, subprocess, tempfile, time, urllib.request, urllib.error, socket, uuid, sqlite3, tarfile, io
 from pathlib import Path
 ADMIN='a'*64
 INGEST='i'*64
@@ -9,12 +9,20 @@ with socket.socket() as sock:
 base=f'http://127.0.0.1:{port}'
 with tempfile.TemporaryDirectory() as work:
     env=dict(os.environ, ISEC_ADMIN_TOKEN=ADMIN,ISEC_VULN_SYNC='0',ISEC_LISTEN=f'127.0.0.1:{port}',ISEC_DB=str(Path(work)/'test.db'))
-    # Offline fixture uses the same normalized local feed schema.
+    # Exercise the actual archive importer, not just a prebuilt SQLite fixture.
+    archive=Path(work)/'fixture.tar.xz'
+    record={"id":"UBUNTU-CVE-2025-1234","severity":[{"type":"Ubuntu","score":"high"}],"affected":[{"package":{"ecosystem":"Ubuntu:24.04:LTS","name":"git"},"versions":["1.0"],"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}
+    with tarfile.open(archive,"w:xz") as tar:
+        raw=json.dumps(record).encode()
+        info=tarfile.TarInfo("osv/cve/2025/UBUNTU-CVE-2025-1234.json")
+        info.size=len(raw);tar.addfile(info,io.BytesIO(raw))
+    subprocess.run(["target/debug/isec-server","import-osv",str(archive)],env=env,check=True)
+    # A corrupt replacement must not erase the previous usable cache.
+    broken=Path(work)/"broken.tar.xz";broken.write_bytes(b"not an archive")
+    assert subprocess.run(["target/debug/isec-server","import-osv",str(broken)],env=env,capture_output=True).returncode!=0
     feed=sqlite3.connect(str(Path(work)/'test.db.ubuntu-osv.sqlite'))
-    feed.executescript("CREATE TABLE metadata(fetched_at INTEGER); CREATE TABLE entries(release TEXT,source TEXT,cve TEXT,priority TEXT,fixed TEXT,versions TEXT);")
-    feed.execute("INSERT INTO metadata VALUES(?)",(int(time.time()),))
-    feed.execute("INSERT INTO entries VALUES(?,?,?,?,?,?)",("24.04","git","CVE-2025-1234","high","2.0",json.dumps(["1.0"])))
-    feed.commit();feed.close()
+    assert feed.execute("SELECT count(*) FROM entries").fetchone()[0]==1
+    feed.close()
     p=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL)
     def call(path,token=None,body=None,method=None,status=200):
         data=json.dumps(body).encode() if body is not None else None

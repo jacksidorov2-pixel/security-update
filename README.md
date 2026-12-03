@@ -12,8 +12,8 @@ updater-скриптов, удалённых shell-команд или инте�
   фоновый процесс работает под учётной записью сотрудника, не root.
 - Сервер самостоятельно загружает официальный архив [Ubuntu OSV](https://documentation.ubuntu.com/security/security-updates/osv/) с
   `https://security-metadata.canonical.com/osv/osv-all.tar.xz` при первом
-  запуске и затем раз в сутки; повторяет неудачную попытку не чаще раза в
-  час. Загружает только данные поставщика, не отправляет инвентаризацию
+  запуске и затем раз в сутки; после временной ошибки HTTP повторяет запрос через 5 секунд,
+  затем при неудаче пробует снова через час. Загружает только данные поставщика, не отправляет инвентаризацию
   внешним сервисам. Кэш рядом с SQLite: `isec.db.ubuntu-osv.sqlite`.
   Сбой синхронизации не удаляет последний корректный кэш. В карточке
   устройства есть вкладка «Уязвимости» с CVE, Ubuntu priority, бинарными
@@ -207,7 +207,8 @@ isec-agent enroll --server https://YOUR_SERVER:8443 --config ~/.config/isec-upda
 - Вкладка «Уязвимости» показывает скачивание, импорт, время последней
   попытки и текст ошибки; кнопка «Синхронизировать базу» запускает
   повторную попытку. Действующий кэш сохраняется при сбое.
-- Синхронизация проверяется реальным архивом Canonical в CI. На VPS
+- CI проверяет импорт тестового архива и пытается загрузить настоящий
+  архив Canonical; временный HTTP 429/5xx фиксируется предупреждением. На VPS
   доступ к внешнему HTTPS и свободное место всё равно должны быть.
   Для диагностики: `sudo journalctl -u isec-server -n 100 --no-pager`.
 - Если VPS не может скачать архив, скачайте его с доверенного рабочего
@@ -220,6 +221,16 @@ isec-agent enroll --server https://YOUR_SERVER:8443 --config ~/.config/isec-upda
   sudo systemctl start isec-server
   ```
   Предварительно установите файл архива с правами чтения для isec-update.
+  Если официальный архив временно недоступен, альтернативный официальный
+  источник — [canonical/ubuntu-security-notices](https://github.com/canonical/ubuntu-security-notices).
+  На машине с git, tar и xz можно создать совместимый архив:
+  ```bash
+  git clone --depth 1 --filter=blob:none --sparse https://github.com/canonical/ubuntu-security-notices.git
+  git -C ubuntu-security-notices sparse-checkout set osv/cve
+  tar -C ubuntu-security-notices -cJf osv-all.tar.xz osv/cve
+  ```
+  Передайте его на VPS и выполните импорт по инструкции выше. Синхронизация
+  основного источника продолжит работать автоматически.
   Для прямой проверки скачивания аналогично используйте команду
   `sync-osv` без пути к архиву.
 
