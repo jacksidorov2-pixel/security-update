@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""The actual unprivileged agent receives a 100-package plan while the scan poll is blocked."""
+"""The actual unprivileged agent receives a 1500-package plan while the scan poll is blocked."""
 import json, os, subprocess, tempfile, threading, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 if os.getuid()==0:
     raise SystemExit('run this test as an ordinary user')
 job=str(uuid.uuid4()); did=str(uuid.uuid4()); key='a'*64
-plan={'updates':[{'name':f'pkg{i:04d}:amd64','installed':'1.0','target':'2.0'} for i in range(100)]}
+plan={'updates':[{'name':f'pkg{i:04d}:amd64','installed':'1.0','target':'2.0'} for i in range(1500)]}
 poll_started=threading.Event(); release_poll=threading.Event(); delivered=threading.Event(); states=[]
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
@@ -42,7 +42,7 @@ try:
                 assert poll_started.wait(6),'background scan poll never started'
                 assert delivered.wait(10),'patch receipt was blocked by the scan poll'
                 assert not release_poll.is_set() and states[0] in ('missing_zenity','missing_pkexec','waiting_session','presenting'),states
-                print('PASS: actual agent received 100 exact packages while scan poll was blocked; delivery state:',states[0],flush=True)
+                print('PASS: actual agent received 1500 exact packages while scan poll was blocked; delivery state:',states[0],flush=True)
             finally:
                 p.terminate();p.wait(timeout=10);release_poll.set()
                 log.seek(0); print(log.read()[:1000],flush=True)

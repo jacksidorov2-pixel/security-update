@@ -76,8 +76,7 @@ async fn simulate(plan:&Plan)->Result<(),Error>{
     if !patch::valid_plan(plan)||plan.updates.iter().any(|u|u.source!=PatchSource::Apt){return Err("invalid approved APT plan".into())}
     // Prevent any downgrade even if an old or manipulated candidate was supplied.
     for u in &plan.updates{
-        let st=Command::new("/usr/bin/dpkg").args(["--compare-versions",&u.target,"gt",&u.installed]).status().await?;
-        if !st.success(){return Err("approved target is not a newer Debian version".into())}
+        if patch::debian_cmp(&u.target,&u.installed)!=Some(std::cmp::Ordering::Greater){return Err("approved target is not a newer Debian version".into())}
     }
     let out=tokio::time::timeout(Duration::from_secs(120),Command::new("/usr/bin/apt-get").args(apt_args(plan,true)).env_clear().env("PATH","/usr/sbin:/usr/bin:/sbin:/bin").env("LC_ALL","C").env("LANG","C").stdin(Stdio::null()).kill_on_drop(true).output()).await??;
     if !out.status.success()||!patch::simulation_matches(plan,&String::from_utf8_lossy(&out.stdout)){
@@ -131,13 +130,16 @@ async fn install(plan:&Plan,ui:&LocalUi)->Result<i32,Error>{
         }
     }
     let mut cmd=Command::new(binary);ui_env(&mut cmd,ui);
-    cmd.arg(INSTALLED_AGENT).arg("apply-native-apt").arg(serde_json::to_string(plan)?);
+    cmd.arg(INSTALLED_AGENT).arg("apply-native-apt").arg("--stdin-plan");
+    let raw=serde_json::to_vec(plan)?;if raw.len()>patch::MAX_PLAN_JSON{return Err("update plan too large".into())}
     if matches!(ui,LocalUi::Terminal){
-        cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        cmd.stdin(Stdio::piped()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
     }else{
-        cmd.stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        cmd.stdin(Stdio::piped()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
     }
-    let st=cmd.status().await?;
+    use tokio::io::AsyncWriteExt;
+    let mut child=cmd.kill_on_drop(true).spawn()?;let mut stdin=child.stdin.take().ok_or("plan input unavailable")?;
+    let sent=stdin.write_all(&raw).await;drop(stdin);let st=child.wait().await?;if st.success(){sent?;}
     Ok(st.code().unwrap_or(-1))
 }
 /// Short-lived root entry point. No enrollment credentials, remote API,
@@ -146,9 +148,11 @@ pub(super) async fn apply_native(mut args:impl Iterator<Item=String>)->Result<()
     if !cfg!(target_os="linux"){return Err("Ubuntu only".into())}
     let id=Command::new("/usr/bin/id").arg("-u").output().await?;
     if !id.status.success()||String::from_utf8_lossy(&id.stdout).trim()!="0"{return Err("native helper requires system elevation".into())}
-    let raw=args.next().ok_or("missing plan")?;
-    if raw.len()>80_000||args.next().is_some(){return Err("invalid plan arguments".into())}
-    let plan:Plan=serde_json::from_str(&raw)?;
+    let input=args.next().ok_or("missing plan")?;
+    if args.next().is_some(){return Err("invalid plan arguments".into())}
+    let raw=if input=="--stdin-plan"{use std::io::Read;let mut raw=Vec::new();io::stdin().lock().take((patch::MAX_PLAN_JSON+1) as u64).read_to_end(&mut raw)?;raw}else{input.into_bytes()};
+    if raw.len()>patch::MAX_PLAN_JSON{return Err("invalid plan size".into())}
+    let plan:Plan=serde_json::from_slice(&raw)?;
     if !patch::valid_plan(&plan)||inventory::identity().await.distro_id.as_deref()!=Some("ubuntu"){return Err("invalid plan or unsupported distribution".into())}
     preflight(&plan).await?;
     let apt=patch::only_source(&plan,PatchSource::Apt);

@@ -12,6 +12,7 @@ with tempfile.TemporaryDirectory() as work:
     # Exercise the actual archive importer, not just a prebuilt SQLite fixture.
     archive=Path(work)/'fixture.tar.xz'
     record={"id":"UBUNTU-CVE-2025-1234","severity":[{"type":"Ubuntu","score":"high"}],"affected":[{"package":{"ecosystem":"Ubuntu:24.04:LTS","name":"git"},"versions":["1.0"],"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}
+    record["affected"].append({"package":{"ecosystem":"Ubuntu:26.04:LTS","name":"git"},"versions":["3.0"],"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"4.0"}]}]})
     with tarfile.open(archive,"w:xz") as tar:
         raw=json.dumps(record).encode()
         info=tarfile.TarInfo("osv/cve/2025/UBUNTU-CVE-2025-1234.json")
@@ -21,7 +22,7 @@ with tempfile.TemporaryDirectory() as work:
     broken=Path(work)/"broken.tar.xz";broken.write_bytes(b"not an archive")
     assert subprocess.run(["target/debug/isec-server","import-osv",str(broken)],env=env,capture_output=True).returncode!=0
     feed=sqlite3.connect(str(Path(work)/'test.db.ubuntu-osv.sqlite'))
-    assert feed.execute("SELECT count(*) FROM entries").fetchone()[0]==1
+    assert feed.execute("SELECT count(*) FROM entries").fetchone()[0]==2
     feed.close()
     p=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL)
     def call(path,token=None,body=None,method=None,status=200):
@@ -199,6 +200,51 @@ with tempfile.TemporaryDirectory() as work:
         call(ap+'/'+eid+'/patches/'+p100+'/cancel',ADMIN,{})
         call(delivery,etoken,{'state':'presenting'},status=409)
         print('PASS: 100 exact packages, authenticated delivery receipt, pending/desktop states, no implicit consent',flush=True)
+        # Fleet CVEs are deduplicated across binaries, and exact plans use each distro's candidate.
+        vp='/api/v1/admin/vulnerabilities'
+        call(vp,status=401)
+        call('/api/v1/admin/updates/approve-all',key,{},status=401)
+        # Clear earlier fixture CVE; retain the old agent to exercise the >100 gate.
+        snap['packages'][0].update(version='2.0',source_version='2.0');snap['available']=[];call(agent+'/inventory',key,snap)
+        old_large=dict(large,available=[{'source':'apt','name':f'pkg{i:04d}:amd64','target':'2.0'} for i in range(150)])
+        call(epath+'/inventory',etoken,old_large)
+        call(ap+'/'+eid+'/patches/all',ADMIN,{},status=409)
+        fixtures=[]
+        for rel,before,target in [('24.04','1.0','2.0'),('26.04','3.0','4.0')]:
+            reg=call(ap,ADMIN,{'label':'CVE-'+rel,'platform':'linux'})
+            path='/api/v1/agent/'+reg['device_id']
+            inv=dict(large,agent_version='0.4.7',hostname='CVE-'+rel,distro_version=rel,os_version='Ubuntu '+rel,
+                packages=large['packages'][:150]+[{'source':'apt','name':'git:'+arch,'version':before,'source_package':'git','source_version':before} for arch in ['amd64','arm64']],
+                available=[{'source':'apt','name':f'pkg{i:04d}:amd64','target':'2.0'} for i in range(150)]+[{'source':'apt','name':'git:'+arch,'target':target} for arch in ['amd64','arm64']])
+            call(path+'/inventory',reg['token'],inv)
+            fixtures.append((reg,path,inv,target))
+        def wait_index():
+            for _ in range(100):
+                r=call(vp+'?q=CVE-2025-1234',ADMIN)
+                if r['items'] and r['items'][0]['device_count']==2 and r['items'][0]['fixable_devices']==2:return r
+                time.sleep(.1)
+            raise AssertionError(('fleet CVE index not ready',r))
+        r=wait_index();assert r['items'][0]['update_count']==4
+        details=call(vp+'/CVE-2025-1234',ADMIN)
+        for reg,path,inv,target in fixtures:
+            item=next(x for x in details['devices'] if x['device_id']==reg['device_id'])
+            assert {u['target'] for u in item['updates']}=={target}
+            d=next(x for x in call(ap,ADMIN)['devices'] if x['id']==reg['device_id'])
+            assert d['cve']['total']==1 and d['cve']['high']==1
+        approved=call(vp+'/CVE-2025-1234/approve',ADMIN,{})
+        assert approved['created']==2
+        assert call(vp+'/approve-all',ADMIN,{})['already_approved']==2
+        old_pending=[call(path+'/patches/pending',reg['token']) for reg,path,inv,target in fixtures]
+        assert all(len(p['plan']['updates'])==2 for p in old_pending)
+        bulk=call('/api/v1/admin/updates/approve-all',ADMIN,{})
+        assert bulk['extended']>=2 and bulk['skipped']>=1
+        for (reg,path,inv,target),old in zip(fixtures,old_pending):
+            pending=call(path+'/patches/pending',reg['token'])
+            assert pending['id']==old['id'] and len(pending['plan']['updates'])==152
+            call(path+'/patches/'+old['id']+'/claim',reg['token'],{'plan':old['plan'],'consent':True,'network_confirmed':True},status=409)
+            assert call(ap+'/'+reg['device_id']+'/patches/all',ADMIN,{})['status']=='already_approved'
+            call(ap+'/'+reg['device_id']+'/patches/'+old['id']+'/cancel',ADMIN,{})
+        print('PASS: fleet deduplicated CVEs across releases, distinct exact fixes, all 152 updates, old agent gate, stale consent rejected',flush=True)
         # Disabled offline feed status is admin-only and cannot queue a job.
         call('/api/v1/admin/vulnerability-feed',key,status=401)
         assert call('/api/v1/admin/vulnerability-feed',ADMIN)['phase']=='disabled'

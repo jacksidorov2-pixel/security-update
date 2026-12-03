@@ -39,26 +39,55 @@ fn decode_plan(raw:&str)->Result<Plan,ApiError>{
     if !patch::valid_plan(&p){return Err(bad("invalid stored plan"))}
     Ok(p)
 }
-fn latest(c:&Connection,id:&str)->Result<Inventory,ApiError>{
-    let row:Option<(Option<String>,Option<i64>)>=c.query_row("SELECT inventory_json,inventory_at FROM devices WHERE id=?1 AND revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved'",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    let (raw,ts)=row.ok_or_else(missing)?;
+fn latest(c:&Connection,id:&str)->Result<(Inventory,i64),ApiError>{
+    let row:Option<(Option<String>,Option<i64>,i64)>=c.query_row("SELECT inventory_json,inventory_at,inventory_revision FROM devices WHERE id=?1 AND revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved'",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let (raw,ts,rev)=row.ok_or_else(missing)?;
     if !ts.is_some_and(|t|now().saturating_sub(t)<=patch::MAX_INVENTORY_AGE){return Err(conflict("inventory missing or older than 24 hours; scan first"))}
-    raw.and_then(|r|serde_json::from_str(&r).ok()).ok_or_else(||conflict("inventory missing or invalid"))
+    let inv=raw.and_then(|r|serde_json::from_str(&r).ok()).ok_or_else(||conflict("inventory missing or invalid"))?;
+    Ok((inv,rev))
 }
-pub(super) async fn approve_plan(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(plan):Json<Plan>)->Api{
-    admin(&s,&h)?;
-    if !patch::valid_plan(&plan){return Err(bad("invalid exact package update plan"))}
-    let mut c=db(&s)?;let tx=c.transaction()?;expire(&tx)?;
-    let inv=latest(&tx,&id)?;
-    if super::release_api::active(&tx,&id)?{return Err(conflict("agent upgrade is active; finish or close it first"))}
-    if !patch::matches_inventory(&plan,&inv){return Err(conflict("updates are not in the latest supported Ubuntu inventory"))}
-    let active:i64=tx.query_row("SELECT count(*) FROM patch_assignments WHERE device_id=?1 AND (status IN ('awaiting_user','running') OR (status='manual_review' AND message LIKE 'Lease expired%'))",[&id],|r|r.get(0))?;
-    let legacy:i64=tx.query_row("SELECT count(*) FROM jobs WHERE device_id=?1 AND kind='request_update' AND (status='running' OR (status='manual_review' AND message LIKE 'Lease expired%'))",[&id],|r|r.get(0))?;
-    if active+legacy>0{return Err(conflict("another update assignment is active or unresolved"))}
+fn verify_plan(plan:&Plan,inv:&Inventory)->Result<(),ApiError>{
+    if !patch::valid_plan(plan){return Err(bad("invalid, empty or oversized exact package update plan"))}
+    if plan.updates.len()>100&&!release::version(&inv.agent_version).is_some_and(|v|v>=(0,4,7)){return Err(conflict("agent 0.4.7 or newer required for more than 100 packages"))}
+    if !patch::matches_inventory(plan,inv){return Err(conflict("updates are not in the latest supported Ubuntu inventory"))}
+    Ok(())
+}
+// All approval paths own the same validation and transaction. Bulk operations
+// may extend an unclaimed plan but never replace a running or consented one.
+pub(super) fn approve_target(s:&App,id:&str,plan:Option<Plan>,expected_revision:Option<i64>,merge:bool)->Result<Value,ApiError>{
+    let mut c=db(s)?;let tx=c.transaction()?;expire(&tx)?;
+    let (inv,rev)=latest(&tx,id)?;
+    if expected_revision.is_some_and(|expected|expected!=rev){return Err(conflict("inventory changed; refresh the vulnerability registry"))}
+    let plan=plan.unwrap_or_else(||patch::available_plan(&inv));
+    if plan.updates.is_empty(){return Err(conflict("no eligible exact update candidates"))}
+    verify_plan(&plan,&inv)?;
+    if super::release_api::active(&tx,id)?{return Err(conflict("agent upgrade is active; finish or close it first"))}
+    let blocked:i64=tx.query_row("SELECT count(*) FROM patch_assignments WHERE device_id=?1 AND (status='running' OR (status='manual_review' AND message LIKE 'Lease expired%'))",[id],|r|r.get(0))?;
+    let legacy:i64=tx.query_row("SELECT count(*) FROM jobs WHERE device_id=?1 AND kind='request_update' AND (status='running' OR (status='manual_review' AND message LIKE 'Lease expired%'))",[id],|r|r.get(0))?;
+    if blocked+legacy>0{return Err(conflict("another update assignment is active or unresolved"))}
+    let pending:Option<(String,String)>=tx.query_row("SELECT id,plan FROM patch_assignments WHERE device_id=?1 AND status='awaiting_user' ORDER BY created_at,id LIMIT 1",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    if let Some((job,raw))=pending{
+        if !merge{return Err(conflict("another update assignment is active or unresolved"))}
+        let old=decode_plan(&raw)?;let mut combined:BTreeMap<_,_>=old.updates.iter().cloned().map(|u|((u.source,u.name.clone()),u)).collect();
+        let count=combined.len();for u in plan.updates{let key=(u.source,u.name.clone());if combined.get(&key).is_some_and(|v|v!=&u){return Err(conflict("pending assignment contains a different exact version; review first"))}combined.insert(key,u);}
+        let next=Plan{updates:combined.into_values().collect()};verify_plan(&next,&inv)?;
+        if next.updates.len()==count{return Ok(json!({"id":job,"status":"already_approved","packages":count}))}
+        // Claim compares the entire plan, so a previously displayed prompt
+        // cannot authorize new packages. Preserve a future reminder deadline.
+        tx.execute("UPDATE patch_assignments SET plan=?3,updated_at=?4,received_at=NULL,delivery_at=NULL,delivery_state=NULL,message='Plan extended; new local consent required' WHERE id=?1 AND device_id=?2 AND status='awaiting_user'",params![job,id,serde_json::to_string(&next).map_err(|_|bad("invalid plan"))?,now()])?;
+        audit(&tx,"admin","patch.extend",id,&job)?;tx.commit()?;
+        return Ok(json!({"id":job,"status":"extended","packages":next.updates.len()}))
+    }
     let job=Uuid::new_v4().to_string();let t=now();
     tx.execute("INSERT INTO patch_assignments(id,device_id,plan,status,created_at,updated_at,next_reminder) VALUES(?1,?2,?3,'awaiting_user',?4,?4,?4)",params![job,id,serde_json::to_string(&plan).map_err(|_|bad("invalid plan"))?,t])?;
-    audit(&tx,"admin","patch.approve",&id,&job)?;tx.commit()?;
-    Ok(Json(json!({"id":job,"status":"awaiting_user"})))
+    audit(&tx,"admin","patch.approve",id,&job)?;tx.commit()?;
+    Ok(json!({"id":job,"status":"awaiting_user","packages":plan.updates.len()}))
+}
+pub(super) async fn approve_plan(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(plan):Json<Plan>)->Api{
+    admin(&s,&h)?;Ok(Json(approve_target(&s,&id,Some(plan),None,false)?))
+}
+pub(super) async fn approve_all_device(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api{
+    admin(&s,&h)?;Ok(Json(approve_target(&s,&id,None,None,true)?))
 }
 pub(super) async fn cancel(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>)->Api{
     admin(&s,&h)?;let mut c=db(&s)?;let tx=c.transaction()?;expire(&tx)?;
