@@ -2,7 +2,7 @@
 const $=id=>document.getElementById(id);let token='',devices=[],selected=null,detail=null,tab='inventory',busy=false,epoch=0;
 let viewRequest=null,viewGeneration=0,viewLoading=false,viewError='',renderedView=null;
 const viewCache=new Map(),staticViews=new Set(['inventory','updates','changes']);
-const labels={queued:'В очереди',leased:'Получено агентом',awaiting_user:'Ожидает сотрудника',running:'Установка выполняется',succeeded:'Команда завершена',failed:'Ошибка',manual_review:'Ручная проверка',reboot_required:'Нужна перезагрузка',installed_pending_restart:'Ожидает запуска новой версии',cancelled:'Отменено',expired:'Истекло',ok:'Проверено',cached:'Кэш',unavailable:'Не подтверждено',not_supported:'Не поддерживается'};
+const labels={queued:'В очереди',leased:'Получено агентом',awaiting_user:'Ожидает сотрудника',awaiting_operator:'Нужно одобрить зависимости',running:'Установка выполняется',succeeded:'Команда завершена',failed:'Ошибка',manual_review:'Ручная проверка',reboot_required:'Нужна перезагрузка',installed_pending_restart:'Ожидает запуска новой версии',cancelled:'Отменено',expired:'Истекло',ok:'Проверено',cached:'Кэш',unavailable:'Не подтверждено',not_supported:'Не поддерживается'};
 function el(tag,cls='',text=''){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==''&&text!=null)e.textContent=String(text);return e}
 function add(parent,...children){for(const c of children)parent.append(c);return parent}
 function pill(text,kind=''){return el('span','pill '+kind,text)}
@@ -139,16 +139,22 @@ function drawAgentReleases(c,d,inv){
     c.append(add(el('div','list-row'),body,side));
   }
 }
-const deliveryLabels={received:'Агент получил задание',missing_zenity:'Агент получил задание, но не установлен zenity',missing_pkexec:'Агент получил задание, но не установлен pkexec',waiting_session:'Агент получил задание, ожидает графический сеанс сотрудника',presenting:'Агент запускает окно подтверждения',dialog_error:'Не удалось открыть окно подтверждения; агент повторит попытку',consent_waiting_scan:'Сотрудник подтвердил, ожидается завершение фоновой инвентаризации',deferred:'Сотрудник отложил или пропустил уведомление',consented:'Согласие получено — установка начата'};
+const deliveryLabels={received:'Агент получил задание',missing_zenity:'Агент получил задание, но не установлен zenity',missing_pkexec:'Агент получил задание, но не установлен pkexec',waiting_session:'Агент получил задание, ожидает графический сеанс сотрудника',presenting:'Агент запускает окно подтверждения',dialog_error:'Не удалось открыть окно подтверждения; агент повторит попытку',consent_waiting_scan:'Сотрудник подтвердил, выполняется предварительная проверка',deferred:'Сотрудник отложил или пропустил уведомление',consented:'Согласие получено — проверка плана или установка'};
 function drawPatches(c,d,patches){
   title(c,'Одобренные установки и отчёты');const list=el('div','detail-list');
   for(const p of patches){
     const block=el('div','list-row'),body=add(el('div'),el('b','',[...new Set(p.plan.updates.map(u=>(u.source||'apt').toUpperCase()))].join(' + ')+' · '+p.plan.updates.length+' пакетов'),el('small','','Одобрено: '+time(p.created_at)),el('small','',p.message||'Ожидает локального согласия'));
     if(p.status==='awaiting_user'){body.append(el('small','',p.received_at?(deliveryLabels[p.delivery_state]||'Агент получил задание')+' · '+time(p.delivery_at):'Ожидает подтверждения доставки агентом (0.4.6+)'));body.append(el('small','','Напоминаний: '+p.reminders+' · следующее: '+time(p.next_reminder)));}
-    const reports=new Map((p.report?.packages||[]).map(r=>[(r.source||'apt')+':'+r.name,r]));const details=el('div');const appendUpdates=(items)=>{for(const u of items){const r=reports.get((u.source||'apt')+':'+u.name);details.append(el('small','',(u.source||'apt')+' · '+u.name+': '+u.installed+' → '+u.target+(r?' · факт: '+(r.after??'не проверено'):'')))}};appendUpdates(p.plan.updates.slice(0,50));body.append(details);if(p.plan.updates.length>50){const expand=button('Показать все '+p.plan.updates.length,()=>{appendUpdates(p.plan.updates.slice(50));expand.remove()});body.append(expand)}
+    const reports=new Map((p.report?.packages||[]).map(r=>[(r.source||'apt')+':'+r.name,r]));const details=el('div');const appendUpdates=(items)=>{for(const u of items){const r=reports.get((u.source||'apt')+':'+u.name);details.append(el('small','',(u.source||'apt')+' · '+u.name+': '+(u.installed||'новая зависимость')+' → '+u.target+(r?' · факт: '+(r.after??'не проверено'):'')))}};appendUpdates(p.plan.updates.slice(0,50));body.append(details);if(p.plan.updates.length>50){const expand=button('Показать все '+p.plan.updates.length,()=>{appendUpdates(p.plan.updates.slice(50));expand.remove()});body.append(expand)}
     if(p.report)body.append(el('small','','Код: '+(p.report.exit_code??'не запускалось')+' · перезагрузка: '+(p.report.reboot_required===true?'да':p.report.reboot_required===false?'нет':'не определено')));
     const side=add(el('div'),pill(labels[p.status]||p.status,p.status==='succeeded'?'ok':p.status==='failed'?'bad':'warning'));
-    if(p.status==='awaiting_user'||p.status==='manual_review'&&p.message.startsWith('Lease expired'))side.append(button('Закрыть',async()=>{if(confirm('Отозвать задание?'))try{await api('/devices/'+d.id+'/patches/'+p.id+'/cancel','POST');await refresh()}catch(e){error(e)}}));
+    if(p.status==='awaiting_operator'&&p.proposal?.updates){
+      const initial=new Set(p.plan.updates.map(u=>(u.source||'apt')+':'+u.name)),extra=p.proposal.updates.filter(u=>!initial.has((u.source||'apt')+':'+u.name));
+      body.append(el('p','warning','Установка не началась. APT требует ещё '+extra.length+' пакетов. Проверьте версии перед дополнительным одобрением.'));
+      const deps=el('div','detail-list');for(const u of extra)deps.append(row(u.name,u.installed?'Дополнительное обновление: '+u.installed:'Новый пакет-зависимость',u.target));body.append(deps);
+      if(!d.revoked)side.append(button('Одобрить зависимости',async()=>{if(!confirm('Одобрить точный расширенный план: '+p.proposal.updates.length+' пакетов, из них '+extra.length+' дополнительных? Сотрудник подтвердит полный список повторно.'))return;try{await api('/devices/'+d.id+'/patches/'+p.id+'/approve-dependencies','POST',p.proposal);await refresh()}catch(e){error(e)}},'primary'));
+    }
+    if(['awaiting_user','awaiting_operator'].includes(p.status)||p.status==='manual_review'&&p.message.startsWith('Lease expired'))side.append(button('Закрыть',async()=>{if(confirm('Отозвать задание?'))try{await api('/devices/'+d.id+'/patches/'+p.id+'/cancel','POST');await refresh()}catch(e){error(e)}}));
     list.append(add(block,body,side))
   }
   if(!patches.length)list.append(el('p','empty','Одобренных установок нет.'));c.append(list)

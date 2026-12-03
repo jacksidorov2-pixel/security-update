@@ -20,7 +20,7 @@ fn add(i:&mut Inventory,source:&str,name:&str,version:&str){let (name,version)=(
 fn candidate(i:&mut Inventory,source:&str,name:&str,target:&str){if i.available.len()<MAX_PACKAGES&&valid_text(name,300)&&valid_text(target,300){i.available.push(Available{source:source.into(),name:name.into(),target:target.into()})}}
 fn os_release(text:&str,key:&str)->String{text.lines().find_map(|l|l.strip_prefix(format!("{key}=").as_str())).unwrap_or("").trim_matches(['\'', '"']).to_owned()}
 fn dpkg_rows(text:&str)->Vec<(&str,&str,&str,&str)>{text.lines().filter_map(|l|{let v:Vec<_>=l.split('\t').collect();if v.len()==5&&v[2]=="installed"{Some((v[0],v[1],v[3],v[4]))}else{None}}).collect()}
-fn apt_candidates(text:&str)->Vec<(&str,&str)>{ text.lines().filter_map(|l|{let mut p=l.strip_prefix("Inst ")?.split_whitespace();let name=p.next()?;let version=p.find_map(|x|x.strip_prefix('('))?.trim_end_matches(')');Some((name,version))}).collect() }
+
 fn two_cols(text:&str)->Vec<(&str,&str)>{text.lines().filter_map(|l|{let mut p=l.split_whitespace();Some((p.next()?,p.next()?))}).collect()}
 fn apk_rows(text:&str)->Vec<(String,String)>{text.split("\n\n").filter_map(|block|{let n=block.lines().find_map(|l|l.strip_prefix("P:"))?;let v=block.lines().find_map(|l|l.strip_prefix("V:"))?;Some((n.to_string(),v.to_string()))}).collect()}
 fn snap_rows(text:&str,updates:bool)->Option<Vec<(String,String)>>{
@@ -71,15 +71,15 @@ async fn linux(i:&mut Inventory){
             },_=>status(i,"apt","unavailable","dpkg-query failed")
         }
         if let Some(p)=find(&["/usr/bin/apt-get","/bin/apt-get"]){
-            match run(&p,&["-s","--no-remove","upgrade"],60).await{
-                Ok((0,t)) if t.contains(" upgraded,")=>{
-                    let rows:Vec<_>=apt_candidates(&t).into_iter().filter_map(|(n,v)|{
-                        let mut matches=i.packages.iter().filter(|pkg|pkg.source=="apt"&&(pkg.name==n||!n.contains(':')&&pkg.name.split(':').next()==Some(n)));
-                        let pkg=matches.next()?;if matches.next().is_some()||pkg.version==v{return None}
-                        Some((pkg.name.clone(),v.to_owned()))
-                    }).collect();
-                    for(n,v)in rows{candidate(i,"apt",&n,&v)}
-                    status(i,"apt_updates","cached","Local APT indexes; refresh is not elevated by the background agent")
+            match run(&p,&["-s","--no-remove","--with-new-pkgs","--no-install-recommends","upgrade"],120).await{
+                Ok((0,t))=>match crate::patch::simulation_plan(&t){
+                    Ok(plan)=>{
+                        let installed:std::collections::BTreeMap<_,_>=i.packages.iter().filter(|p|p.source=="apt").map(|p|(p.name.as_str(),p.version.as_str())).collect();
+                        let rows:Vec<_>=plan.updates.into_iter().filter(|u|!u.installed.is_empty()&&installed.get(u.name.as_str())==Some(&u.installed.as_str())).collect();
+                        for u in rows{candidate(i,"apt",&u.name,&u.target)}
+                        status(i,"apt_updates","cached","Local APT indexes; new dependencies require separate approval")
+                    },
+                    Err(e)=>{eprintln!("APT inventory simulation: {e}");status(i,"apt_updates","unavailable","Cached simulation output not recognized")}
                 },_=>status(i,"apt_updates","unavailable","Cached simulation failed")
             }
         }
@@ -118,7 +118,7 @@ pub async fn collect()->Inventory{
     if i.packages.len()>=MAX_PACKAGES||i.available.len()>=MAX_PACKAGES{status(&mut i,"inventory_limit","unavailable","Inventory reached record limit; list may be incomplete")}
     i
 }
-#[cfg(test)]mod tests{use super::*;#[test]fn apt_parse(){assert_eq!(apt_candidates("Inst git [1.0] (2.0 repo [amd64])\nInst foo (1.0 repo)"),vec![("git","2.0"),("foo","1.0")]);assert_eq!(dpkg_rows("git:amd64\t2.0\tinstalled\tgit\t2.0\nfoo:amd64\t1.0\tconfig-files\tfoo\t1.0"),vec![("git:amd64","2.0","git","2.0")]);}#[test]fn alpine(){assert_eq!(apk_rows("P:foo-bar\nV:1.0-r0\nA:x86_64\n\n"),vec![("foo-bar".into(),"1.0-r0".into())]);}#[test]fn parse_release(){assert_eq!(os_release("ID=ubuntu\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"","PRETTY_NAME"),"Ubuntu 24.04 LTS");}}
+#[cfg(test)]mod tests{use super::*;#[test]fn apt_parse(){assert_eq!(dpkg_rows("git:amd64\t2.0\tinstalled\tgit\t2.0\nfoo:amd64\t1.0\tconfig-files\tfoo\t1.0"),vec![("git:amd64","2.0","git","2.0")]);}#[test]fn alpine(){assert_eq!(apk_rows("P:foo-bar\nV:1.0-r0\nA:x86_64\n\n"),vec![("foo-bar".into(),"1.0-r0".into())]);}#[test]fn parse_release(){assert_eq!(os_release("ID=ubuntu\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"","PRETTY_NAME"),"Ubuntu 24.04 LTS");}}
 
 #[cfg(test)]mod snap_tests{use super::*;#[test]fn real_list_columns(){
     let t="Name                 Version               Rev   Channel          Publisher    Notes\ncore22               20261106              3177  latest/stable    canonical    base\nfirmware-updater     0+git.021a495         293   latest/stable    canonical    -\n";

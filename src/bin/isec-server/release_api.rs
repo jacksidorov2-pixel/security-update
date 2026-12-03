@@ -77,7 +77,7 @@ pub(super) async fn approve(State(s):State<App>,h:HeaderMap,Path(id):Path<String
     if now().saturating_sub(ts)>QUEUE_TTL{return Err(conflict("managed updater heartbeat too old"))}
     if !h.eligible(&m){return Err(conflict("agent version, architecture or pinned release key incompatible"))}
     if active(&tx,&id)?{return Err(conflict("another agent release assignment active"))}
-    let patches:i64=tx.query_row("SELECT count(*) FROM patch_assignments WHERE device_id=?1 AND (status IN ('awaiting_user','running') OR (status='manual_review' AND message LIKE 'Lease expired%'))",[&id],|r|r.get(0))?;
+    let patches:i64=tx.query_row("SELECT count(*) FROM patch_assignments WHERE device_id=?1 AND (status IN ('awaiting_user','awaiting_operator','running') OR (status='manual_review' AND message LIKE 'Lease expired%'))",[&id],|r|r.get(0))?;
     if patches>0{return Err(conflict("close active package update before upgrading agent"))}
     let job=Uuid::new_v4().to_string();let t=now();
     tx.execute("INSERT INTO agent_releases(id,device_id,manifest,status,created_at,updated_at,next_reminder) VALUES(?1,?2,?3,'queued',?4,?4,?4)",params![job,id,serde_json::to_string(&m).map_err(|_|bad("release serialization"))?,t])?;

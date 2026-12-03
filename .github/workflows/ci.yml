@@ -17,6 +17,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup default stable
       - run: cargo test --all-targets
+      - run: python3 tests/apt_fixture.py
       - run: cargo build --bins
       - run: python3 tests/smoke.py
       - run: python3 tests/agent_delivery_smoke.py
@@ -27,7 +28,7 @@ jobs:
           cp Cargo.lock target/managed-test-Cargo.lock
           cp target/debug/isec-agent target/managed-old
           trap 'cp target/managed-test-Cargo.toml Cargo.toml; cp target/managed-test-Cargo.lock Cargo.lock; cp target/managed-old target/debug/isec-agent' EXIT
-          sed -i 's/^version = "0.4.7"/version = "0.4.8"/' Cargo.toml
+          sed -i 's/^version = "0.4.8"/version = "0.4.9"/' Cargo.toml
           cargo build --bin isec-agent
           cp target/debug/isec-agent target/managed-candidate
           strip target/managed-candidate target/managed-old

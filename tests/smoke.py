@@ -245,6 +245,40 @@ with tempfile.TemporaryDirectory() as work:
             assert call(ap+'/'+reg['device_id']+'/patches/all',ADMIN,{})['status']=='already_approved'
             call(ap+'/'+reg['device_id']+'/patches/'+old['id']+'/cancel',ADMIN,{})
         print('PASS: fleet deduplicated CVEs across releases, distinct exact fixes, all 152 updates, old agent gate, stale consent rejected',flush=True)
+        # Dependency proposals require exact operator approval and fresh local consent.
+        reg,path,inv,target=fixtures[0]
+        inv=dict(inv,agent_version='0.4.8');call(path+'/inventory',reg['token'],inv)
+        pp=ap+'/'+reg['device_id']+'/patches'
+        original={'updates':[{'name':'git:amd64','installed':'1.0','target':'2.0'}]}
+        expanded={'updates':original['updates']+[
+            {'name':'pkg0001:amd64','installed':'1.0','target':'2.0'},
+            {'name':'isec-newdep:all','installed':'','target':'1.0'}]}
+        # A new package cannot be approved directly as an ordinary catalog update.
+        call(pp,ADMIN,expanded,status=409)
+        j=call(pp,ADMIN,original)['id'];pjob=path+'/patches/'+j;adminjob=pp+'/'+j
+        lease=call(pjob+'/claim',reg['token'],{'plan':original,'consent':True,'network_confirmed':True})
+        payload={'nonce':lease['nonce'],'plan':expanded}
+        call(pjob+'/propose',key,payload,status=401)
+        call(pjob+'/propose',reg['token'],dict(payload,nonce='wrong'),status=409)
+        call(pjob+'/propose',reg['token'],dict(payload,plan={'updates':[dict(original['updates'][0],target='3.0')]+expanded['updates'][1:]}),status=400)
+        assert call(pjob+'/propose',reg['token'],payload)['additional']==2
+        assert call(pjob+'/propose',reg['token'],payload)['status']=='awaiting_operator'
+        assert call(path+'/patches/pending',reg['token']) is None
+        call(pp+'/all',ADMIN,{},status=409)
+        detail=next(p for p in call(ap+'/'+reg['device_id']+'/view/jobs',ADMIN)['patches'] if p['id']==j)
+        assert detail['status']=='awaiting_operator' and detail['plan']==original and detail['proposal']==expanded
+        call(adminjob+'/approve-dependencies',reg['token'],expanded,status=401)
+        call(adminjob+'/approve-dependencies',ADMIN,original,status=409)
+        assert call(adminjob+'/approve-dependencies',ADMIN,expanded)['status']=='awaiting_user'
+        pending=call(path+'/patches/pending',reg['token']);assert pending['plan']==expanded
+        call(pjob+'/claim',reg['token'],{'plan':original,'consent':True,'network_confirmed':True},status=409)
+        call(pjob+'/claim',reg['token'],{'plan':expanded,'consent':False,'network_confirmed':True},status=400)
+        new_lease=call(pjob+'/claim',reg['token'],{'plan':expanded,'consent':True,'network_confirmed':True})
+        assert new_lease['nonce']!=lease['nonce']
+        report={'nonce':new_lease['nonce'],'exit_code':0,'message':'synthetic verified','inventory_verified':True,'reboot_required':False,
+                'packages':[{'name':u['name'],'before':u['installed'],'target':u['target'],'after':u['target']} for u in expanded['updates']]}
+        assert call(pjob+'/report',reg['token'],report)['status']=='succeeded'
+        print('PASS: new dependency proposal; original targets preserved, authenticated explicit approval, fresh user consent, new package report',flush=True)
         # Disabled offline feed status is admin-only and cannot queue a job.
         call('/api/v1/admin/vulnerability-feed',key,status=401)
         assert call('/api/v1/admin/vulnerability-feed',ADMIN)['phase']=='disabled'
