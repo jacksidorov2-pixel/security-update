@@ -124,14 +124,17 @@ impl Agent{
     #[test]fn atomic_signed_install_and_rejection(){
         let d=tempfile::tempdir().unwrap();
         let path=d.path().join("isec-agent");std::fs::write(&path,b"old").unwrap();
-        let payload=d.path().join("new");std::fs::write(&payload,b"new").unwrap();
+        let payload=d.path().join("new");
+        let mut bytes=vec![0;64];bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");bytes[16..18].copy_from_slice(&3u16.to_le_bytes());
+        bytes[18..20].copy_from_slice(&(if std::env::consts::ARCH=="aarch64"{183u16}else{62u16}).to_le_bytes());
+        bytes.extend_from_slice(format!("{}0.4.9\0",release::IDENTITY_PREFIX).as_bytes());std::fs::write(&payload,&bytes).unwrap();
         let key=d.path().join("key");release::keygen(&key).unwrap();
-        let m=release::sign(&key.join("private.pkcs8"),&payload,"0.4.3",std::env::consts::ARCH,&d.path().join("published")).unwrap();
-        assert!(install_signed(&path,&m,&m.public_key,b"tampered","0.4.2").is_err());
+        let m=release::sign(&key.join("private.pkcs8"),&payload,"0.4.9",std::env::consts::ARCH,&d.path().join("published")).unwrap();
+        assert!(install_signed(&path,&m,&m.public_key,b"tampered","0.4.8").is_err());
         assert_eq!(std::fs::read(&path).unwrap(),b"old");
-        install_signed(&path,&m,&m.public_key,b"new","0.4.2").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(),b"new");
+        install_signed(&path,&m,&m.public_key,&bytes,"0.4.8").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
         assert_eq!(std::fs::read(d.path().join("isec-agent.previous")).unwrap(),b"old");
-        assert!(install_signed(&path,&m,&m.public_key,b"new","0.4.3").is_err());
+        assert!(install_signed(&path,&m,&m.public_key,&bytes,"0.4.9").is_err());
     }
 }

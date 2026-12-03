@@ -85,7 +85,7 @@ pub(super) async fn approve(State(s):State<App>,h:HeaderMap,Path(id):Path<String
 }
 pub(super) async fn cancel(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>)->Api{
     admin(&s,&h)?;let mut c=db(&s)?;let tx=c.transaction()?;expire(&tx)?;
-    if tx.execute("UPDATE agent_releases SET status='cancelled',updated_at=?3,message='Closed by operator' WHERE device_id=?1 AND id=?2 AND status IN ('queued','manual_review')",params![id,job,now()])?!=1{return Err(conflict("agent release cannot be cancelled"))}
+    if tx.execute("UPDATE agent_releases SET status='cancelled',updated_at=?3,message='Closed by operator' WHERE device_id=?1 AND id=?2 AND status IN ('queued','manual_review','installed_pending_restart')",params![id,job,now()])?!=1{return Err(conflict("agent release cannot be cancelled"))}
     audit(&tx,"admin","release.cancel",&id,&job)?;tx.commit()?;Ok(Json(json!({"ok":true})))
 }
 /// Old 0.4.1 desktop agents never receive managed jobs.
@@ -100,11 +100,21 @@ pub(super) async fn managed_poll(State(s):State<App>,h:HeaderMap,Path(id):Path<S
     tx.execute("INSERT INTO managed_updaters(device_id,version,arch,public_key,last_seen) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(device_id) DO UPDATE SET version=excluded.version,arch=excluded.arch,public_key=excluded.public_key,last_seen=excluded.last_seen",params![id,r.version,r.arch,r.public_key,now()])?;
     tx.execute("UPDATE devices SET last_seen=?2 WHERE id=?1",params![id,now()])?;
     observe_version(&tx,&id,&r.version,Platform::Linux,&r.arch,Some(&r.public_key),"Confirmed by new managed updater heartbeat")?;
+    let pending_restart:Vec<(String,String)>={let mut q=tx.prepare("SELECT id,manifest FROM agent_releases WHERE device_id=?1 AND status='installed_pending_restart'")?;
+        let rows=q.query_map([&id],|row|Ok((row.get(0)?,row.get(1)?)))?.collect::<Result<Vec<_>,_>>()?;rows};
+    for (job,raw) in pending_restart{
+        let m=decode(&raw)?;
+        if m.version!=r.version{
+            tx.execute("UPDATE agent_releases SET status='failed',message=?3,updated_at=?4 WHERE id=?1 AND device_id=?2 AND status='installed_pending_restart'",params![job,id,format!("Expected agent {}, actual managed updater {}; verify or restore previous binary",m.version,r.version),now()])?;
+            audit(&tx,"agent","release.version_mismatch",&id,&m.version)?;
+        }
+    }
+
     let row:Option<(String,String,i64)>=tx.query_row("SELECT id,manifest,next_reminder FROM agent_releases WHERE device_id=?1 AND status='queued' ORDER BY created_at LIMIT 1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     let pending=match row{Some((job,raw,next_reminder))=>{
         let m=decode(&raw)?;
-        if r.eligible(&m){Some(Assignment{id:job,manifest:m,next_reminder})}else{
-            tx.execute("UPDATE agent_releases SET status='failed',message='Managed updater version, architecture or key changed',updated_at=?2 WHERE id=?1",params![job,now()])?;None
+        if r.eligible(&m)&&release::identity_required(&m.version){Some(Assignment{id:job,manifest:m,next_reminder})}else{
+            tx.execute("UPDATE agent_releases SET status='failed',message='Managed updater version, architecture, key or release identity incompatible',updated_at=?2 WHERE id=?1",params![job,now()])?;None
         }
     },None=>None};tx.commit()?;Ok(Json(pending))
 }
@@ -113,7 +123,7 @@ pub(super) async fn claim(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(S
     let mut c=db(&s)?;let tx=c.transaction()?;device_auth(&tx,&id,&h)?;expire(&tx)?;
     let raw:Option<String>=tx.query_row("SELECT manifest FROM agent_releases WHERE device_id=?1 AND id=?2 AND status='queued'",params![id,job],|r|r.get(0)).optional()?;
     let m=decode(&raw.ok_or_else(||conflict("release no longer pending"))?)?;
-    if m.sha256!=r.sha256{return Err(conflict("release digest changed"))}
+    if m.sha256!=r.sha256||!release::identity_required(&m.version){return Err(conflict("release digest or identity incompatible"))}
     if !managed(&tx,&id)?.is_some_and(|(h,t)|now().saturating_sub(t)<=180&&h.eligible(&m)){return Err(conflict("managed updater not ready"))}
     let nonce=random_token();let t=now();
     if tx.execute("UPDATE agent_releases SET status='running',nonce=?3,lease_until=?4,updated_at=?5,message='Managed system updater downloading signed agent' WHERE device_id=?1 AND id=?2 AND status='queued'",params![id,job,nonce,t+3600,t])?!=1{return Err(conflict("release no longer pending"))}

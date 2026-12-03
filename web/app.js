@@ -135,7 +135,7 @@ function drawAgentReleases(c,d,inv){
   for(const r of detail.agent_releases||[]){
     const body=add(el('div'),el('b','','Версия '+r.manifest.version),el('small','',time(r.created_at)),el('small','',r.message||'Ожидает системного модуля'));
     const side=add(el('div'),pill(r.status==='succeeded'?'Новая версия подтверждена':labels[r.status]||r.status,r.status==='succeeded'?'ok':r.status==='failed'?'bad':'warning'));
-    if(['queued','manual_review'].includes(r.status))side.append(button('Закрыть',async()=>{if(confirm('Отозвать задание обновления агента?'))try{await api('/devices/'+d.id+'/releases/'+r.id+'/cancel','POST');await refresh()}catch(e){error(e)}}));
+    if(['queued','manual_review','installed_pending_restart'].includes(r.status))side.append(button('Закрыть',async()=>{if(confirm(r.status==='installed_pending_restart'?'Закрыть неподтверждённое назначение? Это не откатывает бинарник на ПК. Сначала проверьте или восстановите агент.':'Отозвать задание обновления агента?'))try{await api('/devices/'+d.id+'/releases/'+r.id+'/cancel','POST');await refresh()}catch(e){error(e)}}));
     c.append(add(el('div','list-row'),body,side));
   }
 }

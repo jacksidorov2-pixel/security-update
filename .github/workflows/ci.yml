@@ -28,7 +28,7 @@ jobs:
           cp Cargo.lock target/managed-test-Cargo.lock
           cp target/debug/isec-agent target/managed-old
           trap 'cp target/managed-test-Cargo.toml Cargo.toml; cp target/managed-test-Cargo.lock Cargo.lock; cp target/managed-old target/debug/isec-agent' EXIT
-          sed -i 's/^version = "0.4.8"/version = "0.4.9"/' Cargo.toml
+          sed -i 's/^version = "0.4.9"/version = "0.4.10"/' Cargo.toml
           cargo build --bin isec-agent
           cp target/debug/isec-agent target/managed-candidate
           strip target/managed-candidate target/managed-old
@@ -38,13 +38,30 @@ jobs:
           ISEC_MANAGED_TEST_BINARY="$PWD/target/managed-candidate" python3 tests/tls_smoke.py
       - run: node --check web/app.js
       - run: cargo build --release --bins
-      - name: Stage pilot bundle
+      - name: Stage and verify versioned pilot bundle
+        id: bundle
         run: |
+          version="$(target/release/isec-agent --version)"
+          test "$version" = "$(target/release/isec-server --version)"
+          test "$version" = "$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          keydir="$(mktemp -d)"
+          target/release/isec-server release-keygen "$keydir/key"
+          target/release/isec-server sign-agent-release "$keydir/key/private.pkcs8" target/release/isec-agent "$version" x86_64 "$keydir/published"
+          if target/release/isec-server sign-agent-release "$keydir/key/private.pkcs8" target/release/isec-agent 99.0.0 x86_64 "$keydir/wrong"; then
+            echo "ERROR: mislabeled binary accepted"; exit 1
+          fi
+          if target/release/isec-server sign-agent-release "$keydir/key/private.pkcs8" target/release/isec-server "$version" x86_64 "$keydir/wrong"; then
+            echo "ERROR: server binary accepted as agent"; exit 1
+          fi
+          rm -rf "$keydir"
           mkdir -p dist
           cp target/release/isec-agent target/release/isec-server deploy/isec-agent.service deploy/isec-agent-updater.service deploy/isec-agent-updater.timer deploy/isec-server.service deploy/server.env.example README.md Cargo.lock dist/
+          printf "%s\n" "$version" > dist/VERSION
+          (cd dist && sha256sum isec-agent isec-server > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
-          name: isec-linux-x86_64
+          name: isec-linux-x86_64-${{ steps.bundle.outputs.version }}
           path: dist/
       - name: Verify live Canonical OSV archive
         run: python3 tests/osv_live_smoke.py

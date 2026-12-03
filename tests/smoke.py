@@ -284,17 +284,22 @@ with tempfile.TemporaryDirectory() as work:
         assert call('/api/v1/admin/vulnerability-feed',ADMIN)['phase']=='disabled'
         call('/api/v1/admin/vulnerability-feed',ADMIN,{},status=409)
         # Managed release flow never invokes a desktop prompt or asks for
-        # package-update consent. Fake payload is signed but never executed.
+        # package-update consent. A stripped real agent is signed; no installer executes it in this test.
         kdir=Path(work)/'signing';release_dir=Path(work)/'agent-releases';payload=Path(work)/'fixture-agent'
-        payload.write_bytes(b'signed fixture, never executed')
+        subprocess.run(['strip','-o',str(payload),'target/debug/isec-agent'],check=True)
         subprocess.run(['target/debug/isec-server','release-keygen',str(kdir)],check=True,timeout=10)
-        subprocess.run(['target/debug/isec-server','sign-agent-release',str(kdir/'private.pkcs8'),str(payload),'0.4.3','x86_64',str(release_dir)],check=True,timeout=10,stdout=subprocess.DEVNULL)
+        for wrong,v,arch in [(payload,'0.4.10','x86_64'),(payload,'0.4.9','aarch64'),(Path('target/debug/isec-server'),'0.4.9','x86_64')]:
+            wrong_dir=Path(work)/'wrong-release'
+            result=subprocess.run(['target/debug/isec-server','sign-agent-release',str(kdir/'private.pkcs8'),str(wrong),v,arch,str(wrong_dir)],capture_output=True,timeout=20)
+            assert result.returncode!=0 and not wrong_dir.exists(),result.stderr
+
+        subprocess.run(['target/debug/isec-server','sign-agent-release',str(kdir/'private.pkcs8'),str(payload),'0.4.9','x86_64',str(release_dir)],check=True,timeout=10,stdout=subprocess.DEVNULL)
         m=json.loads((release_dir/'current.json').read_text())
         rp=ap+'/'+id+'/releases'
         call(rp,ADMIN,{'sha256':m['sha256']},status=409)
         snap['agent_release_key']=m['public_key'];call(agent+'/inventory',key,snap)
         assert not call(ap+'/'+id,ADMIN)['release_catalog']['eligible'] # desktop alone is insufficient
-        hb={'version':'0.4.2','arch':'x86_64','public_key':m['public_key']}
+        hb={'version':'0.4.8','arch':'x86_64','public_key':m['public_key']}
         mp=agent+'/releases/managed-poll'
         call(mp,other,hb,status=401)
         call(mp,key,dict(hb,version='0.4.1'),status=400)
@@ -325,11 +330,17 @@ with tempfile.TemporaryDirectory() as work:
         assert call(rpath+'/report',key,rr)['status']=='installed_pending_restart'
         assert call(ap+'/'+id,ADMIN)['agent_releases'][0]['status']=='installed_pending_restart'
         assert call(mp,key,hb) is None
-        assert call(ap+'/'+id,ADMIN)['agent_releases'][0]['status']=='installed_pending_restart'
-        assert call(mp,key,dict(hb,version='0.4.3')) is None # no employee session needed
+        failed=call(ap+'/'+id,ADMIN)['agent_releases'][0]
+        assert failed['status']=='failed' and 'actual managed updater 0.4.8' in failed['message']
+        # A recovered updater may retry the correct release; do not unlock an unrelated active job.
+        rj=call(rp,ADMIN,{'sha256':m['sha256']})['id'];rpath=agent+'/releases/'+rj
+        assert call(mp,key,hb)['manifest']==m
+        rl=call(rpath+'/claim',key,{'sha256':m['sha256']})
+        assert call(rpath+'/report',key,dict(rr,nonce=rl['nonce']))['status']=='installed_pending_restart'
+        assert call(mp,key,dict(hb,version='0.4.9')) is None # no employee session needed
         detail=call(ap+'/'+id,ADMIN)
         assert detail['agent_releases'][0]['status']=='succeeded'
-        assert detail['release_catalog']['managed_updater']['version']=='0.4.3'
+        assert detail['release_catalog']['managed_updater']['version']=='0.4.9'
         assert detail['device']['agent_version']=='0.4.1' # desktop inventory is independent
         call(rp,ADMIN,{'sha256':m['sha256']},status=409) # no same-version reinstall/downgrade
         assert len(call('/api/v1/admin/audit',ADMIN)['events'])>=5

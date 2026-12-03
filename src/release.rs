@@ -33,6 +33,36 @@ pub fn version(v:&str)->Option<(u32,u32,u32)>{
     let out=(parse(p.next()?)?,parse(p.next()?)?,parse(p.next()?)?);
     if p.next().is_some(){None}else{Some(out)}
 }
+// The identity is deliberately embedded only in the agent executable. It is
+// independent of the operator-supplied manifest version and safe to inspect
+// without executing an uploaded/downloaded binary.
+pub const IDENTITY_PREFIX:&str="\0ISEC-AGENT-IDENTITY-V1:";
+pub fn identity_required(v:&str)->bool{version(v).is_some_and(|v|v>=(0,4,9))}
+pub fn verify_identity(bytes:&[u8],expected_version:&str,arch:&str)->Result<(),Error>{
+    if !identity_required(expected_version){return Err("legacy agent builds without embedded identity cannot be published; use 0.4.9 or newer".into())}
+    // Little-endian ELF64 executable, with machine matching the signed target.
+    if bytes.len()<64||!bytes.starts_with(b"\x7fELF\x02\x01\x01"){return Err("not a supported Linux ELF64 agent executable".into())}
+    let kind=u16::from_le_bytes([bytes[16],bytes[17]]);
+    let machine=u16::from_le_bytes([bytes[18],bytes[19]]);
+    if !matches!(kind,2|3)||!matches!((arch,machine),("x86_64",62)|("aarch64",183)){
+        return Err("agent ELF architecture or executable type does not match manifest".into())
+    }
+    let prefix=IDENTITY_PREFIX.as_bytes();let mut found=None;
+    for (offset,window) in bytes.windows(prefix.len()).enumerate(){
+        if window!=prefix{continue}
+        let tail=&bytes[offset+prefix.len()..];
+        let Some(end)=tail.iter().take(34).position(|b|*b==0)else{continue};
+        let Ok(value)=std::str::from_utf8(&tail[..end])else{continue};
+        if version(value).is_none(){continue}
+        if found.is_some_and(|old|old!=value){return Err("ambiguous embedded agent identity".into())}
+        found=Some(value);
+    }
+    match found{
+        Some(v) if v==expected_version=>Ok(()),
+        Some(v)=>Err(format!("agent binary version {v} does not match requested {expected_version}").into()),
+        None=>Err("binary has no embedded ISEC agent version identity; wrong or obsolete artifact".into())
+    }
+}
 pub fn newer(target:&str,current:&str)->bool{matches!((version(target),version(current)),(Some(a),Some(b)) if a>b)}
 impl Manifest{
     fn payload(&self)->Vec<u8>{
@@ -55,7 +85,7 @@ impl Manifest{
     pub fn verify_binary(&self,pin:&str,bytes:&[u8])->Result<(),Error>{
         self.verify(pin)?;
         if bytes.len() as u64!=self.size||hex(&Sha256::digest(bytes))!=self.sha256{return Err("agent binary size or SHA-256 mismatch".into())}
-        Ok(())
+        verify_identity(bytes,&self.version,&self.arch)
     }
     pub fn compatible(&self,platform:Platform,arch:&str,current:&str)->bool{
         self.platform==platform&&self.arch==arch&&newer(&self.version,current)
@@ -69,7 +99,7 @@ pub fn read_bounded(path:&Path,max:u64)->Result<Vec<u8>,Error>{
 }
 pub fn current(dir:&Path)->Result<Manifest,Error>{
     let m:Manifest=serde_json::from_slice(&read_bounded(&dir.join("current.json"),8192)?)?;
-    m.verify(&m.public_key)?;Ok(m)
+    m.verify(&m.public_key)?;if !identity_required(&m.version){return Err("legacy published agent release must be replaced with identity-verified build".into())}Ok(m)
 }
 pub fn binary_path(dir:&Path,m:&Manifest)->Result<PathBuf,Error>{
     m.validate()?;Ok(dir.join(format!("{}.bin",m.sha256)))
@@ -110,9 +140,10 @@ pub fn keygen(dir:&Path)->Result<(),Error>{
     println!("Created release signing key and public key. Keep private.pkcs8 outside the server service account.");Ok(())
 }
 pub fn sign(key_path:&Path,binary_path:&Path,version:&str,arch:&str,dir:&Path)->Result<Manifest,Error>{
+    let bytes=read_bounded(binary_path,MAX_BINARY)?;
+    verify_identity(&bytes,version,arch)?;
     let private=read_bounded(key_path,4096)?;
     let key=Ed25519KeyPair::from_pkcs8(&private).map_err(|_|"invalid Ed25519 signing key")?;
-    let bytes=read_bounded(binary_path,MAX_BINARY)?;
     let mut m=Manifest{version:version.into(),platform:Platform::Linux,arch:arch.into(),size:bytes.len() as u64,sha256:hex(&Sha256::digest(&bytes)),public_key:hex(key.public_key().as_ref()),signature:"0".repeat(128)};
     m.validate()?;
     m.signature=hex(key.sign(&m.payload()).as_ref());m.verify_binary(&m.public_key,&bytes)?;
@@ -124,13 +155,23 @@ pub fn sign(key_path:&Path,binary_path:&Path,version:&str,arch:&str,dir:&Path)->
 pub fn valid_public_key(key:&str)->bool{valid_text(key,64)&&unhex::<32>(key).is_some()&&key==key.to_lowercase()}
 #[cfg(test)]mod tests{
     use super::*;
+    fn fixture(v:&str,arch:u16)->Vec<u8>{
+        let mut b=vec![0;64];b[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");b[16..18].copy_from_slice(&3u16.to_le_bytes());b[18..20].copy_from_slice(&arch.to_le_bytes());
+        b.extend_from_slice(format!("{IDENTITY_PREFIX}{v}\0").as_bytes());b
+    }
     #[test]fn signing_verification_and_rollback(){
         let d=tempfile::tempdir().unwrap();let key=d.path().join("key");keygen(&key).unwrap();
-        let b=d.path().join("agent");std::fs::write(&b,b"fake test binary").unwrap();
-        let m=sign(&key.join("private.pkcs8"),&b,"0.4.2","x86_64",&d.path().join("release")).unwrap();
-        assert!(m.verify_binary(&m.public_key,b"fake test binary").is_ok());
+        let b=d.path().join("agent");let bytes=fixture("0.4.9",62);std::fs::write(&b,&bytes).unwrap();
+        let m=sign(&key.join("private.pkcs8"),&b,"0.4.9","x86_64",&d.path().join("release")).unwrap();
+        assert!(m.verify_binary(&m.public_key,&bytes).is_ok());
         assert!(m.verify_binary(&m.public_key,b"tampered").is_err());assert!(m.verify(&"0".repeat(64)).is_err());
-        let mut bad=m.clone();bad.version="0.4.3".into();assert!(bad.verify(&m.public_key).is_err());
-        assert!(m.compatible(Platform::Linux,"x86_64","0.4.1"));assert!(!m.compatible(Platform::Linux,"x86_64","0.4.2"));assert!(!m.compatible(Platform::Linux,"aarch64","0.4.1"));
+        let mut bad=m.clone();bad.version="0.4.10".into();assert!(bad.verify(&m.public_key).is_err());
+        assert!(m.compatible(Platform::Linux,"x86_64","0.4.8"));assert!(!m.compatible(Platform::Linux,"x86_64","0.4.9"));assert!(!m.compatible(Platform::Linux,"aarch64","0.4.8"));
+        assert!(sign(&key.join("private.pkcs8"),&b,"0.4.10","x86_64",&d.path().join("wrong")).is_err());
+        assert!(sign(&key.join("private.pkcs8"),&b,"0.4.9","aarch64",&d.path().join("wrong-arch")).is_err());
+        assert!(!d.path().join("wrong").exists());assert!(!d.path().join("wrong-arch").exists());
+        std::fs::write(&b,b"old binary without embedded identity").unwrap();
+        assert!(sign(&key.join("private.pkcs8"),&b,"0.4.9","x86_64",&d.path().join("legacy")).is_err());
+        let mut ambiguity=bytes.clone();ambiguity.extend_from_slice(format!("{IDENTITY_PREFIX}0.4.10\0").as_bytes());assert!(verify_identity(&ambiguity,"0.4.9","x86_64").is_err());
     }
 }
