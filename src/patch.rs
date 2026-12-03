@@ -13,9 +13,10 @@ pub const MAX_INVENTORY_AGE: i64 = 86400;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all="lowercase")]
-pub enum PatchSource { #[default] Apt, Snap }
+pub enum PatchSource { #[default] Apt, Snap, Rpm }
 impl PatchSource {
-    pub fn as_str(self)->&'static str{match self{Self::Apt=>"apt",Self::Snap=>"snap"}}
+    pub fn as_str(self)->&'static str{match self{Self::Apt=>"apt",Self::Snap=>"snap",Self::Rpm=>"rpm"}}
+    pub fn from_name(name:&str)->Option<Self>{match name{"apt"=>Some(Self::Apt),"snap"=>Some(Self::Snap),"rpm"=>Some(Self::Rpm),_=>None}}
     fn is_apt(&self)->bool{*self==Self::Apt}
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,27 +87,96 @@ pub fn snap_revision(v:&str)->Option<&str>{
         || rev.is_empty()||rev.len()>10||!rev.bytes().all(|b|b.is_ascii_digit())||rev.parse::<u32>().ok()?==0{return None}
     Some(rev)
 }
-fn source_version(s:PatchSource,v:&str)->bool{match s{PatchSource::Apt=>version(v),PatchSource::Snap=>snap_revision(v).is_some()}}
+pub fn apt_distro(id:Option<&str>)->bool{matches!(id,Some("ubuntu"|"debian"|"linuxmint"|"pop"|"zorin"|"elementary"|"kali"))}
+pub fn rpm_distro(id:Option<&str>)->bool{matches!(id,Some("fedora"|"rhel"|"centos"|"rocky"|"almalinux"|"ol"|"amzn"))}
+fn modern(i:&Inventory)->bool{crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,7,0))}
+fn rpm_token(value:&str,limit:usize,alphabet:&str)->bool{
+    !value.is_empty()&&value.len()<=limit&&value.as_bytes()[0].is_ascii_alphanumeric()&&value.bytes().all(|c|c.is_ascii_alphanumeric()||alphabet.as_bytes().contains(&c))
+}
+pub fn rpm_name(s:&str)->bool{
+    let Some((name,arch))=s.rsplit_once('.')else{return false};
+    rpm_token(name,200,"._+-")&&rpm_token(arch,32,"_")&&arch!="src"&&arch!="nosrc"
+}
+pub fn rpm_evr(s:&str)->bool{
+    let Some((epoch,rest))=s.split_once(':')else{return false};
+    let Some((v,r))=rest.rsplit_once('-')else{return false};
+    !epoch.is_empty()&&epoch.len()<=10&&epoch.bytes().all(|c|c.is_ascii_digit())&&epoch.parse::<u32>().is_ok()&&rpm_token(v,100,"._+~^")&&rpm_token(r,100,"._+~^")
+}
+pub fn normalize_evr(s:&str)->Option<String>{
+    let s=s.strip_prefix("(none):").unwrap_or(s);
+    let s=if s.contains(':'){s.to_owned()}else{format!("0:{s}")};
+    if !rpm_evr(&s){return None}let (epoch,rest)=s.split_once(':')?;Some(format!("{}:{rest}",epoch.parse::<u32>().ok()?))
+}
+fn rpm_part_cmp(a:&str,b:&str)->Ordering{
+    let (a,b)=(a.as_bytes(),b.as_bytes());let (mut i,mut j)=(0,0);
+    loop{
+        while i<a.len()&&!a[i].is_ascii_alphanumeric()&&!matches!(a[i],b'~'|b'^'){i+=1}
+        while j<b.len()&&!b[j].is_ascii_alphanumeric()&&!matches!(b[j],b'~'|b'^'){j+=1}
+        let (x,y)=(a.get(i).copied(),b.get(j).copied());
+        if x==Some(b'~')||y==Some(b'~'){match (x==Some(b'~'),y==Some(b'~')){(true,true)=>{i+=1;j+=1;continue},(true,false)=>return Ordering::Less,_=>return Ordering::Greater}}
+        if x==Some(b'^')||y==Some(b'^'){
+            if x.is_none(){return Ordering::Less}if y.is_none(){return Ordering::Greater}
+            match (x==Some(b'^'),y==Some(b'^')){(true,true)=>{i+=1;j+=1;continue},(true,false)=>return Ordering::Less,_=>return Ordering::Greater}
+        }
+        let (Some(x),Some(y))=(x,y)else{return x.is_some().cmp(&y.is_some())};
+        let (di,dj)=(x.is_ascii_digit(),y.is_ascii_digit());if di!=dj{return di.cmp(&dj)}
+        let (start_i,start_j)=(i,j);
+        while a.get(i).is_some_and(|c|if di{c.is_ascii_digit()}else{c.is_ascii_alphabetic()}){i+=1}
+        while b.get(j).is_some_and(|c|if dj{c.is_ascii_digit()}else{c.is_ascii_alphabetic()}){j+=1}
+        let x=std::str::from_utf8(&a[start_i..i]).unwrap_or("");let y=std::str::from_utf8(&b[start_j..j]).unwrap_or("");
+        let ord=if di{num_cmp(x,y)}else{x.cmp(y)};if ord!=Ordering::Equal{return ord}
+    }
+}
+pub fn rpm_cmp(a:&str,b:&str)->Option<Ordering>{
+    if !rpm_evr(a)||!rpm_evr(b){return None}
+    fn split(s:&str)->Option<(&str,&str,&str)>{let (e,rest)=s.split_once(':')?;let (v,r)=rest.rsplit_once('-')?;Some((e,v,r))}
+    let (ae,av,ar)=split(a)?;let (be,bv,br)=split(b)?;
+    Some(num_cmp(ae,be).then_with(||rpm_part_cmp(av,bv)).then_with(||rpm_part_cmp(ar,br)))
+}
+pub fn rpm_nevra(name:&str,evr:&str)->Option<String>{
+    if !rpm_name(name)||!rpm_evr(evr){return None}let (n,a)=name.rsplit_once('.')?;Some(format!("{n}-{evr}.{a}"))
+}
+pub fn parse_nevra(value:&str)->Option<(String,String)>{
+    let (base,arch)=value.rsplit_once('.')?;let (n_v,r)=base.rsplit_once('-')?;let (n,v)=n_v.rsplit_once('-')?;
+    let name=format!("{n}.{arch}");let evr=normalize_evr(&format!("{v}-{r}"))?;
+    rpm_name(&name).then_some((name,evr))
+}
+pub fn rpm_upgrade_name(name:&str)->bool{
+    if !rpm_name(name){return false}
+    let n=name.rsplit_once('.').unwrap().0;
+    // Install-only kernels use a different model (multiple installed NEVRAs).
+    !["kernel","kernel-core","kernel-modules","kernel-modules-core","kernel-modules-extra","kernel-devel","kernel-debug","kernel-debug-core","kernel-debug-devel","kernel-debug-modules","kernel-debug-modules-extra","kernel-uki-virt","kernel-uki-virt-addons","kmod","gpg-pubkey"].iter().any(|k|n==*k||n.starts_with(&format!("{k}-")))
+}
+fn source_version(s:PatchSource,v:&str)->bool{match s{PatchSource::Apt=>version(v),PatchSource::Snap=>snap_revision(v).is_some(),PatchSource::Rpm=>rpm_evr(v)}}
 pub fn valid_update(u:&Update)->bool{
     u.installed!=u.target && match u.source{
         PatchSource::Apt=>package_name(&u.name)&&(u.installed.is_empty()||matches!(debian_cmp(&u.target,&u.installed),Some(Ordering::Greater)))&&version(&u.target),
         PatchSource::Snap=>snap_name(&u.name)&&snap_revision(&u.installed).is_some()&&snap_revision(&u.target).is_some()
-            &&snap_revision(&u.installed)!=snap_revision(&u.target)
+            &&snap_revision(&u.installed)!=snap_revision(&u.target),
+        PatchSource::Rpm=>rpm_upgrade_name(&u.name)&&rpm_cmp(&u.target,&u.installed)==Some(Ordering::Greater)
     }
 }
 pub fn valid_plan(p: &Plan) -> bool {
     let mut names=BTreeSet::new();
     !p.updates.is_empty() && p.updates.len()<=MAX_PLAN && p.updates.iter().all(|u|valid_update(u)&&names.insert((u.source,&u.name)))
-        && p.updates.iter().filter(|u|u.source==PatchSource::Apt).map(|u|u.name.len()+u.target.len()+16).sum::<usize>()<=MAX_APT_ARG_BYTES
+        && p.updates.iter().filter(|u|matches!(u.source,PatchSource::Apt|PatchSource::Rpm)).map(|u|u.name.len()+u.target.len()+16).sum::<usize>()<=MAX_APT_ARG_BYTES
 }
 pub fn source_verified(i:&Inventory,source:PatchSource)->bool{
     i.platform==Platform::Linux && i.sources.iter().any(|s|s.source==source.as_str()&&s.state=="ok")
         && !i.sources.iter().any(|s|s.source=="inventory_limit")
 }
+fn distro_allowed(i:&Inventory,source:PatchSource)->bool{
+    let id=i.distro_id.as_deref();
+    match source{
+        PatchSource::Apt|PatchSource::Snap=>id==Some("ubuntu")||(modern(i)&&apt_distro(id)),
+        PatchSource::Rpm=>modern(i)&&rpm_distro(id)
+    }
+}
 pub fn supported_source(i:&Inventory,source:PatchSource)->bool{
-    i.distro_id.as_deref()==Some("ubuntu")&&source_verified(i,source)&&match source{
+    distro_allowed(i,source)&&source_verified(i,source)&&match source{
         PatchSource::Apt=>i.native_apt&&i.sources.iter().any(|s|s.source=="apt_updates"&&matches!(s.state.as_str(),"cached"|"ok")),
-        PatchSource::Snap=>i.native_snap&&i.sources.iter().any(|s|s.source=="snap_updates"&&s.state=="ok")
+        PatchSource::Snap=>i.native_snap&&i.sources.iter().any(|s|s.source=="snap_updates"&&s.state=="ok"),
+        PatchSource::Rpm=>i.native_rpm&&i.sources.iter().any(|s|s.source=="rpm_updates"&&matches!(s.state.as_str(),"cached"|"ok"))
     }
 }
 // Debian version ordering: epoch, upstream, revision; tilde precedes every
@@ -135,8 +205,8 @@ fn installed_map(i:&Inventory)->BTreeMap<(&str,&str),Option<&str>>{
 }
 pub fn available_plan(i:&Inventory)->Plan{
     let installed=installed_map(i);let mut offered=BTreeMap::<(PatchSource,&str),Option<&str>>::new();
-    let apt=supported_source(i,PatchSource::Apt);let snap=supported_source(i,PatchSource::Snap);
-    for p in &i.available{let source=match p.source.as_str(){"apt" if apt=>PatchSource::Apt,"snap" if snap=>PatchSource::Snap,_=>continue};let target=p.target.as_str();offered.entry((source,&p.name)).and_modify(|v|if *v!=Some(target){*v=None}).or_insert(Some(target));}
+    let supported:BTreeSet<_>=[PatchSource::Apt,PatchSource::Snap,PatchSource::Rpm].into_iter().filter(|s|supported_source(i,*s)).collect();
+    for p in &i.available{let Some(source)=PatchSource::from_name(&p.source).filter(|s|supported.contains(s))else{continue};let target=p.target.as_str();offered.entry((source,&p.name)).and_modify(|v|if *v!=Some(target){*v=None}).or_insert(Some(target));}
     Plan{updates:offered.into_iter().filter_map(|((source,name),target)|{
         let installed=installed.get(&(source.as_str(),name)).copied().flatten()?;let target=target?;
         let u=Update{source,name:name.to_owned(),installed:installed.to_owned(),target:target.to_owned()};
@@ -149,9 +219,9 @@ pub fn matches_inventory(p: &Plan, i: &Inventory) -> bool {
     p.updates.iter().all(|u|exact.get(&(u.source,u.name.as_str())).is_some_and(|v|*v==u))
 }
 pub fn results(p:&Plan, i:Option<&Inventory>)->Vec<PackageResult>{
-    let installed=i.map(installed_map).unwrap_or_default();let apt=i.is_some_and(|i|source_verified(i,PatchSource::Apt));let snap=i.is_some_and(|i|source_verified(i,PatchSource::Snap));
+    let installed=i.map(installed_map).unwrap_or_default();
     p.updates.iter().map(|u|PackageResult{source:u.source,name:u.name.clone(),before:u.installed.clone(),target:u.target.clone(),
-        after:if match u.source{PatchSource::Apt=>apt,PatchSource::Snap=>snap}{installed.get(&(u.source.as_str(),u.name.as_str())).copied().flatten().filter(|v|source_version(u.source,v)).map(str::to_owned)}else{None}}).collect()
+        after:if i.is_some_and(|i|source_verified(i,u.source)){installed.get(&(u.source.as_str(),u.name.as_str())).copied().flatten().filter(|v|source_version(u.source,v)).map(str::to_owned)}else{None}}).collect()
 }
 pub fn inventory_verified(i:&Inventory)->bool{source_verified(i,PatchSource::Apt)}
 pub fn plan_verified(p:&Plan,i:&Inventory)->bool{p.updates.iter().all(|u|source_verified(i,u.source))}
@@ -172,7 +242,7 @@ pub fn report_status(p:&Plan,r:&Report)->Option<&'static str>{
 /// packages are represented by an empty installed version; they are accepted
 /// only as consented and recorded required dependencies, never the catalog.
 pub fn matches_installed(p:&Plan,i:&Inventory)->bool{
-    if !valid_plan(p)||i.distro_id.as_deref()!=Some("ubuntu"){return false}
+    if !valid_plan(p)||p.updates.iter().any(|u|!distro_allowed(i,u.source)){return false}
     let installed=installed_map(i);
     p.updates.iter().all(|u|source_verified(i,u.source)&&{
         let current=installed.get(&(u.source.as_str(),u.name.as_str()));
@@ -261,6 +331,11 @@ pub fn resolve_simulation(p:&Plan,text:&str)->Result<Plan,String>{
 #[cfg(test)]mod tests{
     use super::*;
     fn p()->Plan{Plan{updates:vec![Update{source:PatchSource::Apt,name:"git:amd64".into(),installed:"1:2.0-1ubuntu1".into(),target:"1:2.0-1ubuntu2".into()}]}}
+    #[test]fn rpm_order_and_exact_nevra(){
+        for (a,b) in [("0:1.9-1.fc43","0:1.10-1.fc43"),("0:2.0~rc1-1","0:2.0-1"),("0:1.0-1","0:1.0^git-1"),("0:1.0^git-1","0:1.0.1-1"),("0:9-1","1:1-1")]{assert_eq!(rpm_cmp(a,b),Some(Ordering::Less),"{a} {b}")}
+        assert_eq!(parse_nevra("demo-package-1:2.0-1.fc43.x86_64"),Some(("demo-package.x86_64".into(),"1:2.0-1.fc43".into())));
+        assert!(rpm_nevra("--evil.x86_64","0:2-1").is_none());assert!(!rpm_upgrade_name("kernel-core.x86_64"));
+    }
     #[test]fn debian_order_and_large_plan(){
         for (a,b) in [("1.0~rc1","1.0"),("1.9","1.10"),("1:1.0","2:0.1"),("1.0-1ubuntu2","1.0-1ubuntu10"),("1.0-1","1.0-1+b1")]{assert_eq!(debian_cmp(a,b),Some(Ordering::Less),"{a} {b}")}
         assert_eq!(debian_cmp("1.0","1.0-0"),Some(Ordering::Equal));

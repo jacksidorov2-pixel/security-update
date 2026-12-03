@@ -56,10 +56,65 @@ pub async fn collect_snap(i:&mut Inventory){
         },
         _=>status(i,"snap_updates","unavailable","Refresh list failed")
     }
-    i.native_snap=i.distro_id.as_deref()==Some("ubuntu")&&i.sources.iter().any(|s|s.source=="snap"&&s.state=="ok")&&i.sources.iter().any(|s|s.source=="snap_updates"&&s.state=="ok");
+    i.native_snap=crate::patch::apt_distro(i.distro_id.as_deref())&&i.sources.iter().any(|s|s.source=="snap"&&s.state=="ok")&&i.sources.iter().any(|s|s.source=="snap_updates"&&s.state=="ok");
+}
+const RPM_FORMAT:&str="%{NAME}.%{ARCH}|%{EPOCH}:%{VERSION}-%{RELEASE}\\n";
+fn rpm_rows(t:&str)->Option<Vec<(String,String)>>{
+    let mut rows=Vec::new();
+    for line in t.lines().filter(|l|!l.trim().is_empty()){
+        let (name,version)=line.split_once('|').or_else(||line.split_once('\t'))?;
+        // gpg-pubkey has no architecture and is not an update candidate.
+        if name.starts_with("gpg-pubkey."){continue}
+        if !crate::patch::rpm_name(name){return None}let version=crate::patch::normalize_evr(version)?;
+        rows.push((name.to_owned(),version));
+    }Some(rows)
+}
+pub async fn collect_rpm(i:&mut Inventory){
+    let Some(rpm)=find(&["/usr/bin/rpm","/bin/rpm"])else{return};
+    match run(&rpm,&["-qa","--qf",RPM_FORMAT],45).await{
+        Ok((0,t))=>match rpm_rows(&t){Some(rows) if !rows.is_empty()=>{for(n,v)in rows{add(i,"rpm",&n,&v)}status(i,"rpm","ok","Installed RPM NEVRA")},_=>status(i,"rpm","unavailable","Incomplete RPM inventory")},
+        _=>status(i,"rpm","unavailable","rpm query failed")
+    }
+    let dnf5=find(&["/usr/bin/dnf5","/bin/dnf5"]);
+    if let Some(dnf)=dnf5.clone().or_else(||find(&["/usr/bin/dnf","/usr/bin/yum"])){
+        let qf="%{name}.%{arch}|%{epoch}:%{version}-%{release}\\n";
+        // DNF5 reads repository metadata without installing. Existing caches
+        // are refreshed by DNF when expired; no global system upgrade.
+        let query=|cached|{let mut a=vec!["-q"];if cached{a.push("--cacheonly")}a.extend(["repoquery","--upgrades","--latest-limit=1","--queryformat",qf]);a};
+        let args=query(false);let fresh=run(&dnf,&args,90).await;
+        let (answer,state)=if matches!(&fresh,Ok((0,_))){(fresh,"ok")}else{(run(&dnf,&query(true),45).await,"cached")};
+        match answer{
+            Ok((0,t))=>match rpm_rows(&t){Some(rows)=>{for(n,v)in rows{candidate(i,"rpm",&n,&v)}status(i,"rpm_updates",state,if dnf5.is_some(){"DNF5 exact candidate NEVRA"}else{"DNF4 exact candidates; inventory only"})},None=>status(i,"rpm_updates","unavailable","Unrecognized repoquery output")},
+            _=>status(i,"rpm_updates","unavailable","DNF repository query failed")
+        }
+    }else if find(&["/usr/bin/zypper"]).is_some(){
+        status(i,"rpm_updates","not_supported","Zypper RPM inventory; exact native transactions not implemented");
+    }
+    i.native_rpm=dnf5.is_some()&&crate::patch::rpm_distro(i.distro_id.as_deref())&&i.sources.iter().any(|s|s.source=="rpm"&&s.state=="ok")&&i.sources.iter().any(|s|s.source=="rpm_updates"&&matches!(s.state.as_str(),"ok"|"cached"));
+}
+fn flatpak_rows(t:&str)->Option<Vec<(String,String,String)>>{
+    let mut rows=Vec::new();
+    for l in t.lines().filter(|l|!l.trim().is_empty()){
+        let f:Vec<_>=l.split('\t').collect();
+        if f.len()!=3{return None}
+        let (r,commit,origin)=(f[0],f[1],f[2]);
+        let parts:Vec<_>=r.split('/').collect();
+        if !(parts.len()==3||parts.len()==4&&matches!(parts[0],"app"|"runtime"))||!parts[(parts.len()-3)..].iter().all(|s|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)))||!valid_text(origin,120)||commit.len()!=64||!commit.bytes().all(|b|b.is_ascii_hexdigit()){return None}
+        rows.push((r.to_owned(),commit.to_ascii_lowercase(),origin.to_owned()))
+    }Some(rows)
+}
+async fn collect_flatpak(i:&mut Inventory){
+    let Some(p)=find(&["/usr/bin/flatpak","/bin/flatpak"])else{return};
+    for (scope,source) in [("--system","flatpak_system"),("--user","flatpak_user")]{
+        match run(&p,&["list",scope,"--columns=ref:full,active:full,origin:full"],30).await{
+            Ok((0,t))=>match flatpak_rows(&t){Some(rows)=>{for (r,v,origin) in rows{add(i,source,&format!("{origin}:{r}"),&v)}status(i,source,"ok","Installed exact Flatpak ref and commit")},None=>status(i,source,"unavailable","Unrecognized installed Flatpak refs")},_=>status(i,source,"unavailable","Flatpak list failed")}
+        let updates=format!("{source}_updates");
+        match run(&p,&["remote-ls",scope,"--cached","--updates","--columns=ref:full,commit:full,origin:full"],45).await{
+            Ok((0,t))=>match flatpak_rows(&t){Some(rows)=>{for(r,v,origin)in rows{candidate(i,source,&format!("{origin}:{r}"),&v)}status(i,&updates,"cached","Exact remote commit; catalog only")},None=>status(i,&updates,"unavailable","Unrecognized Flatpak update list")},_=>status(i,&updates,"unavailable","Cached Flatpak query failed")}
+    }
 }
 async fn linux(i:&mut Inventory){
-    if let Some(p)=find(&["/usr/bin/dpkg-query","/bin/dpkg-query"]){
+    if let Some(p)=find(&["/usr/bin/dpkg-query","/bin/dpkg-query"]).filter(|_|!crate::patch::rpm_distro(i.distro_id.as_deref())&&!i.distro_id.as_deref().is_some_and(|id|id.starts_with("opensuse"))){
         match run(&p,&["-W","-f=${Package}:${Architecture}\\t${Version}\\t${db:Status-Status}\\t${source:Package}\\t${source:Version}\\n"],30).await {
             Ok((0,t))=>{
                 let rows=dpkg_rows(&t);
@@ -83,15 +138,14 @@ async fn linux(i:&mut Inventory){
                 },_=>status(i,"apt_updates","unavailable","Cached simulation failed")
             }
         }
-        i.native_apt=i.distro_id.as_deref()==Some("ubuntu")&&i.sources.iter().any(|s|s.source=="apt"&&s.state=="ok")&&i.sources.iter().any(|s|s.source=="apt_updates"&&s.state=="cached");
-    } else if let Some(p)=find(&["/usr/bin/rpm","/bin/rpm"]){
-        match run(&p,&["-qa","--qf","%{NAME}.%{ARCH}\\t%{EPOCH}:%{VERSION}-%{RELEASE}\\n"],45).await{Ok((0,t)) if !t.trim().is_empty()=>{for l in t.lines(){if let Some((n,v))=l.split_once('\t'){add(i,"rpm",n,v.trim_start_matches("(none):"))}}status(i,"rpm","ok","Installed RPM inventory")},_=>status(i,"rpm","unavailable","rpm query failed")}
-        if let Some(p)=find(&["/usr/bin/dnf5","/usr/bin/dnf","/usr/bin/yum"]){let check=if p.ends_with("dnf5"){"check-upgrade"}else{"check-update"};match run(&p,&["--cacheonly",check],45).await{Ok((c,t)) if c==0||c==100=>{let mut n=0;if c==100{for line in t.lines(){let f:Vec<_>=line.split_whitespace().collect();if f.len()>=3&&f[0].contains('.')&&f[0].chars().all(|x|x.is_ascii_alphanumeric()||"._+-".contains(x)){candidate(i,"rpm",f[0],f[1]);n+=1}}}if c==100&&n==0{status(i,"rpm_updates","unavailable","Updates reported without a parseable list")}else{status(i,"rpm_updates","cached","Cached repository index")}},_=>status(i,"rpm_updates","unavailable","Cache-only query failed")}}
+        i.native_apt=crate::patch::apt_distro(i.distro_id.as_deref())&&i.sources.iter().any(|s|s.source=="apt"&&s.state=="ok")&&i.sources.iter().any(|s|s.source=="apt_updates"&&s.state=="cached");
+    } else if find(&["/usr/bin/rpm","/bin/rpm"]).is_some(){
+        collect_rpm(i).await;
     }else if let Some(p)=find(&["/usr/bin/pacman","/bin/pacman"]){match run(&p,&["-Q"],30).await{Ok((0,t))=>{for(n,v)in two_cols(&t){add(i,"pacman",n,v)}status(i,"pacman","ok","Installed package inventory")},_=>status(i,"pacman","unavailable","pacman query failed")};status(i,"pacman_updates","not_supported","No repository refresh in the read-only agent")}
     else if let Ok(t)=std::fs::read_to_string("/lib/apk/db/installed"){let rows=apk_rows(&t);if rows.is_empty(){status(i,"apk","unavailable","No APK records")}else{for(n,v)in rows{add(i,"apk",&n,&v)}status(i,"apk","ok","Installed APK database")};status(i,"apk_updates","not_supported","No repository refresh in the read-only agent")}
     else{status(i,"system","not_supported","Unknown system package manager")}
     collect_snap(i).await;
-    if let Some(p)=find(&["/usr/bin/flatpak","/bin/flatpak"]){for (scope,source) in [("--system","flatpak_system"),("--user","flatpak_user")]{match run(&p,&["list",scope,"--columns=ref:full,version:full,active:full"],30).await{Ok((0,t))=>{for l in t.lines(){let f:Vec<_>=l.split('\t').collect();if f.len()==3{add(i,source,f[0],&format!("{}@{}",f[1],f[2]))}}status(i,source,"ok","Installed refs and active commit")},_=>status(i,source,"unavailable","Flatpak list failed")};let update_source=format!("{source}_updates");match run(&p,&["remote-ls",scope,"--cached","--updates","--columns=ref"],45).await{Ok((0,t))=>{for line in t.lines().filter(|l|l.contains('/')){candidate(i,source,line.trim(),"update available")};status(i,&update_source,"cached","Cached remote information")},_=>status(i,&update_source,"unavailable","Cached update list failed")}}}
+    collect_flatpak(i).await;
     i.reboot_required=if Path::new("/run/reboot-required").exists()||Path::new("/var/run/reboot-required").exists(){Some(true)}else if i.sources.iter().any(|s|s.source=="apt"&&s.state=="ok"){Some(false)}else{None};
 }
 async fn macos(i:&mut Inventory){
@@ -109,7 +163,7 @@ pub async fn identity()->Inventory{
     let release=std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let distro_id=(platform==Platform::Linux).then(||os_release(&release,"ID")).filter(|v|!v.is_empty());
     let distro_version=(platform==Platform::Linux).then(||os_release(&release,"VERSION_ID")).filter(|v|!v.is_empty());
-    Inventory{protocol:PROTOCOL,agent_version:AGENT_VERSION.into(),platform,hostname,os_version,arch:std::env::consts::ARCH.into(),packages:vec![],available:vec![],sources:vec![],reboot_required:None,distro_id,distro_version,native_apt:false,native_snap:false,agent_release_key:crate::release::pinned_key().ok()}
+    Inventory{protocol:PROTOCOL,agent_version:AGENT_VERSION.into(),platform,hostname,os_version,arch:std::env::consts::ARCH.into(),packages:vec![],available:vec![],sources:vec![],reboot_required:None,distro_id,distro_version,native_apt:false,native_snap:false,native_rpm:false,agent_release_key:crate::release::pinned_key().ok()}
 }
 pub async fn collect()->Inventory{
     let mut i=identity().await;
@@ -125,3 +179,8 @@ pub async fn collect()->Inventory{
     assert_eq!(snap_rows(t,true).unwrap(),vec![("core22".into(),"20261106@rev3177".into()),("firmware-updater".into(),"0+git.021a495@rev293".into())]);
     assert!(snap_rows("All snaps up to date.",true).unwrap().is_empty());assert!(snap_rows("connection refused",true).is_none());
 }}
+
+#[cfg(test)]mod linux_sources_tests{use super::*;
+    #[test]fn exact_rpm_inventory(){let r=rpm_rows("demo.x86_64\t(none):1.0-1.fc43\nlib.noarch\t2:3-4\n").unwrap();assert_eq!(r,vec![("demo.x86_64".into(),"0:1.0-1.fc43".into()),("lib.noarch".into(),"2:3-4".into())]);assert!(rpm_rows("oops").is_none());}
+    #[test]fn exact_flatpak_inventory(){let hash="a".repeat(64);let rows=flatpak_rows(&format!("app/org.example.App/x86_64/stable\t{hash}\tflathub\n")).unwrap();assert_eq!(rows[0].1,hash);assert!(flatpak_rows("org.example.App\t123abc\tflathub").is_none());}
+}

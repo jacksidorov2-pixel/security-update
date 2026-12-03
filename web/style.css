@@ -14,3 +14,15 @@ input.check{width:auto;display:inline;margin-right:8px}
 .risk-filters input[type=checkbox]{width:auto;margin:0}
 .risk-table table{min-width:770px}
 .risk-vector{overflow-wrap:anywhere}
+.source-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:16px;margin-top:18px}
+.source-card{border:1px solid var(--border);background:var(--card);border-radius:12px;padding:14px;min-width:0}
+.source-card .card-head{padding:0 0 8px;gap:8px;flex-wrap:wrap}
+.source-card h3{margin:0;font-size:1rem}
+.source-card .row{overflow-wrap:anywhere}
+.source-controls{flex-wrap:wrap;margin-top:12px;align-items:end}
+.source-controls input{width:80px;min-width:0}
+.source-controls label{font-size:.78rem;color:var(--muted)}
+.source-error{border:1px solid var(--danger);padding:10px;border-radius:8px;font-size:.85rem;color:var(--danger);overflow-wrap:anywhere;white-space:pre-wrap}
+.source-error-link{cursor:pointer}
+.source-years{margin-top:8px;font-size:.85rem}
+.source-years summary{cursor:pointer;color:var(--accent)}

@@ -31,6 +31,7 @@ pub struct Inventory {
     #[serde(default)] pub distro_version: Option<String>,
     #[serde(default)] pub native_apt: bool,
     #[serde(default)] pub native_snap: bool,
+    #[serde(default)] pub native_rpm: bool,
     #[serde(default)] pub agent_release_key: Option<String>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -39,7 +39,7 @@ fn apt_args(plan:&Plan,simulate:bool)->Vec<String>{
 fn display_plan(plan:&Plan)->String{
     let mut text=format!("Одобрено обновлений: {}\n\n",plan.updates.len());
     for u in &plan.updates{text.push_str(&format!("[{}] {}: {} → {}\n",u.source.as_str(),u.name,if u.installed.is_empty(){"новый пакет (зависимость)"}else{&u.installed},u.target));}
-    text.push_str("\nAPT при необходимости установит или обновит обязательные зависимости. Их список и результат будут переданы в ИБ. Удаление пакетов и понижение версий запрещены.\n\nСохраните работу. После установки может потребоваться перезагрузка.\n\nПодтвердите, что подключены к корпоративному VPN или офисной сети. Для установки может потребоваться пароль администратора.");
+    text.push_str("\nAPT при необходимости установит или обновит обязательные зависимости, их список будет передан в ИБ. DNF5 устанавливает только проверенный точный план; при дополнительных действиях требуется ручная проверка. Удаление пакетов и понижение версий запрещены.\n\nСохраните работу. После установки может потребоваться перезагрузка.\n\nПодтвердите, что подключены к корпоративному VPN или офисной сети. Для установки может потребоваться пароль администратора.");
     text
 }
 async fn prompt(plan:&Plan,ui:&LocalUi)->Result<Option<&'static str>,Error>{
@@ -108,7 +108,13 @@ async fn preflight(plan:&Plan)->Result<Plan,Error>{
         return Err("Snap installed or offered revisions changed; re-scan and approve again".into())
     }
     resolved.updates.extend(snap.updates);
-    if !patch::valid_plan(&resolved){return Err("resolved APT/Snap plan is oversized or invalid".into())}
+    let rpm=patch::only_source(plan,PatchSource::Rpm);
+    if !rpm.updates.is_empty(){
+        let mut i=inventory::identity().await;inventory::collect_rpm(&mut i).await;
+        if !patch::matches_inventory(&rpm,&i){return Err("DNF5 installed or offered versions changed; re-scan and approve again".into())}
+        resolved.updates.extend(rpm.updates);
+    }
+    if !patch::valid_plan(&resolved){return Err("resolved native plan is oversized or invalid".into())}
     Ok(resolved)
 }
 async fn apply_snap(u:&Update)->Result<(),Error>{
@@ -152,7 +158,7 @@ async fn install(plan:&Plan,ui:&LocalUi)->Result<(i32,String),Error>{
 /// Short-lived root entry point. No enrollment credentials, remote API,
 /// arbitrary commands or shell. Re-simulate after authentication.
 pub(super) async fn apply_native(mut args:impl Iterator<Item=String>)->Result<(),Error>{
-    if !cfg!(target_os="linux"){return Err("Ubuntu only".into())}
+    if !cfg!(target_os="linux"){return Err("Linux only".into())}
     let id=Command::new("/usr/bin/id").arg("-u").output().await?;
     if !id.status.success()||String::from_utf8_lossy(&id.stdout).trim()!="0"{return Err("native helper requires system elevation".into())}
     let input=args.next().ok_or("missing plan")?;
@@ -160,7 +166,11 @@ pub(super) async fn apply_native(mut args:impl Iterator<Item=String>)->Result<()
     let raw=if input=="--stdin-plan"{use std::io::Read;let mut raw=Vec::new();io::stdin().lock().take((patch::MAX_PLAN_JSON+1) as u64).read_to_end(&mut raw)?;raw}else{input.into_bytes()};
     if raw.len()>patch::MAX_PLAN_JSON{return Err("invalid plan size".into())}
     let plan:Plan=serde_json::from_slice(&raw)?;
-    if !patch::valid_plan(&plan)||inventory::identity().await.distro_id.as_deref()!=Some("ubuntu"){return Err("invalid plan or unsupported distribution".into())}
+    let i=inventory::identity().await;
+    if !patch::valid_plan(&plan)||plan.updates.iter().any(|u|match u.source{
+        PatchSource::Apt|PatchSource::Snap=>!patch::apt_distro(i.distro_id.as_deref()),
+        PatchSource::Rpm=>!patch::rpm_distro(i.distro_id.as_deref())
+    }){return Err("invalid plan or unsupported distribution".into())}
     let resolved=preflight(&plan).await?;
     if resolved.updates.len()!=plan.updates.len(){return Err("APT dependency transaction changed after consent; no installation started".into())}
     let apt=patch::only_source(&plan,PatchSource::Apt);
@@ -176,6 +186,8 @@ pub(super) async fn apply_native(mut args:impl Iterator<Item=String>)->Result<()
     for u in plan.updates.iter().filter(|u|u.source==PatchSource::Snap){
         if let Err(e)=apply_snap(u).await{eprintln!("Snap {}: {e}",u.name);failed=true}
     }
+    let rpm=patch::only_source(&plan,PatchSource::Rpm);
+    if !rpm.updates.is_empty(){if let Err(e)=super::rpm_native::apply(&rpm).await{eprintln!("DNF5: {e}");failed=true}}
     if failed{std::process::exit(1)}
     Ok(())
 }
@@ -291,7 +303,7 @@ impl Agent{
     }
     pub(super) async fn refresh_indexes(&self)->Result<(),Error>{
         if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("interactive terminal required".into())}
-        if inventory::identity().await.distro_id.as_deref()!=Some("ubuntu"){return Err("Ubuntu only in this pilot".into())}
+        if !patch::apt_distro(inventory::identity().await.distro_id.as_deref()){return Err("APT-based Linux only".into())}
         print!("Подключены к корпоративному VPN или офисной сети? Обновить индексы APT (без установки ПО)? [да/нет]: ");io::stdout().flush()?;
         let mut answer=String::new();io::stdin().read_line(&mut answer)?;
         if !matches!(answer.trim(),"да"|"Да"|"y"|"Y"|"yes"){return Ok(())}

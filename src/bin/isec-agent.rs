@@ -10,6 +10,7 @@ use uuid::Uuid;
 #[cfg(unix)]use std::os::unix::fs::MetadataExt;
 type Error=Box<dyn std::error::Error+Send+Sync>;
 #[path="isec-agent/native.rs"] mod native;
+#[path="isec-agent/rpm_native.rs"] mod rpm_native;
 #[path="isec-agent/self_update.rs"] mod self_update;
 #[derive(Clone)]
 struct Agent{config:AgentConfig,client:Client,base:String,inventory_gate:std::sync::Arc<tokio::sync::Mutex<()>>}

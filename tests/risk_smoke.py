@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as work:
     kev=root/'kev.json';kev.write_text(json.dumps({'dateReleased':today+'T00:00:00Z','count':1,'vulnerabilities':[{'cveID':ids[0],'dateAdded':'2025-01-01','dueDate':'2025-02-01','knownRansomwareCampaignUse':'Known'}]}))
     run('import-risk','kev',kev)
     epss=root/'epss.gz'
-    with gzip.open(epss,'wt') as f:f.write(f'#model_version:v2025.03.14,score_date:{today}\ncve,epss,percentile\n{ids[1]},0.15,0.98\n{ids[2]},0.25,0.99\n')
+    with gzip.open(epss,'wt') as f:f.write(f'#model_version:v2025.03.14,score_date:{today}T12:00:21Z\ncve,epss,percentile\n{ids[1]},0.15,0.98\n{ids[2]},0.25,0.99\n')
     run('import-risk','epss',epss)
     def metric(version,score,source='nvd@nist.gov',kind='Primary'):
         return {'source':source,'type':kind,'cvssData':{'version':version,'baseScore':score,'vectorString':'CVSS:'+version+'/AV:N'}}
@@ -40,6 +40,8 @@ with tempfile.TemporaryDirectory() as work:
     def metadata(hash):meta.write_text(f'lastModifiedDate:2025-05-01T00:00:00-04:00\nsize:{len(raw)}\ngzSize:{gz.stat().st_size}\nsha256:{hash}\n')
     metadata(hashlib.sha256(raw).hexdigest());run('import-risk','nvd','2025',gz,meta)
     metadata('0'*64);run('import-risk','nvd','2025',gz,meta,ok=False)
+    legacy=root/'legacy.gz';legacy.write_bytes(gzip.compress(f'#model_version:v2025.03.14,score_date:{today}\ncve,epss,percentile\n{ids[1]},0.15,0.98\n{ids[2]},0.25,0.99\n'.encode()))
+    run('import-risk','epss',legacy)
     bad=root/'bad.gz';bad.write_bytes(gzip.compress(f'#model_version:x,score_date:{today}\ncve,epss,percentile\n{ids[1]},2.0,0.5\n'.encode()))
     run('import-risk','epss',bad,ok=False)
     kev.write_text(json.dumps({'dateReleased':today+'T00:00:00Z','count':5,'vulnerabilities':[]}));run('import-risk','kev',kev,ok=False)
@@ -62,6 +64,29 @@ with tempfile.TemporaryDirectory() as work:
         else:raise AssertionError('server did not start')
         ap='/api/v1/admin/devices';vp='/api/v1/admin/vulnerabilities';rp='/api/v1/admin/risk-feeds'
         assert call(rp)['nvd_years_loaded']==1
+        sp='/api/v1/admin/sources'
+        sources={x['id']:x for x in call(sp)['items']}
+        assert sources['epss']['metadata']['source_date']==today and sources['epss']['metadata']['records']==2
+        assert sources['canonical']['metadata']['rows']==5
+        assert sources['nvd:annual']['loaded']==1 and sources['nvd:annual']['interval_hours']==168
+        assert sources['epss']['interval_hours']==24
+        call(sp,None,status=401)
+        call(sp+'/epss/settings',None,{'hours':12},status=401)
+        call(sp+'/epss/settings',body={'hours':0},status=400)
+        call(sp+'/other/settings',body={'hours':24},status=404)
+        call(sp+'/epss/refresh',body={},status=409)
+        assert call(sp+'/epss/settings',body={'hours':12})['hours']==12
+        assert next(x for x in call(sp)['items'] if x['id']=='epss')['interval_hours']==12
+        # restart preserves settings, and does not erase existing feed cache.
+        p.terminate();p.wait(timeout=10)
+        p=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL)
+        for _ in range(60):
+            try:
+                if call('/healthz')['status']=='ok':break
+            except OSError:time.sleep(.1)
+        else:raise AssertionError('server did not restart')
+        assert next(x for x in call(sp)['items'] if x['id']=='epss')['interval_hours']==12
+
         call(rp,None,status=401);call(rp,body={},status=409)
         reg=call(ap,body={'label':'Risk Linux','platform':'linux'});id=reg['device_id'];key=reg['token'];agent='/api/v1/agent/'+id
         call(rp,key,status=401)

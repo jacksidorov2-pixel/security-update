@@ -35,11 +35,12 @@ pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):P
         let raw={let c=db(&s)?;inventory_raw(&c,&id)?};
         let value=tokio::task::spawn_blocking(move||{
             let mut inv=raw.and_then(|r|serde_json::from_str::<Inventory>(&r).ok());
+            let eligible=if section=="updates"{inv.as_ref().map(|i|isec_update_center::patch::available_plan(i).updates).unwrap_or_default()}else{vec![]};
             if let Some(i)=inv.as_mut(){if section=="inventory"{i.available.clear()}else{
                 let names: BTreeSet<_>=i.available.iter().map(|p|(&p.source,&p.name)).collect();
                 i.packages.retain(|p|names.contains(&(&p.source,&p.name)));
             }}
-            json!({"inventory":inv})
+            if section=="updates"{json!({"inventory":inv,"eligible_updates":eligible})}else{json!({"inventory":inv})}
         }).await.map_err(|_|bad("inventory view failed"))?;
         return Ok(Json(value))
     }

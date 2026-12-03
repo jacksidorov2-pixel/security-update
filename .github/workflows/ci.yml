@@ -12,7 +12,7 @@ concurrency:
 jobs:
   linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - run: rustup default stable
@@ -22,6 +22,10 @@ jobs:
       - run: python3 tests/smoke.py
       - run: python3 tests/policy_smoke.py
       - run: python3 tests/risk_smoke.py
+      - run: python3 tests/linux_expansion_smoke.py
+      - name: Verify live EPSS download and current header
+        run: python3 tests/epss_live_smoke.py
+        timeout-minutes: 4
       - run: python3 tests/agent_delivery_smoke.py
       - run: node tests/web_views.cjs
       - name: Verify real headless signed agent upgrade
@@ -30,7 +34,7 @@ jobs:
           cp Cargo.lock target/managed-test-Cargo.lock
           cp target/debug/isec-agent target/managed-old
           trap 'cp target/managed-test-Cargo.toml Cargo.toml; cp target/managed-test-Cargo.lock Cargo.lock; cp target/managed-old target/debug/isec-agent' EXIT
-          sed -i 's/^version = "0.6.0"/version = "0.6.1"/' Cargo.toml
+          sed -i 's/^version = "0.7.0"/version = "0.7.1"/' Cargo.toml
           cargo build --bin isec-agent
           cp target/debug/isec-agent target/managed-candidate
           strip target/managed-candidate target/managed-old
@@ -39,6 +43,10 @@ jobs:
           cp target/managed-old target/debug/isec-agent
           ISEC_MANAGED_TEST_BINARY="$PWD/target/managed-candidate" python3 tests/tls_smoke.py
       - run: node --check web/app.js
+      - name: Verify real signed RPM upgrade in Fedora
+        run: |
+          docker run --rm -v "$PWD/target/debug/isec-agent:/isec-agent:ro" -v "$PWD/tests/dnf5_fixture.sh:/dnf5_fixture.sh:ro" fedora:44 bash /dnf5_fixture.sh
+        timeout-minutes: 7
       - run: cargo build --release --bins
       - name: Stage and verify versioned pilot bundle
         id: bundle

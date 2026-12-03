@@ -46,7 +46,7 @@ async function loadView(background=false){
   }catch(err){if(err.name==='AbortError'||e!==epoch||generation!==viewGeneration)return;viewLoading=false;viewError=err.message;renderDetail()}
   finally{if(viewRequest===controller)viewRequest=null}
 }
-async function refresh(){if(!token||busy)return;busy=true;const e=epoch;try{const data=await api('/devices');if(e!==epoch)return;devices=data.devices;renderMetrics(data.pending_jobs,data.vulnerability_summary);renderDevices();$('connection').className='pill ok';$('connection').textContent='● Сервер доступен';clearError();if(mainSection==='cve')void refreshCves(true);else if(mainSection==='updates')void refreshUpdateCatalog(true);else if(mainSection==='agents')void refreshAgents(true);else if(mainSection==='policies')void refreshPolicies(true);else if(selected)void loadView(true)}catch(err){if(e===epoch){$('connection').className='pill bad';$('connection').textContent='Ошибка связи';error(err)}}finally{busy=false}}
+async function refresh(){if(!token||busy)return;busy=true;const e=epoch;try{const data=await api('/devices');if(e!==epoch)return;devices=data.devices;renderMetrics(data.pending_jobs,data.vulnerability_summary);renderDevices();$('connection').className='pill ok';$('connection').textContent='● Сервер доступен';clearError();if(mainSection==='cve')void refreshCves(true);else if(mainSection==='updates')void refreshUpdateCatalog(true);else if(mainSection==='agents')void refreshAgents(true);else if(mainSection==='policies')void refreshPolicies(true);else if(mainSection==='sources')void refreshSources(true);else if(selected)void loadView(true)}catch(err){if(e===epoch){$('connection').className='pill bad';$('connection').textContent='Ошибка связи';error(err)}}finally{busy=false}}
 async function select(id,reset=true){stopView();selected=id;if(reset)tab='inventory';renderedView=null;detail=null;renderDevices();await loadView()}
 function switchTab(id){tab=id;void loadView()}
 async function createJob(kind){if(!selected)return;try{await api('/devices/'+selected+'/jobs','POST',{kind});await refresh()}catch(e){error(e)}}
@@ -59,24 +59,26 @@ async function approveUpdates(d,updates){
 function drawUpdates(c,d,inv){
   title(c,'Каталог доступных обновлений');
   const checked=checkedUpdates.get(d.id)||new Map();checkedUpdates.set(d.id,checked);
-  const supported=p=>!d.revoked&&d.approval==='approved'&&((p.source==='apt'&&inv.native_apt===true)||(p.source==='snap'&&inv.native_snap===true));
-  const key=p=>p.source+':'+p.name;
-  if(!detail.assessment)c.append(el('p','muted','Сопоставление CVE загружается отдельно во вкладке «Уязвимости».'))
+  const key=p=>(p.source||'apt')+':'+p.name;
+  if(!detail.assessment)c.append(el('p','muted','Сопоставление CVE загружается отдельно во вкладке «Уязвимости».'));
   const affected=new Map();for(const x of (detail.assessment?.items||[])){for(const n of x.binaries){const prev=affected.get(n)||[];prev.push(x);affected.set(n,prev)}}
   const installed=new Map(inv.packages.map(p=>[key(p),p.version]));
-  const exactSnap=v=>typeof v==='string'&&/^\S+@rev[1-9]\d{0,9}$/.test(v);
-  const candidates=inv.available.filter(p=>supported(p)&&installed.has(key(p))&&installed.get(key(p))!==p.target&&(p.source!=='snap'||exactSnap(p.target)&&exactSnap(installed.get(key(p)))));
-  const allowed=new Map(candidates.map(p=>[key(p),{source:p.source,name:p.name,installed:installed.get(key(p)),target:p.target}]));
+  // Only the server's validated exact candidates can be selected. Multiple
+  // installed RPM versions, stale capability flags and unknown sources stay read-only.
+  const eligible=!d.revoked&&d.approval==='approved'?(detail.eligible_updates||[]).map(u=>({...u,source:u.source||'apt'})):[];
+  const allowed=new Map(eligible.map(u=>[key(u),u]));
+  const candidates=inv.available.filter(p=>allowed.get(key(p))?.target===p.target);
   for(const [name,v] of checked){const current=allowed.get(name);if(!current||current.target!==v.target||current.installed!==v.installed)checked.delete(name)}
-  c.append(el('p','muted','Одобряются точные версии APT и ревизии Snap. APT не устанавливает незапланированные зависимости; Snap использует штатный менеджер snapd.'));
+  c.append(el('p','muted','Одобряются точные версии APT, Snap и RPM (DNF5). Обязательные зависимости APT учитываются в отчёте. DNF5 требует точного плана без дополнительных действий; прочие источники доступны для обзора.'));
   if(!inv.native_snap&&inv.available.some(p=>p.source==='snap'))c.append(el('p','warning','Обновления Snap найдены, но для установки требуется агент 0.4.1 и успешное сканирование Snap.'));
+  if(!inv.native_rpm&&inv.available.some(p=>p.source==='rpm'))c.append(el('p','warning','RPM: для выполнения точного плана требуется подходящий DNF5 и агент 0.7.0. DNF4/Zypper пока только обзор.'));
   if(!candidates.length)c.append(el('p','muted','Нет доступных для одобрения обновлений. Источники только для обзора не включаются в задание.'));
   const actions=el('div','actions'),count=el('span','muted');
   const approve=button('Одобрить выбранные',()=>approveUpdates(d,Array.from(checked.values())),'primary');
   const updateCount=()=>{count.textContent='Выбрано: '+checked.size;approve.disabled=!checked.size};
   const field=el('input');field.placeholder='Поиск по пакету';const list=el('div','detail-list');
   const draw=()=>{list.replaceChildren();const q=field.value.toLowerCase();const found=inv.available.filter(p=>p.name.toLowerCase().includes(q)||p.source.toLowerCase().includes(q));for(const p of found.slice(0,300)){
-    const k=key(p),item=el('div','list-row'),left=el('div'),selectable=allowed.has(k);
+    const k=key(p),item=el('div','list-row'),left=el('div'),selectable=allowed.get(k)?.target===p.target;
     if(selectable){const box=el('input','check');box.type='checkbox';box.checked=checked.has(k);box.setAttribute('aria-label','Выбрать '+p.source+' '+p.name);box.addEventListener('change',()=>{if(box.checked)checked.set(k,allowed.get(k));else checked.delete(k);updateCount()});left.append(box)}
     left.append(el('b','',p.name),el('small','',p.source+(selectable?' · '+installed.get(k):' · только обзор')));const risks=p.source==='apt'?(affected.get(p.name)||[]):[];if(risks.length)left.append(el('small','','Совпадений CVE: '+risks.length+' · '+[...new Set(risks.map(x=>x.priority))].join(', ')));list.append(add(item,left,el('div','value',p.target)))}
     if(!found.length)list.append(el('p','empty','Нет найденных обновлений. Проверьте статус индексов.'));if(found.length>300)list.append(el('p','muted','Показано 300 из '+found.length));updateCount()};
@@ -175,7 +177,7 @@ if(tab==='inventory'||tab==='updates'){if(!inv){c.append(el('div','empty','Аг�
 if(tab==='jobs'){drawPatches(c,d,detail.patches||[]);title(c,'Очередь и история сканирований');const list=el('div','detail-list');for(const j of detail.jobs){const item=el('div','list-row');const body=add(el('div'),el('b','',j.kind==='scan'?'Сканирование':'Запрос обновления'),el('small','',time(j.created_at)),el('small','',j.message||'—'),el('small','',j.exit_code==null?'':`Код: ${j.exit_code}`));const side=add(el('div'),pill(labels[j.status]||j.status,j.status==='succeeded'?'ok':j.status==='failed'?'bad':'warning'));if(['queued','leased','awaiting_user'].includes(j.status)||(j.status==='manual_review'&&j.message.startsWith('Lease expired'))){side.append(button('Закрыть',async()=>{if(confirm('Закрыть это задание?'))try{await api(`/devices/${d.id}/jobs/${j.id}/cancel`,'POST');await refresh()}catch(e){error(e)}}))}add(item,body,side);list.append(item)}if(!detail.jobs.length)list.append(el('p','empty','Заданий нет.'));c.append(list)}
 if(tab==='changes'){title(c,'Изменения установленных версий');c.append(el('p','muted','Сравнение подтверждённых снимков; актуальная оценка CVE — на отдельной вкладке.'));for(const h of detail.changes){const block=el('div','detail-list');block.append(row(time(h.ts),'Количество изменений',h.details.total));for(const item of h.details.items){block.append(row(item.name,item.source,`${(item.before||[]).join(', ')||'—'} → ${(item.after||[]).join(', ')||'—'}`))}if(h.details.total>h.details.items.length)block.append(el('p','muted','Список сокращён.'));c.append(block)}if(!detail.changes.length)c.append(el('p','empty','Нет подтверждённых изменений.'))}}
 $('login-form').addEventListener('submit',async e=>{e.preventDefault();token=$('token').value;try{const data=await api('/devices');epoch++;devices=data.devices;$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;$('token').value='';$('login-error').textContent='';renderMetrics(data.pending_jobs,data.vulnerability_summary);renderDevices();$('connection').className='pill ok';$('connection').textContent='● Сервер доступен'}catch(err){token='';$('login-error').textContent=err.message}});
-$('logout').addEventListener('click',()=>{epoch++;stopView();stopCves();resetUpdates();resetAgents();resetPolicies();cveSelected=null;cveOffset=0;$('cve-rows').replaceChildren();$('cve-detail').replaceChildren(el('div','empty','Выберите CVE'));setSection('ws',false);viewCache.clear();renderedView=null;token='';checkedUpdates.clear();devices=[];selected=null;detail=null;$('dashboard').hidden=true;$('login').hidden=false;$('logout').hidden=true;$('connection').className='pill';$('connection').textContent='Не подключено';$('config-output').value='';$('device-rows').replaceChildren();$('detail').replaceChildren(el('div','empty','Выберите устройство'));for(const d of document.querySelectorAll('dialog[open]'))d.close()});$('refresh').addEventListener('click',refresh);for(const id of ['filter','platform-filter','status-filter'])$(id).addEventListener('input',renderDevices);
+$('logout').addEventListener('click',()=>{epoch++;stopView();stopCves();resetSources();resetUpdates();resetAgents();resetPolicies();cveSelected=null;cveOffset=0;$('cve-rows').replaceChildren();$('cve-detail').replaceChildren(el('div','empty','Выберите CVE'));setSection('ws',false);viewCache.clear();renderedView=null;token='';checkedUpdates.clear();devices=[];selected=null;detail=null;$('dashboard').hidden=true;$('login').hidden=false;$('logout').hidden=true;$('connection').className='pill';$('connection').textContent='Не подключено';$('config-output').value='';$('device-rows').replaceChildren();$('detail').replaceChildren(el('div','empty','Выберите устройство'));for(const d of document.querySelectorAll('dialog[open]'))d.close()});$('refresh').addEventListener('click',refresh);for(const id of ['filter','platform-filter','status-filter'])$(id).addEventListener('input',renderDevices);
 function defaultAgentOrigin(){const u=new URL(location.href);u.protocol='https:';u.port='8443';return u.origin}
 function agentOrigin(raw){const u=new URL(raw);if(u.protocol!=='https:'||u.username||u.password||u.pathname!=='/'||u.search||u.hash||!/^https:\/\/[a-zA-Z0-9.:[\]-]+$/.test(u.origin))throw Error('Введите HTTPS-адрес API без пути');return u.origin}
 function refreshInstallCommand(){const output=$('install-command');try{const url=agentOrigin($('install-server').value),key=$('key-output').value;if(!/^[a-f0-9]{64}$/.test(key))throw Error('Неверный ключ регистрации');output.value="curl -q --proto '=https' --tlsv1.2 -fsS '"+url+"/install.sh' | sudo bash -s -- '"+url+"' '"+key+"'";$('copy-install').disabled=false}catch{output.value='';$('copy-install').disabled=true}}
@@ -200,11 +202,11 @@ function riskLabel(r){if(r?.total!=null)return String(r.total)+(r.status==='stal
 function stopCves(){riskFeedRequest?.abort();riskFeedRequest=null;cveRequest?.abort();cveDetailRequest?.abort();cveRequest=null;cveDetailRequest=null;clearTimeout(cveTimer)}
 function setSection(section,load=true){
   mainSection=section;
-  for(const [key,tabId,viewId] of [['ws','ws-tab','workstations-view'],['cve','cve-tab','vulnerabilities-view'],['updates','updates-tab','updates-view'],['agents','agents-tab','agents-view'],['policies','policies-tab','policies-view']]){
+  for(const [key,tabId,viewId] of [['ws','ws-tab','workstations-view'],['cve','cve-tab','vulnerabilities-view'],['updates','updates-tab','updates-view'],['agents','agents-tab','agents-view'],['policies','policies-tab','policies-view'],['sources','sources-tab','sources-view']]){
     $(tabId).classList.toggle('active',section===key);$(viewId).hidden=section!==key;
   }
-  if(section!=='ws')stopView();if(section!=='cve')stopCves();if(section!=='updates')stopUpdates();if(section!=='agents')stopAgents();if(section!=='policies')stopPolicies();
-  if(load){if(section==='cve')void refreshCves();else if(section==='updates')void refreshUpdateCatalog();else if(section==='agents')void refreshAgents();else if(section==='policies')void refreshPolicies();else if(selected)void loadView()}
+  if(section!=='ws')stopView();if(section!=='cve')stopCves();if(section!=='updates')stopUpdates();if(section!=='agents')stopAgents();if(section!=='policies')stopPolicies();if(section!=='sources')stopSources();
+  if(load){if(section==='cve')void refreshCves();else if(section==='updates')void refreshUpdateCatalog();else if(section==='agents')void refreshAgents();else if(section==='policies')void refreshPolicies();else if(section==='sources')void refreshSources();else if(selected)void loadView()}
 }
 function priorityPill(priority){return pill(priority||'unknown',priority==='critical'||priority==='high'?'bad':'warning')}
 const riskPriorities={p1:'P1 · срочно',p2:'P2 · высокий',p3:'P3 · средний',p4:'P4 · низкий',unknown:'Не определён'};
@@ -236,10 +238,10 @@ async function refreshRiskFeeds(){
     for(const [key,name] of Object.entries(labels)){
       const f=a.sources?.[key];const m=f?.metadata;const st=f?.activity?.phase;
       const label=name+': '+(phases[st]||'нет данных')+(m?' · '+(key==='epss'?m.source_date:time(m.checked_at)):'')+(m&&!f.fresh?' · устарело':'');
-      const p=pill(label,st==='error'?'bad':f?.fresh?'ok':'warning');if(f?.activity?.error)p.title=f.activity.error;line.append(p);
+      const p=pill(label,st==='error'?'bad':f?.fresh?'ok':'warning');if(f?.activity?.error){p.title=f.activity.error;p.addEventListener('click',()=>setSection('sources'));p.classList.add('source-error-link')}line.append(p);
     }
     const annual=a.annual_activity;const loaded=a.nvd_years_loaded===a.nvd_years_total;
-    const n=pill('NVD · годы: '+a.nvd_years_loaded+'/'+a.nvd_years_total+(annual?.phase==='downloading'?' · загрузка':annual?.phase==='error'?' · ошибка':''),loaded?'ok':'warning');if(annual?.error)n.title=annual.error;line.append(n);root.append(line);
+    const n=pill('NVD · годы: '+a.nvd_years_loaded+'/'+a.nvd_years_total+(annual?.phase==='downloading'?' · загрузка':annual?.phase==='error'?' · ошибка':''),loaded?'ok':'warning');if(annual?.error)n.title=annual.error;line.append(n);line.append(button('Подробнее →',()=>setSection('sources')));root.append(line);
     if(!loaded)root.append(el('small','muted','Исторические CVSS загружаются постепенно. Отсутствие оценок не означает отсутствие риска.'));
     $('risk-sync').disabled=!a.enabled||a.queued;
   }catch(err){if(err.name!=='AbortError'&&e===epoch)$('risk-feed-status').replaceChildren(el('span','warning','Не удалось получить статусы источников риска'))}finally{if(riskFeedRequest===req)riskFeedRequest=null}
@@ -486,3 +488,61 @@ $('policy-overdue').addEventListener('change',()=>{policyOffset=0;void refreshPo
 $('policy-prev').addEventListener('click',()=>{policyOffset=Math.max(0,policyOffset-100);void refreshPolicySla()});
 $('policy-next').addEventListener('click',()=>{policyOffset+=100;void refreshPolicySla()});
 setInterval(refresh,20000);
+
+const sourceNames={canonical:'Canonical Ubuntu OSV',kev:'CISA KEV',epss:'FIRST EPSS','nvd:modified':'NIST NVD · изменения','nvd:annual':'NIST NVD · история'};
+const sourceDescriptions={canonical:'Точные затронутые исходные версии Ubuntu APT и исправления от Canonical.',kev:'Подтверждённая эксплуатация CVE.',epss:'Ежедневные вероятности эксплуатации CVE.', 'nvd:modified':'Изменения CVE и оценок CVSS.', 'nvd:annual':'История CVE с 2002 года, по одному годовому архиву за проход.'};
+const sourcePhases={idle:'Ожидание',pending:'Ожидание',queued:'В очереди',downloading:'Загружается',importing:'Импортируется',ready:'Готово',error:'Ошибка',disabled:'Отключено'};
+let sourceRequest=null,sourceData=null,sourceBusy=false,sourceGeneration=0;
+function stopSources(){sourceRequest?.abort();sourceRequest=null;sourceGeneration++}
+function resetSources(){stopSources();sourceData=null;$('source-cards').replaceChildren(el('p','muted','Загрузка…'))}
+function sourceCard(x){
+  const a=x.activity||{},m=x.metadata||{},phase=!x.enabled?'disabled':x.queued?'queued':a.phase||'pending';
+  const card=el('div','source-card');
+  card.append(add(el('div','card-head'),el('h3','',sourceNames[x.id]||x.id),pill(sourcePhases[phase]||phase,phase==='ready'?'ok':phase==='error'?'bad':'warning')));
+  card.append(el('p','muted',sourceDescriptions[x.id]||''));
+  if(x.id==='nvd:annual'){
+    card.append(row('Загружено лет','Исторические CVE',x.loaded+' / '+x.total));
+    if(a.feed)card.append(row('Последний архив','Текущая операция',a.feed.replace('nvd:','')));
+    const years=Object.entries(x.years||{}).sort((a,b)=>b[0].localeCompare(a[0]));
+    const count=years.reduce((a,[,m])=>a+(m.records||0),0);
+    card.append(row('Записей в годовых файлах','Без modified',count.toLocaleString('ru-RU')));
+    const oldest=years.map(([,v])=>v.checked_at).filter(Boolean).sort((a,b)=>a-b)[0];
+    card.append(row('Последняя проверка старейшего файла','',time(oldest)));
+    if(years.length){
+      const section=el('details','source-years');section.append(el('summary','','Архивы по годам'));
+      for(const [k,v] of years)section.append(row(k.replace('nvd:',''),(v.records||0).toLocaleString('ru-RU')+' записей',time(v.checked_at)));
+      card.append(section);
+    }
+  }else{
+    card.append(row('Последняя успешная загрузка','',time(m.checked_at)));
+    if(m.source_date)card.append(row('Дата данных','',m.source_date));
+    card.append(row('Записей',x.id==='canonical'?'Пакет / CVE':'CVE',(m.records??m.rows)?.toLocaleString('ru-RU')??'—'));
+    card.append(row('Актуальность','',x.fresh===true?'Актуально':x.fresh===false?'Устарело / нет данных':'Нет данных'));
+  }
+  card.append(row('Последняя попытка','',time(a.attempt_at)));
+  if(a.phase==='downloading'&&a.total)card.append(el('p','muted',Math.floor((a.downloaded||0)/1048576)+' / '+Math.ceil(a.total/1048576)+' МБ'));
+  if(a.error)card.append(el('p','source-error',a.error));
+  if(!x.enabled)card.append(el('p','warning','Автоматическая загрузка отключена настройкой службы.'));
+  const controls=el('div','actions source-controls');const label=el('label','','Период, ч');
+  const input=el('input');input.type='number';input.min=x.min_hours;input.max=x.max_hours;input.step=1;input.value=x.interval_hours;input.dataset.source=x.id;label.append(input);
+  const save=button('Сохранить',async()=>{if(!input.checkValidity()||!input.value)return;await sourceAction('/sources/'+encodeURIComponent(x.id)+'/settings',{hours:Number(input.value)})});
+  const run=button(x.id==='nvd:annual'?'Проверить следующий год':'Синхронизировать',()=>sourceAction('/sources/'+encodeURIComponent(x.id)+'/refresh',{}),'primary');
+  run.disabled=!x.enabled||x.queued||['downloading','importing','queued'].includes(phase);
+  controls.append(label,save,run);card.append(controls);return card
+}
+function drawSources(){const root=$('source-cards');root.replaceChildren(...(sourceData?.items||[]).map(sourceCard))}
+async function refreshSources(background=false){
+  if(!token||mainSection!=='sources'||sourceRequest||(background&&(sourceBusy||$('source-cards').contains(document.activeElement))))return;
+  const req=new AbortController();sourceRequest=req;const e=epoch,g=sourceGeneration;
+  try{const a=await api('/sources','GET',undefined,req.signal);if(e!==epoch||g!==sourceGeneration||req!==sourceRequest)return;sourceData=a;drawSources()}
+  catch(err){if(err.name!=='AbortError'&&e===epoch&&g===sourceGeneration)error(err)}
+  finally{if(sourceRequest===req)sourceRequest=null}
+}
+async function sourceAction(path,body){
+  if(sourceBusy)return;sourceBusy=true;const e=epoch;
+  try{await api(path,'POST',body);if(e===epoch){sourceRequest?.abort();sourceRequest=null;await refreshSources()}}
+  catch(err){if(e===epoch)error(err)}
+  finally{sourceBusy=false}
+}
+$('sources-tab').addEventListener('click',()=>setSection('sources'));
+$('sources-refresh').addEventListener('click',()=>refreshSources());

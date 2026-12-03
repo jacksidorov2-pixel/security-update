@@ -14,6 +14,7 @@ use uuid::Uuid;
 #[path="isec-server/registry.rs"] mod registry;
 #[path="isec-server/policy.rs"] mod policy;
 #[path="isec-server/risk.rs"] mod risk;
+#[path="isec-server/sources.rs"] mod sources;
 
 #[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache,assessment_cache:view_api::AssessmentCache,registry:registry::Registry,risk:risk::StateHandle}
 #[derive(Debug)]struct ApiError(StatusCode,&'static str);
@@ -48,7 +49,7 @@ CREATE TABLE IF NOT EXISTS enrollments(device_id TEXT PRIMARY KEY REFERENCES dev
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,device_id TEXT NOT NULL REFERENCES devices(id),kind TEXT NOT NULL,status TEXT NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,lease_until INTEGER,nonce TEXT,message TEXT NOT NULL DEFAULT '',exit_code INTEGER);
 CREATE INDEX IF NOT EXISTS jobs_device_status ON jobs(device_id,status,created_at);
 CREATE TABLE IF NOT EXISTS changes(id INTEGER PRIMARY KEY,device_id TEXT NOT NULL REFERENCES devices(id),ts INTEGER NOT NULL,details TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,ts INTEGER NOT NULL,actor TEXT NOT NULL,action TEXT NOT NULL,device_id TEXT NOT NULL,detail TEXT NOT NULL);")?;patch_api::initialize(c)?;release_api::initialize(c)?;registry::initialize(c)?;policy::initialize(c)}
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,ts INTEGER NOT NULL,actor TEXT NOT NULL,action TEXT NOT NULL,device_id TEXT NOT NULL,detail TEXT NOT NULL);")?;patch_api::initialize(c)?;release_api::initialize(c)?;registry::initialize(c)?;policy::initialize(c)?;sources::initialize(c)}
 fn expire(c:&Connection)->Result<(),ApiError>{patch_api::expire(c)?;release_api::expire(c)?;let t=now();c.execute("UPDATE jobs SET status='manual_review',message='Lease expired during local update; verify the device before another attempt',updated_at=?1 WHERE status='running' AND lease_until<?1",[t])?;c.execute("UPDATE jobs SET status='expired',message='Task expired',updated_at=?1 WHERE status IN ('queued','leased','awaiting_user') AND expires_at<?1",[t])?;c.execute("UPDATE jobs SET status='queued',nonce=NULL,lease_until=NULL,updated_at=?1 WHERE status='leased' AND lease_until<?1 AND expires_at>=?1",[t])?;Ok(())}
 fn parse_value(t:Option<String>)->Value{t.and_then(|v|serde_json::from_str(&v).ok()).unwrap_or(Value::Null)}
 fn device_row(r:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
@@ -191,6 +192,9 @@ fn operator_routes()->Router<App>{
         .route("/api/v1/admin/audit",get(audit_log))
         .route("/api/v1/admin/vulnerability-feed",get(feed_status).post(feed_refresh))
         .route("/api/v1/admin/risk-feeds",get(risk_status).post(risk_refresh))
+        .route("/api/v1/admin/sources",get(sources::list))
+        .route("/api/v1/admin/sources/{id}/settings",post(sources::settings))
+        .route("/api/v1/admin/sources/{id}/refresh",post(sources::refresh))
         .route("/api/v1/admin/policies",get(policy::list).post(policy::save))
         .route("/api/v1/admin/policies/{id}/archive",post(policy::archive))
         .route("/api/v1/admin/policies/{id}/run",post(policy::run))
@@ -258,6 +262,7 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
             "release-keygen"=>{let dir=args.next().ok_or("release-keygen DIRECTORY")?;if args.next().is_some(){return Err("unexpected arguments".into())}release::keygen(std::path::Path::new(&dir)).map_err(|e|e.to_string())?;return Ok(())},
             "sign-agent-release"=>{let a:Vec<_>=args.collect();if a.len()!=5{return Err("sign-agent-release KEY BINARY VERSION ARCH OUTPUT_DIR".into())}let m=release::sign(std::path::Path::new(&a[0]),std::path::Path::new(&a[1]),&a[2],&a[3],std::path::Path::new(&a[4])).map_err(|e|e.to_string())?;println!("{}",serde_json::to_string_pretty(&m)?);return Ok(())},
             "sync-osv"=>{if args.next().is_some(){return Err("unexpected arguments".into())}vulnerability::refresh(cache,&vulnerability::SyncState::new(true)).await.map_err(|e|e.to_string())?;return Ok(())},
+            "sync-risk"=>{let key=args.next().ok_or("sync-risk kev|epss|nvd:modified|nvd:YEAR")?;if args.next().is_some(){return Err("unexpected arguments".into())}let n=risk::sync_now(risk::cache_path(std::path::Path::new(&path)),&key).await.map_err(|e|e.to_string())?;println!("Synchronized {n} records for {key}");return Ok(())},
             "import-risk"=>{let target=risk::cache_path(std::path::Path::new(&path));let a:Vec<_>=args.collect();
                 let n=match a.as_slice(){[kind,file] if kind=="kev"=>risk::import_kev(&target,std::path::Path::new(file)),[kind,file] if kind=="epss"=>risk::import_epss(&target,std::path::Path::new(file)),[kind,label,gz,meta] if kind=="nvd"=>risk::import_nvd(&target,label,std::path::Path::new(gz),std::path::Path::new(meta)),_=>return Err("import-risk kev|epss FILE; import-risk nvd YEAR|modified JSON.GZ META".into())}.map_err(|e|e.to_string())?;
                 println!("Imported {n} risk records");return Ok(())},
@@ -275,6 +280,7 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     let feed_sync=vulnerability::SyncState::new(enabled);
     let risk_enabled=std::env::var("ISEC_RISK_SYNC").map(|v|v!="0").unwrap_or(enabled);
     let risk=risk::StateHandle::new(risk::cache_path(std::path::Path::new(&path)),risk_enabled);
+    sources::apply(&c,&feed_sync,&risk)?;
     if risk_enabled{tokio::spawn(risk::maintain(risk.clone()));}
     let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),release_dir,install_cache:Default::default(),assessment_cache:Default::default(),registry:Default::default(),risk};
     if enabled{tokio::spawn(vulnerability::maintain(vulnerability_cache,feed_sync));}
