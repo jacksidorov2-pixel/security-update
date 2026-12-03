@@ -83,7 +83,8 @@ function drawAgentReleases(c,d,inv){
   if(worker){
     c.append(row('Системный модуль обновления',worker.online?'На связи · '+time(worker.last_seen):'Последняя связь: '+time(worker.last_seen),worker.version));
     c.append(row('Доверенный ключ подписи','Отпечаток публичного ключа',worker.public_key.slice(0,16)+'…'));
-  }else c.append(el('p','warning','Требуется агент 0.4.2 и однократное развёртывание системного модуля обновления.'));
+  }else c.append(el('p','warning','Требуется агент 0.4.3 и системный модуль. Публичный ключ будет получен по HTTPS автоматически.'));
+  if(cat&&!cat.bootstrap_ready)c.append(el('p','warning','Публичный ключ подписи ещё не опубликован на сервере. Новые устройства не смогут закрепить его автоматически.'));
   if(cat?.status==='published'){
     const m=cat.manifest;
     c.append(row('Опубликованная версия',m.platform+' · '+m.arch+' · '+(m.size/1048576).toFixed(1)+' МБ',m.version));

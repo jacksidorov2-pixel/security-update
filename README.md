@@ -1,11 +1,11 @@
-# ISEC Security Update Center · 0.4.2
+# ISEC Security Update Center · 0.4.3
 
 Самостоятельный пилот центра управления уязвимостями и обновлениями на Rust.
 Один сервер и кроссплатформенный агент. В этой версии нативная установка реализована для **Ubuntu APT и Snap**, оценка CVE — для стандартных Ubuntu APT-пакетов. Инвентаризация Linux/macOS,
 регистрация, HTTPS и существующие данные сохраняются. Никаких внешних
 updater-скриптов, удалённых shell-команд или интеграции с Lansweeper.
 
-## Что делает 0.4.2
+## Что делает 0.4.3
 
 - Агент с отдельным токеном отправляет инвентаризацию, включая архитектуру
   пакетов APT, исходные имена и версии, дистрибутив и доступные кандидаты;
@@ -78,7 +78,7 @@ cargo build --release --bins
 CI выполняет unit и API smoke-тесты; они не устанавливают реальные
 пакеты и не тестируют графический запрос пароля.
 
-## Обновление существующего тестового сервера (0.2.x / 0.4.0 / 0.4.1)
+## Обновление существующего тестового сервера (0.2.x / 0.4.0 / 0.4.1 / 0.4.2)
 
 Не нужно заново регистрировать устройство. Не меняйте TLS-конфигурацию, токен,
 `ISEC_LISTEN` и `ISEC_DB`. Сначала распакуйте новый артефакт, найдите бинарники:
@@ -106,7 +106,7 @@ curl -fsS http://127.0.0.1:8080/healthz; echo
 sudo journalctl -u isec-server -n 40 --no-pager
 ```
 
-Ожидается `"version":"0.4.2"`. Старый `ISEC_INGEST_TOKEN` или
+Ожидается `"version":"0.4.3"`. Старый `ISEC_INGEST_TOKEN` или
 `ISEC_UPDATER_BUNDLE` в env игнорируются. Удалять прежние данные не нужно.
 Ожидайте лог `Canonical Ubuntu OSV feed refreshed` (может занять
 несколько минут и сотни МБ диска). Если база недоступна, портал работает,
@@ -114,15 +114,57 @@ sudo journalctl -u isec-server -n 40 --no-pager
 можно установить `ISEC_VULN_SYNC=0`; для рабочего контура оставьте
 синхронизацию включённой.
 
-Веб-портал по-прежнему локальный: на Windows откройте отдельное окно:
+## Прямой HTTPS для веб-портала (без nginx и SSH)
 
-```powershell
-ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8080:127.0.0.1:8080 esidorov@185.228.72.254
+Начиная с 0.4.3 есть два независимых HTTPS-слушателя на Rust:
+`ISEC_HTTPS_LISTEN` обслуживает только API агентов, а
+`ISEC_PORTAL_HTTPS_LISTEN` — только HTML/CSS/JS и административные API.
+Оператор авторизуется существующим токеном; HTTPS не заменяет авторизацию.
+Оба слушателя используют уже настроенные `ISEC_TLS_CERT` и `ISEC_TLS_KEY`.
+Локальный HTTP по-прежнему доступен только на loopback для диагностики.
+Административные маршруты не публикуются на агентском порту, а порт
+оператора не обслуживает API агентов. Некорректная TLS-конфигурация
+останавливает запуск, не переключаясь на HTTP.
+
+Если HTTPS для агентов уже работает, добавьте только новый параметр.
+Отдельный drop-in сохраняет существующие TLS-настройки:
+
+```bash
+sudo mkdir -p /etc/systemd/system/isec-server.service.d
+sudo tee /etc/systemd/system/isec-server.service.d/portal-https.conf >/dev/null <<'EOF'
+[Service]
+Environment="ISEC_PORTAL_HTTPS_LISTEN=0.0.0.0:9443"
+EOF
+sudo systemctl daemon-reload
+sudo systemctl restart isec-server
+sudo ss -ltnp | grep -E ':(8080|8443|9443)\b'
+sudo journalctl -u isec-server -n 25 --no-pager
 ```
 
-Затем в браузере `http://127.0.0.1:8080/`. Команда SSH работает без
-вывода, пока открыт туннель. Агент соединяется с существующим HTTPS-портом
-напрямую, SSH ему не требуется.
+Откройте `https://185.228.72.254:9443/` на Windows, если сертификат
+действителен для этого IP-адреса. Существующий 443 (Xray/3x-ui) не трогаем.
+При наличии доменного сертификата используйте соответствующий домен.
+Не отключайте сертификатную проверку и не публикуйте HTTP-порт 8080.
+Если на VPS работает firewall, разрешите 9443 только с доверенных
+администраторских адресов/сетей; агентам всё ещё нужен их исходный порт.
+Не открывайте остальные порты и не меняйте существующие правила VPN.
+При обновлении сертификата 3x-ui выполните restart ISEC, чтобы перечитать
+сертификат и ключ (при systemd LoadCredential — получить новые копии).
+
+Если HTTPS агентского API ещё не настроен, установите оба адреса и
+используйте текущий валидный сертификат из root-owned путей через
+systemd LoadCredential. Например, для ранее созданного IP-сертификата
+(предварительно проверьте наличие файлов и SAN):
+
+```ini
+[Service]
+LoadCredential=isec-tls-cert:/root/cert/ip/fullchain.pem
+LoadCredential=isec-tls-key:/root/cert/ip/privkey.pem
+Environment="ISEC_TLS_CERT=%d/isec-tls-cert"
+Environment="ISEC_TLS_KEY=%d/isec-tls-key"
+Environment="ISEC_HTTPS_LISTEN=0.0.0.0:8443"
+Environment="ISEC_PORTAL_HTTPS_LISTEN=0.0.0.0:9443"
+```
 
 ## Обновление тестового агента (Ubuntu, существующая регистрация)
 
@@ -239,7 +281,7 @@ isec-agent enroll --server https://YOUR_SERVER:8443 --config ~/.config/isec-upda
 
 ### Тихое централизованное обновление самого агента (Linux x86_64 / aarch64)
 
-В 0.4.2 обычный агент остаётся непривилегированным. Только отдельная
+Начиная с 0.4.2 обычный агент остаётся непривилегированным. Только отдельная
 системная служба `isec-agent-updater.service`, запущенная таймером примерно
 раз в минуту, проверяет задания на обновление самого агента и имеет право
 заменить его бинарник. Она работает и без графического сеанса.
@@ -271,17 +313,31 @@ umask 077
 ```
 
 Сохраните `~/isec-release-key/private.pkcs8` отдельно и ограничьте доступ.
-Не передавайте ключ подписи агентам и не помещайте его в каталог сервиса
-или GitHub. Только публичный `agent-release.pub` переносится на устройства.
+Не передавайте приватный ключ агентам и не помещайте его в каталог сервиса
+или GitHub. Однократно опубликуйте **только публичный ключ на самом VPS**:
+
+```bash
+sudo install -d -o root -g isec-update -m 750 /var/lib/isec-update/agent-releases
+sudo install -o root -g isec-update -m 640   ~/isec-release-key/agent-release.pub   /var/lib/isec-update/agent-releases/agent-release.pub
+```
+
+С 0.4.3 при первом запуске системный модуль сам получает ключ по
+аутентифицированному HTTPS, используя ранее заданный сервер и токен
+устройства. Новый ключ атомарно закрепляется в root-owned
+`/etc/isec-update/agent-release.pub`. Уже закреплённый ключ не заменяется,
+даже если сервер начнёт отдавать другой. Повреждённый ключ или неверные
+права требуют ручного вмешательства. Если используется частный CA,
+его доверие всё равно нужно настроить штатным способом до первого
+подключения. SSL-проверка обязательна. Передача публичного ключа на
+каждое устройство теперь не требуется.
 
 **2. Однократная установка администратором на тестовом устройстве**
 
-После ручной замены бинарника на 0.4.2 (инструкция выше) выполните
+После ручной замены бинарника на 0.4.3 (инструкция выше) выполните
 из каталога распакованной сборки от имени зарегистрированного пользователя:
 
 ```bash
 sudo install -d -o root -g root -m 755 /etc/isec-update
-sudo install -o root -g root -m 644 ./agent-release.pub /etc/isec-update/agent-release.pub
 # Используем прежнюю регистрацию. Копия конфигурации доступна только root.
 sudo install -o root -g root -m 600 ~/.config/isec-update/agent.json /etc/isec-update/agent-updater.json
 sudo install -o root -g root -m 644 ./isec-agent-updater.service /etc/systemd/system/
@@ -293,8 +349,8 @@ sudo systemctl list-timers isec-agent-updater.timer --no-pager
 sudo journalctl -u isec-agent-updater -n 25 --no-pager
 ```
 
-Проверьте, что источник agent.json и ключ относятся именно к
-зарегистрированному устройству; не печатайте токен. Если HTTPS использует
+Проверьте, что источник agent.json относится именно к зарегистрированному
+устройству; не печатайте токен. Ключ будет скачан автоматически. Если HTTPS использует
 частный CA, предварительно скопируйте доверенный CA в root-owned
 `/etc/isec-update/server-ca.pem` (0644) и в root-конфигурации измените
 `ca_certificate` на этот абсолютный путь. При публичном доверенном
@@ -309,14 +365,14 @@ root-конфигурацию. Обычная user unit по-прежнему и
 пользовательский agent.json. Для первоначальной установки допустимо
 использовать штатные средства управления рабочими станциями/EDR.
 
-**3. Публикация будущей сборки на VPS (например, 0.4.3, когда она готова):**
+**3. Публикация будущей сборки на VPS (например, 0.4.4, когда она готова):**
 
 Перенесите именно бинарник будущей сборки в каталог оператора, проверьте
 его происхождение и версию (`./isec-agent --version`; для другой
 архитектуры сверяйте метаданные сборки). Затем подпишите и опубликуйте:
 
 ```bash
-/usr/local/bin/isec-server sign-agent-release ~/isec-release-key/private.pkcs8 ./isec-agent 0.4.3 x86_64 ~/isec-published
+/usr/local/bin/isec-server sign-agent-release ~/isec-release-key/private.pkcs8 ./isec-agent 0.4.4 x86_64 ~/isec-published
 sudo install -d -o root -g isec-update -m 750 /var/lib/isec-update/agent-releases
 sudo install -o root -g isec-update -m 640 ~/isec-published/*.bin /var/lib/isec-update/agent-releases/
 sudo install -o root -g isec-update -m 640 ~/isec-published/current.json /var/lib/isec-update/agent-releases/current.json

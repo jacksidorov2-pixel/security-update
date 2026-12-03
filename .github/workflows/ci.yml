@@ -25,7 +25,7 @@ jobs:
           cp Cargo.lock target/managed-test-Cargo.lock
           cp target/debug/isec-agent target/managed-old
           trap 'cp target/managed-test-Cargo.toml Cargo.toml; cp target/managed-test-Cargo.lock Cargo.lock; cp target/managed-old target/debug/isec-agent' EXIT
-          sed -i 's/^version = "0.4.2"/version = "0.4.3"/' Cargo.toml
+          sed -i 's/^version = "0.4.3"/version = "0.4.4"/' Cargo.toml
           cargo build --bin isec-agent
           cp target/debug/isec-agent target/managed-candidate
           strip target/managed-candidate target/managed-old
@@ -38,7 +38,7 @@ jobs:
       - name: Stage pilot bundle
         run: |
           mkdir -p dist
-          cp target/release/isec-agent target/release/isec-server deploy/isec-agent.service deploy/isec-agent-updater.service deploy/isec-agent-updater.timer deploy/isec-server.service README.md Cargo.lock dist/
+          cp target/release/isec-agent target/release/isec-server deploy/isec-agent.service deploy/isec-agent-updater.service deploy/isec-agent-updater.timer deploy/isec-server.service deploy/server.env.example README.md Cargo.lock dist/
       - uses: actions/upload-artifact@v4
         with:
           name: isec-linux-x86_64

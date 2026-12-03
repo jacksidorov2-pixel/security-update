@@ -42,12 +42,27 @@ fn decode(s:&str)->Result<Manifest,ApiError>{
     let m:Manifest=serde_json::from_str(s).map_err(|_|bad("invalid release manifest"))?;
     m.verify(&m.public_key).map_err(|_|bad("invalid release signature"))?;Ok(m)
 }
+fn published_key(s:&App)->Result<String,ApiError>{
+    let bytes=release::read_bounded(&s.release_dir.join("agent-release.pub"),256)
+        .map_err(|_|conflict("operator has not published the agent signing public key"))?;
+    let key=String::from_utf8(bytes).map_err(|_|conflict("invalid published signing public key"))?.trim().to_owned();
+    if !release::valid_public_key(&key){return Err(conflict("invalid published signing public key"))}
+    Ok(key)
+}
+/// Only authenticated, approved devices may bootstrap their signing trust over
+/// an already trusted TLS origin. No private signing material is served.
+pub(super) async fn signing_key(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api{
+    let c=db(&s)?;
+    if device_auth(&c,&id,&h)?!="linux"{return Err(bad("managed updater requires Linux"))}
+    Ok(Json(json!({"public_key":published_key(&s)?})))
+}
 pub(super) fn catalog(s:&App,c:&Connection,id:&str)->Result<Value,ApiError>{
     let managed=managed(c,id)?;
     let worker=managed.as_ref().map(|(h,t)|json!({"version":h.version,"arch":h.arch,"public_key":h.public_key,"last_seen":t,"online":now().saturating_sub(*t)<=180}));
-    let Ok(m)=release::current(&s.release_dir)else{return Ok(json!({"status":"not_published","managed_updater":worker}))};
+    let bootstrap_ready=published_key(s).is_ok();
+    let Ok(m)=release::current(&s.release_dir)else{return Ok(json!({"status":"not_published","managed_updater":worker,"bootstrap_ready":bootstrap_ready}))};
     let eligible=managed.is_some_and(|(h,t)|h.eligible(&m)&&now().saturating_sub(t)<=QUEUE_TTL);
-    Ok(json!({"status":"published","manifest":m,"eligible":eligible,"managed_updater":worker}))
+    Ok(json!({"status":"published","manifest":m,"eligible":eligible,"managed_updater":worker,"bootstrap_ready":bootstrap_ready}))
 }
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct Approve{sha256:String}
 pub(super) async fn approve(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(r):Json<Approve>)->Api{

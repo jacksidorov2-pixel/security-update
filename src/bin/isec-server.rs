@@ -134,17 +134,16 @@ async fn feed_status(State(s):State<App>,h:HeaderMap)->Api{admin(&s,&h)?;Ok(Json
 async fn feed_refresh(State(s):State<App>,h:HeaderMap)->Api{admin(&s,&h)?;if !s.feed_sync.request(){return Err(conflict("feed sync disabled or already running"))}Ok(Json(s.feed_sync.status()))}
 async fn audit_log(State(s):State<App>,h:HeaderMap)->Api{admin(&s,&h)?;let c=db(&s)?;let mut q=c.prepare("SELECT ts,actor,action,device_id,detail FROM audit ORDER BY id DESC LIMIT 200")?;let rows=q.query_map([],|r|Ok(json!({"ts":r.get::<_,i64>(0)?,"actor":r.get::<_,String>(1)?,"action":r.get::<_,String>(2)?,"device_id":r.get::<_,String>(3)?,"detail":r.get::<_,String>(4)?})))?.collect::<Result<Vec<_>,_>>()?;Ok(Json(json!({"events":rows}))) }
 async fn secure_headers(req:Request<axum::body::Body>,next:Next)->Response{let mut res=next.run(req).await;let h=res.headers_mut();for (k,v) in [("cache-control","no-store"),("x-content-type-options","nosniff"),("referrer-policy","no-referrer"),("x-frame-options","DENY"),("content-security-policy","default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")]{h.insert(axum::http::HeaderName::from_static(k),HeaderValue::from_static(v));}res}
-// The public TLS socket exposes exactly the agent protocol, never the operator
-// portal, credential issuance, findings ingestion or other administrative APIs.
+// Separate native TLS sockets for enrolled agents and the operator portal.
 fn agent_routes()->Router<App>{
     Router::new()
-        .route("/healthz",get(||async{Json(json!({"status":"ok","protocol":1,"version":env!("CARGO_PKG_VERSION")}))}))
         .route("/api/v1/enroll",post(enroll).layer(DefaultBodyLimit::max(16*1024)))
         .route("/api/v1/agent/{id}/status",get(agent_status))
         .route("/api/v1/agent/{id}/inventory",post(submit_inventory))
         .route("/api/v1/agent/{id}/poll",post(poll))
         .route("/api/v1/agent/{id}/releases/pending",get(release_api::pending))
         .route("/api/v1/agent/{id}/releases/managed-poll",post(release_api::managed_poll))
+        .route("/api/v1/agent/{id}/releases/signing-key",get(release_api::signing_key))
         .route("/api/v1/agent/{id}/releases/{job}/claim",post(release_api::claim))
         .route("/api/v1/agent/{id}/releases/{job}/binary",get(release_api::download))
         .route("/api/v1/agent/{id}/releases/{job}/report",post(release_api::report))
@@ -155,11 +154,14 @@ fn agent_routes()->Router<App>{
         .route("/api/v1/agent/{id}/jobs/{job}/result",post(result))
 }
 fn finalize_routes(routes:Router<App>,s:App)->Router{
-    routes.layer(DefaultBodyLimit::max(16*1024*1024)).layer(middleware::from_fn(secure_headers)).with_state(s)
+    routes.route("/healthz",get(||async{Json(json!({"status":"ok","protocol":1,"version":env!("CARGO_PKG_VERSION")}))}))
+        .layer(DefaultBodyLimit::max(16*1024*1024)).layer(middleware::from_fn(secure_headers)).with_state(s)
 }
 fn public_router(s:App)->Router{finalize_routes(agent_routes(),s)}
-fn router(s:App)->Router{
-    let routes=agent_routes()
+fn portal_router(s:App)->Router{finalize_routes(operator_routes(),s)}
+fn router(s:App)->Router{finalize_routes(agent_routes().merge(operator_routes()),s)}
+fn operator_routes()->Router<App>{
+    Router::new()
         .route("/",get(||async{Html(include_str!("../../web/index.html"))}))
         .route("/app.js",get(||async{([(header::CONTENT_TYPE,"application/javascript; charset=utf-8")],include_str!("../../web/app.js"))}))
         .route("/style.css",get(||async{([(header::CONTENT_TYPE,"text/css; charset=utf-8")],include_str!("../../web/style.css"))}))
@@ -176,26 +178,38 @@ fn router(s:App)->Router{
         .route("/api/v1/admin/devices/{id}/releases",post(release_api::approve))
         .route("/api/v1/admin/devices/{id}/releases/{job}/cancel",post(release_api::cancel))
         .route("/api/v1/admin/devices/{id}/patches",post(patch_api::approve_plan))
-        .route("/api/v1/admin/devices/{id}/patches/{job}/cancel",post(patch_api::cancel));
-    finalize_routes(routes,s)
+        .route("/api/v1/admin/devices/{id}/patches/{job}/cancel",post(patch_api::cancel))
 }
-// Direct HTTPS is opt-in. All three parameters must be present; no fallback to
-// plaintext on a public socket. The service manager can supply private files
-// via LoadCredential without changing permissions of another service's key.
-async fn https_listener()->Result<Option<(std::net::TcpListener,axum_server::tls_rustls::RustlsConfig)>,Box<dyn std::error::Error>>{
-    match (std::env::var_os("ISEC_HTTPS_LISTEN"),std::env::var_os("ISEC_TLS_CERT"),std::env::var_os("ISEC_TLS_KEY")) {
-        (None,None,None)=>Ok(None),
-        (Some(addr),Some(cert),Some(key))=>{
-            let addr:SocketAddr=addr.to_str().ok_or("invalid ISEC_HTTPS_LISTEN")?.parse()?;
-            if addr.port()==0{return Err("ISEC_HTTPS_LISTEN requires a fixed port".into())}
+// Both TLS sockets reuse the same configured identity. Any partial or invalid
+// configuration fails closed, before starting any listener.
+type TlsListener=(std::net::TcpListener,axum_server::tls_rustls::RustlsConfig);
+fn bind_tls(name:&str,addr:Option<std::ffi::OsString>,config:&axum_server::tls_rustls::RustlsConfig)->Result<Option<TlsListener>,Box<dyn std::error::Error>>{
+    let Some(addr)=addr else{return Ok(None)};
+    let addr:SocketAddr=addr.to_str().ok_or("invalid TLS listen address")?.parse()?;
+    if addr.port()==0{return Err(format!("{name} requires a fixed port").into())}
+    let listener=std::net::TcpListener::bind(addr).map_err(|e|format!("{name} {addr}: {e}"))?;
+    listener.set_nonblocking(true)?;
+    Ok(Some((listener,config.clone())))
+}
+async fn https_listeners()->Result<(Option<TlsListener>,Option<TlsListener>),Box<dyn std::error::Error>>{
+    let agent=std::env::var_os("ISEC_HTTPS_LISTEN");
+    let portal=std::env::var_os("ISEC_PORTAL_HTTPS_LISTEN");
+    match (std::env::var_os("ISEC_TLS_CERT"),std::env::var_os("ISEC_TLS_KEY")) {
+        (None,None) if agent.is_none()&&portal.is_none()=>Ok((None,None)),
+        (Some(cert),Some(key)) if agent.is_some()||portal.is_some()=>{
             rustls::crypto::ring::default_provider().install_default().map_err(|_|"TLS crypto provider initialization failed")?;
             let config=axum_server::tls_rustls::RustlsConfig::from_pem_file(cert,key).await?;
-            let listener=std::net::TcpListener::bind(addr)?;
-            listener.set_nonblocking(true)?;
-            Ok(Some((listener,config)))
+            Ok((bind_tls("ISEC_HTTPS_LISTEN",agent,&config)?,bind_tls("ISEC_PORTAL_HTTPS_LISTEN",portal,&config)?))
         },
-        _=>Err("configure ISEC_HTTPS_LISTEN, ISEC_TLS_CERT and ISEC_TLS_KEY together".into())
+        _=>Err("configure ISEC_TLS_CERT, ISEC_TLS_KEY and at least one TLS listen address together".into())
     }
+}
+async fn serve_tls(listener:Option<TlsListener>,routes:Router,label:&str)->std::io::Result<()>{
+    let Some((listener,config))=listener else{return Ok(())};
+    let addr=listener.local_addr()?;
+    let https=axum_server::from_tcp_rustls(listener,config)?;
+    println!("ISEC {label} HTTPS on {addr} (TLS only)");
+    https.serve(routes.into_make_service()).await
 }
 fn token_env(name:&str)->Result<[u8;32],String>{let t=std::env::var(name).map_err(|_|format!("{name} required"))?;if t.len()<32||t.len()>512||t.chars().any(|c|c.is_control()||c.is_whitespace()){return Err(format!("{name}: use a random 32+ character token"))}Ok(digest(&t))}
 #[cfg(unix)]fn private_database(path:&str)->Result<(),Box<dyn std::error::Error>>{use std::os::unix::fs::{OpenOptionsExt,MetadataExt};use std::io::ErrorKind;match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path){Ok(_)=>{},Err(e) if e.kind()==ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.into())};let m=std::fs::symlink_metadata(path)?;if !m.is_file()||m.mode()&0o077!=0{return Err("database must be a regular file with permissions 0600 or stricter".into())}Ok(())}
@@ -225,20 +239,14 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),release_dir};
     if enabled{tokio::spawn(vulnerability::maintain(vulnerability_cache,feed_sync));}
     let listener=tokio::net::TcpListener::bind(listen).await?;
-    let tls=https_listener().await?;
+    let (agent_tls,portal_tls)=https_listeners().await?;
     println!("ISEC Update Center http://{listen} (operator loopback only)");
-    if let Some((tls_listener,config))=tls{
-        let addr=tls_listener.local_addr()?;
-        let https=axum_server::from_tcp_rustls(tls_listener,config)?;
-        println!("ISEC agent API HTTPS on {addr} (TLS only; no operator routes)");
-        let local=router(s.clone());let public=public_router(s);
-        tokio::try_join!(
-            async{axum::serve(listener,local).await},
-            https.serve(public.into_make_service())
-        )?;
-    }else{
-        axum::serve(listener,router(s)).await?;
-    }
+    let local=router(s.clone());let agent=public_router(s.clone());let portal=portal_router(s);
+    tokio::try_join!(
+        async{axum::serve(listener,local).await},
+        serve_tls(agent_tls,agent,"agent API; no operator routes"),
+        serve_tls(portal_tls,portal,"operator portal; no agent routes")
+    )?;
     Ok(())
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn expiration_never_retries_running_update(){let c=Connection::open_in_memory().unwrap();initialize(&c).unwrap();c.execute("INSERT INTO devices(id,label,platform,token_hash,created_at) VALUES('d','test','linux',X'00',0)",[]).unwrap();for (id,status) in [("a","running"),("b","leased")]{c.execute("INSERT INTO jobs(id,device_id,kind,status,created_at,expires_at,updated_at,lease_until) VALUES(?1,'d','request_update',?2,0,?3,0,0)",params![id,status,now()+3600]).unwrap();}expire(&c).unwrap();let a:String=c.query_row("SELECT status FROM jobs WHERE id='a'",[],|r|r.get(0)).unwrap();let b:String=c.query_row("SELECT status FROM jobs WHERE id='b'",[],|r|r.get(0)).unwrap();assert_eq!(a,"manual_review");assert_eq!(b,"queued");}}

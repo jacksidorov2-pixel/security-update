@@ -56,7 +56,7 @@ def verify_managed_update(root, ca, http, https, device, tls):
     signing=root/'release-key'
     published=root/'agent-releases'
     subprocess.run(['target/debug/isec-server','release-keygen',str(signing)],check=True)
-    subprocess.run(['target/debug/isec-server','sign-agent-release',str(signing/'private.pkcs8'),candidate,'0.4.3','x86_64',str(published)],check=True)
+    subprocess.run(['target/debug/isec-server','sign-agent-release',str(signing/'private.pkcs8'),candidate,'0.4.4','x86_64',str(published)],check=True)
     manifest=json.loads((published/'current.json').read_text())
     ap='/api/v1/admin/devices/'+device['device_id']
     cfg=root/'root-updater.json'
@@ -78,24 +78,41 @@ def verify_managed_update(root, ca, http, https, device, tls):
                 sudo('chmod',f'{stat.S_IMODE(m.st_mode)&~0o022:o}',directory)
         sudo('install','-d','-o','root','-g','root','-m','755',protected)
         sudo('install','-o','root','-g','root','-m','644',ca,protected/'server-ca.pem')
-        sudo('install','-o','root','-g','root','-m','644',signing/'agent-release.pub',protected/'agent-release.pub')
         sudo('install','-o','root','-g','root','-m','600',cfg,protected/'agent-updater.json')
         sudo('install','-o','root','-g','root','-m','755',old,installed)
         assert subprocess.run([str(installed),'managed-update'],capture_output=True,timeout=10).returncode!=0
-        sudo(installed,'managed-update')  # actual root heartbeat without desktop
+        assert not (protected/'agent-release.pub').exists()
+        # First use cannot invent a key. Then publish it only on the server.
+        signing_path='/api/v1/agent/'+device['device_id']+'/releases/signing-key'
+        tls(signing_path,status=401)
+        tls(signing_path,token=device['token'],status=409)
+        assert sudo(installed,'managed-update',check=False).returncode!=0
+        assert not (protected/'agent-release.pub').exists()
+        server_pub=published/'agent-release.pub'
+        server_pub.write_bytes((signing/'agent-release.pub').read_bytes())
+        assert tls(signing_path,token=device['token'])=={'public_key':manifest['public_key']}
+        sudo(installed,'managed-update')  # auto-pin and actual heartbeat
+        local_pub=protected/'agent-release.pub'
+        assert local_pub.read_bytes()==server_pub.read_bytes()
+        assert local_pub.stat().st_uid==0 and stat.S_IMODE(local_pub.stat().st_mode)==0o644
         assert call(http,ap,ADMIN)['release_catalog']['eligible']
+        # A subsequently changed server key must never replace a pinned key.
+        server_pub.write_text('0'*64+'\n')
+        sudo(installed,'managed-update')
+        assert local_pub.read_text().strip()==manifest['public_key']
+        server_pub.write_bytes((signing/'agent-release.pub').read_bytes())
         job=call(http,ap+'/releases',ADMIN,{'sha256':manifest['sha256']})
         sudo(installed,'managed-update')  # signed payload, atomic install and report
-        assert subprocess.check_output([str(installed),'--version'],text=True).strip()=='0.4.3'
+        assert subprocess.check_output([str(installed),'--version'],text=True).strip()=='0.4.4'
         assert installed.read_bytes()==Path(candidate).read_bytes()
         assert previous.read_bytes()==old.read_bytes()
         rs=call(http,ap,ADMIN)['agent_releases']
         assert next(x for x in rs if x['id']==job['id'])['status']=='installed_pending_restart'
         sudo(installed,'managed-update')  # next timer invocation confirms actual new executable
         detail=call(http,ap,ADMIN)
-        assert detail['release_catalog']['managed_updater']['version']=='0.4.3'
+        assert detail['release_catalog']['managed_updater']['version']=='0.4.4'
         assert next(x for x in detail['agent_releases'] if x['id']==job['id'])['status']=='succeeded'
-        print('PASS: real root-only headless 0.4.2 -> 0.4.3 HTTPS agent replacement, backup and verified next execution',flush=True)
+        print('PASS: real root-only headless 0.4.3 -> 0.4.4 HTTPS auto-pin, immutable trust, agent replacement, backup and verified next execution',flush=True)
     finally:
         sudo('rm','-f',installed,previous,check=False)
         sudo('rm','-rf',protected,check=False)
@@ -120,19 +137,28 @@ with tempfile.TemporaryDirectory() as work:
     local, external = available_port(), available_port()
     while external == local:
         external = available_port()
+    portal_port=available_port()
+    while portal_port in (local,external):
+        portal_port=available_port()
     env = dict(os.environ, ISEC_ADMIN_TOKEN=ADMIN, ISEC_VULN_SYNC='0',
                ISEC_LISTEN=f'127.0.0.1:{local}', ISEC_DB=str(root/'test.db'),
                ISEC_HTTPS_LISTEN=f'127.0.0.1:{external}',
+               ISEC_PORTAL_HTTPS_LISTEN=f'127.0.0.1:{portal_port}',
                ISEC_TLS_CERT=str(cert), ISEC_TLS_KEY=str(key))
     http, https = f'http://127.0.0.1:{local}', f'https://127.0.0.1:{external}'
     context = ssl.create_default_context(cafile=str(ca))
     def tls(path, **kw):
         return call(https, path, context=context, **kw)
+    def portal(path, **kw):
+        return call(f'https://127.0.0.1:{portal_port}',path,context=context,**kw)
     # Partial TLS configuration must not silently expose plaintext on the TLS port.
     partial = dict(env)
     partial.pop('ISEC_TLS_KEY')
     assert subprocess.run(['target/debug/isec-server'], env=partial, timeout=10,
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0
+    for bad_port in (f'127.0.0.1:{external}','127.0.0.1:0'):
+        invalid=dict(env,ISEC_PORTAL_HTTPS_LISTEN=bad_port)
+        assert subprocess.run(['target/debug/isec-server'],env=invalid,timeout=10,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode!=0
     p = subprocess.Popen(['target/debug/isec-server'], env=env, stdout=subprocess.DEVNULL)
     try:
         last_error = None
@@ -147,7 +173,22 @@ with tempfile.TemporaryDirectory() as work:
                 time.sleep(.1)
         else:
             raise AssertionError(f'TLS listener did not start: {last_error}')
-        assert b'0.4.2' in call(http, '/')
+        assert b'0.4.3' in call(http, '/')
+        assert portal('/healthz')['version']=='0.4.3'
+        assert b'0.4.3' in portal('/')
+        assert b'function' in portal('/app.js')
+        assert portal('/style.css')
+        portal('/api/v1/admin/devices',status=401)
+        portal('/api/v1/admin/devices',token='x'*64,status=401)
+        assert portal('/api/v1/admin/devices',token=ADMIN)['devices']==[]
+        portal('/api/v1/enroll',token=ADMIN,body={},status=404)
+        portal('/api/v1/agent/test/status',token=ADMIN,status=404)
+        try:
+            call(f'http://127.0.0.1:{portal_port}', '/')
+        except (BadStatusLine,OSError):
+            pass
+        else:
+            raise AssertionError('operator TLS socket accepted plaintext HTTP')
         for path in ['/', '/app.js', '/style.css', '/api/v1/admin/devices',
                      '/api/v1/admin/enrollment-keys', '/api/v1/admin/audit', '/api/v1/admin/devices/test/patches', '/api/v1/admin/vulnerability-feed', '/api/v1/admin/devices/test/releases']:
             tls(path, token=ADMIN, status=404)
@@ -170,7 +211,7 @@ with tempfile.TemporaryDirectory() as work:
             raise AssertionError('TLS socket accepted plaintext HTTP')
         if os.getuid() != 0:
             kp = '/api/v1/admin/enrollment-keys'
-            bk = call(http, kp, ADMIN, {'label':'TLS pilot','ttl_minutes':60,'max_uses':1})
+            bk = portal(kp, token=ADMIN, body={'label':'TLS pilot','ttl_minutes':60,'max_uses':1})
             keyfile = root/'enrollment.key'
             keyfile.write_text(bk['key'])
             keyfile.chmod(0o600)
@@ -183,12 +224,14 @@ with tempfile.TemporaryDirectory() as work:
             ap = '/api/v1/agent/' + device['device_id']
             assert tls(ap+'/status', token=device['token'])['approval']=='pending'
             assert len(call(http, '/api/v1/admin/devices', ADMIN)['devices'])==1
-            call(http, '/api/v1/admin/devices/'+device['device_id']+'/approve', ADMIN, {})
+            portal('/api/v1/admin/devices/'+device['device_id']+'/approve',token=ADMIN,body={})
+            portal('/api/v1/admin/devices',token=device['token'],status=401)
+            portal(ap+'/releases/signing-key',token=device['token'],status=404)
             assert tls(ap+'/status',token=device['token'])['approval']=='approved'
             tls(ap+'/poll', token=device['token'], body={})
             assert tls(ap+'/patches/pending',token=device['token']) is None
             verify_managed_update(root,ca,http,https,device,tls)
-        print('PASS: native HTTPS, strict certificate validation, no plaintext, isolated admin routes, TLS agent registration')
+        print('PASS: separate native HTTPS operator and agent listeners, strict authentication, no plaintext, isolated routes, TLS agent registration')
     finally:
         p.terminate()
         p.wait(timeout=10)

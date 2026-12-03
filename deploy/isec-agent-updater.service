@@ -3,7 +3,6 @@ Description=ISEC signed agent binary updater
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=/etc/isec-update/agent-updater.json
-ConditionPathExists=/etc/isec-update/agent-release.pub
 
 [Service]
 Type=oneshot
@@ -16,7 +15,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/usr/local/bin
+ReadWritePaths=/usr/local/bin /etc/isec-update
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

@@ -64,8 +64,32 @@ impl Agent{
         }
         m.verify_binary(pin,&bytes)?;Ok(bytes)
     }
+    /// Bootstrap once from the authenticated, certificate-validated server
+    /// configured by the administrator. Existing trust anchors are immutable:
+    /// malformed, unsafe or changed pins require administrator intervention.
+    async fn acquire_pin(&self)->Result<String,Error>{
+        let path=Path::new(release::TRUST_PATH);
+        match std::fs::symlink_metadata(path){
+            Ok(_)=>return release::pinned_key(),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.into())
+        }
+        let parent=path.parent().ok_or("trust directory unavailable")?;
+        release::trusted_path(parent,false)?;
+        let key:Value=self.call::<Value,Value>(Method::GET,"/releases/signing-key",None).await
+            .map_err(|e|format!("Cannot obtain initial agent signing key over HTTPS: {e}"))?;
+        let key=key.get("public_key").and_then(Value::as_str).filter(|k|release::valid_public_key(k)).ok_or("invalid published signing key")?;
+        let mut f=tempfile::NamedTempFile::new_in(parent)?;
+        writeln!(f,"{key}")?;
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;f.as_file().set_permissions(std::fs::Permissions::from_mode(0o644))?;}
+        f.as_file().sync_all()?;
+        f.persist_noclobber(path).map_err(|e|e.error)?;
+        std::fs::File::open(parent)?.sync_all()?;
+        println!("Initial agent signing key pinned from trusted HTTPS server");
+        release::pinned_key()
+    }
     async fn managed_release(&self)->Result<(),Error>{
-        let pin=release::pinned_key()?;
+        let pin=self.acquire_pin().await?;
         // A poll is a heartbeat from the actual executable, independent of
         // the employee desktop/session. It also confirms a previous install.
         let pending:Option<Assignment>=self.call(Method::POST,"/releases/managed-poll",Some(&json!({
