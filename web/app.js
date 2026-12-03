@@ -46,7 +46,7 @@ async function loadView(background=false){
   }catch(err){if(err.name==='AbortError'||e!==epoch||generation!==viewGeneration)return;viewLoading=false;viewError=err.message;renderDetail()}
   finally{if(viewRequest===controller)viewRequest=null}
 }
-async function refresh(){if(!token||busy)return;busy=true;const e=epoch;try{const data=await api('/devices');if(e!==epoch)return;devices=data.devices;renderMetrics(data.pending_jobs,data.vulnerability_summary);renderDevices();$('connection').className='pill ok';$('connection').textContent='● Сервер доступен';clearError();if(mainSection==='cve')void refreshCves(true);else if(mainSection==='updates')void refreshUpdateCatalog(true);else if(selected)void loadView(true)}catch(err){if(e===epoch){$('connection').className='pill bad';$('connection').textContent='Ошибка связи';error(err)}}finally{busy=false}}
+async function refresh(){if(!token||busy)return;busy=true;const e=epoch;try{const data=await api('/devices');if(e!==epoch)return;devices=data.devices;renderMetrics(data.pending_jobs,data.vulnerability_summary);renderDevices();$('connection').className='pill ok';$('connection').textContent='● Сервер доступен';clearError();if(mainSection==='cve')void refreshCves(true);else if(mainSection==='updates')void refreshUpdateCatalog(true);else if(mainSection==='agents')void refreshAgents(true);else if(selected)void loadView(true)}catch(err){if(e===epoch){$('connection').className='pill bad';$('connection').textContent='Ошибка связи';error(err)}}finally{busy=false}}
 async function select(id,reset=true){stopView();selected=id;if(reset)tab='inventory';renderedView=null;detail=null;renderDevices();await loadView()}
 function switchTab(id){tab=id;void loadView()}
 async function createJob(kind){if(!selected)return;try{await api('/devices/'+selected+'/jobs','POST',{kind});await refresh()}catch(e){error(e)}}
@@ -117,6 +117,7 @@ function drawAgentReleases(c,d,inv){
   c.append(el('p','muted','Тихое обновление только самого агента. Установка ОС и приложений по-прежнему требует согласия сотрудника.'));
   if(worker){
     c.append(row('Системный модуль обновления',worker.online?'На связи · '+time(worker.last_seen):'Последняя связь: '+time(worker.last_seen),worker.version));
+    c.append(row('Supervisor','Состояние конфигурации по сообщению системного модуля',supervisorLabel(worker.supervisor)));
     c.append(row('Доверенный ключ подписи','Отпечаток публичного ключа',worker.public_key.slice(0,16)+'…'));
   }else c.append(el('p','warning','Требуется агент 0.4.3 и системный модуль. Публичный ключ будет получен по HTTPS автоматически.'));
   if(cat&&!cat.bootstrap_ready)c.append(el('p','warning','Публичный ключ подписи ещё не опубликован на сервере. Новые устройства не смогут закрепить его автоматически.'));
@@ -129,13 +130,14 @@ function drawAgentReleases(c,d,inv){
       try{await api('/devices/'+d.id+'/releases','POST',{sha256:m.sha256});await refresh()}catch(e){error(e)}
     },'primary');
     b.disabled=!cat.eligible||d.revoked||d.approval!=='approved';
-    c.append(b);if(!cat.eligible)c.append(el('p','muted','Системный модуль не настроен, давно не выходил на связь, либо версия, архитектура или ключ не подходят.'));
+    c.append(b);if(!cat.eligible)c.append(el('p','muted',agentReasonLabels[cat.reason]||'Системный модуль не готов к обновлению.'));
   }else c.append(el('p','muted','На сервере ещё не опубликован подписанный релиз агента.'));
   title(c,'История назначений агента');
   for(const r of detail.agent_releases||[]){
     const body=add(el('div'),el('b','','Версия '+r.manifest.version),el('small','',time(r.created_at)),el('small','',r.message||'Ожидает системного модуля'));
     const side=add(el('div'),pill(r.status==='succeeded'?'Новая версия подтверждена':labels[r.status]||r.status,r.status==='succeeded'?'ok':r.status==='failed'?'bad':'warning'));
     if(['queued','manual_review','installed_pending_restart'].includes(r.status))side.append(button('Закрыть',async()=>{if(confirm(r.status==='installed_pending_restart'?'Закрыть неподтверждённое назначение? Это не откатывает бинарник на ПК. Сначала проверьте или восстановите агент.':'Отозвать задание обновления агента?'))try{await api('/devices/'+d.id+'/releases/'+r.id+'/cancel','POST');await refresh()}catch(e){error(e)}}));
+    if(['failed','expired','cancelled'].includes(r.status)&&cat?.eligible&&cat?.manifest?.version===r.manifest.version&&!d.revoked)side.append(button('Повторить',()=>assignAgents([d.id],cat.manifest,'Повторить назначение текущей подписанной версии?')));
     c.append(add(el('div','list-row'),body,side));
   }
 }
@@ -153,6 +155,11 @@ function drawPatches(c,d,patches){
     if(p.report)body.append(el('small','','Код: '+(p.report.exit_code??'не запускалось')+' · перезагрузка: '+(p.report.reboot_required===true?'да':p.report.reboot_required===false?'нет':'не определено')));
     const side=add(el('div'),pill(labels[p.status]||p.status,p.status==='succeeded'?'ok':p.status==='failed'?'bad':'warning'));
     if(['awaiting_user','awaiting_operator'].includes(p.status)||p.status==='manual_review'&&p.message.startsWith('Lease expired'))side.append(button('Закрыть',async()=>{if(confirm('Отозвать задание?'))try{await api('/devices/'+d.id+'/patches/'+p.id+'/cancel','POST');await refresh()}catch(e){error(e)}}));
+    if(['failed','manual_review','reboot_required','succeeded'].includes(p.status)){
+      side.append(button('Проверить заново',async()=>{if(confirm('Запросить свежую инвентаризацию? Старый план установки не будет запущен повторно.'))await createJob('scan')}));
+      side.append(button('Оставшиеся CVE',()=>switchTab('vulnerabilities')));
+      if(['failed','manual_review'].includes(p.status))side.append(button('Актуальные обновления',()=>switchTab('updates')));
+    }
     list.append(add(block,body,side))
   }
   if(!patches.length)list.append(el('p','empty','Одобренных установок нет.'));c.append(list)
@@ -167,7 +174,7 @@ if(tab==='inventory'||tab==='updates'){if(!inv){c.append(el('div','empty','Аг�
 if(tab==='jobs'){drawPatches(c,d,detail.patches||[]);title(c,'Очередь и история сканирований');const list=el('div','detail-list');for(const j of detail.jobs){const item=el('div','list-row');const body=add(el('div'),el('b','',j.kind==='scan'?'Сканирование':'Запрос обновления'),el('small','',time(j.created_at)),el('small','',j.message||'—'),el('small','',j.exit_code==null?'':`Код: ${j.exit_code}`));const side=add(el('div'),pill(labels[j.status]||j.status,j.status==='succeeded'?'ok':j.status==='failed'?'bad':'warning'));if(['queued','leased','awaiting_user'].includes(j.status)||(j.status==='manual_review'&&j.message.startsWith('Lease expired'))){side.append(button('Закрыть',async()=>{if(confirm('Закрыть это задание?'))try{await api(`/devices/${d.id}/jobs/${j.id}/cancel`,'POST');await refresh()}catch(e){error(e)}}))}add(item,body,side);list.append(item)}if(!detail.jobs.length)list.append(el('p','empty','Заданий нет.'));c.append(list)}
 if(tab==='changes'){title(c,'Изменения установленных версий');c.append(el('p','muted','Сравнение подтверждённых снимков; актуальная оценка CVE — на отдельной вкладке.'));for(const h of detail.changes){const block=el('div','detail-list');block.append(row(time(h.ts),'Количество изменений',h.details.total));for(const item of h.details.items){block.append(row(item.name,item.source,`${(item.before||[]).join(', ')||'—'} → ${(item.after||[]).join(', ')||'—'}`))}if(h.details.total>h.details.items.length)block.append(el('p','muted','Список сокращён.'));c.append(block)}if(!detail.changes.length)c.append(el('p','empty','Нет подтверждённых изменений.'))}}
 $('login-form').addEventListener('submit',async e=>{e.preventDefault();token=$('token').value;try{const data=await api('/devices');epoch++;devices=data.devices;$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;$('token').value='';$('login-error').textContent='';renderMetrics(data.pending_jobs,data.vulnerability_summary);renderDevices();$('connection').className='pill ok';$('connection').textContent='● Сервер доступен'}catch(err){token='';$('login-error').textContent=err.message}});
-$('logout').addEventListener('click',()=>{epoch++;stopView();stopCves();resetUpdates();cveSelected=null;cveOffset=0;$('cve-rows').replaceChildren();$('cve-detail').replaceChildren(el('div','empty','Выберите CVE'));setSection('ws',false);viewCache.clear();renderedView=null;token='';checkedUpdates.clear();devices=[];selected=null;detail=null;$('dashboard').hidden=true;$('login').hidden=false;$('logout').hidden=true;$('connection').className='pill';$('connection').textContent='Не подключено';$('config-output').value='';$('device-rows').replaceChildren();$('detail').replaceChildren(el('div','empty','Выберите устройство'));for(const d of document.querySelectorAll('dialog[open]'))d.close()});$('refresh').addEventListener('click',refresh);for(const id of ['filter','platform-filter','status-filter'])$(id).addEventListener('input',renderDevices);
+$('logout').addEventListener('click',()=>{epoch++;stopView();stopCves();resetUpdates();resetAgents();cveSelected=null;cveOffset=0;$('cve-rows').replaceChildren();$('cve-detail').replaceChildren(el('div','empty','Выберите CVE'));setSection('ws',false);viewCache.clear();renderedView=null;token='';checkedUpdates.clear();devices=[];selected=null;detail=null;$('dashboard').hidden=true;$('login').hidden=false;$('logout').hidden=true;$('connection').className='pill';$('connection').textContent='Не подключено';$('config-output').value='';$('device-rows').replaceChildren();$('detail').replaceChildren(el('div','empty','Выберите устройство'));for(const d of document.querySelectorAll('dialog[open]'))d.close()});$('refresh').addEventListener('click',refresh);for(const id of ['filter','platform-filter','status-filter'])$(id).addEventListener('input',renderDevices);
 function defaultAgentOrigin(){const u=new URL(location.href);u.protocol='https:';u.port='8443';return u.origin}
 function agentOrigin(raw){const u=new URL(raw);if(u.protocol!=='https:'||u.username||u.password||u.pathname!=='/'||u.search||u.hash||!/^https:\/\/[a-zA-Z0-9.:[\]-]+$/.test(u.origin))throw Error('Введите HTTPS-адрес API без пути');return u.origin}
 function refreshInstallCommand(){const output=$('install-command');try{const url=agentOrigin($('install-server').value),key=$('key-output').value;if(!/^[a-f0-9]{64}$/.test(key))throw Error('Неверный ключ регистрации');output.value="curl -q --proto '=https' --tlsv1.2 -fsS '"+url+"/install.sh' | sudo bash -s -- '"+url+"' '"+key+"'";$('copy-install').disabled=false}catch{output.value='';$('copy-install').disabled=true}}
@@ -192,11 +199,11 @@ function riskLabel(r){if(r?.total!=null)return String(r.total)+(r.status==='stal
 function stopCves(){cveRequest?.abort();cveDetailRequest?.abort();cveRequest=null;cveDetailRequest=null;clearTimeout(cveTimer)}
 function setSection(section,load=true){
   mainSection=section;
-  for(const [key,tabId,viewId] of [['ws','ws-tab','workstations-view'],['cve','cve-tab','vulnerabilities-view'],['updates','updates-tab','updates-view']]){
+  for(const [key,tabId,viewId] of [['ws','ws-tab','workstations-view'],['cve','cve-tab','vulnerabilities-view'],['updates','updates-tab','updates-view'],['agents','agents-tab','agents-view']]){
     $(tabId).classList.toggle('active',section===key);$(viewId).hidden=section!==key;
   }
-  if(section!=='ws')stopView();if(section!=='cve')stopCves();if(section!=='updates')stopUpdates();
-  if(load){if(section==='cve')void refreshCves();else if(section==='updates')void refreshUpdateCatalog();else if(selected)void loadView()}
+  if(section!=='ws')stopView();if(section!=='cve')stopCves();if(section!=='updates')stopUpdates();if(section!=='agents')stopAgents();
+  if(load){if(section==='cve')void refreshCves();else if(section==='updates')void refreshUpdateCatalog();else if(section==='agents')void refreshAgents();else if(selected)void loadView()}
 }
 function priorityPill(priority){return pill(priority||'unknown',priority==='critical'||priority==='high'?'bad':'warning')}
 async function refreshCves(background=false){if(!token||mainSection!=='cve'||(background&&cveRequest))return;cveRequest?.abort();const req=new AbortController();cveRequest=req;const e=epoch;try{const q=new URLSearchParams({q:$('cve-search').value,priority:$('cve-priority').value,offset:cveOffset,limit:100});const a=await api('/vulnerabilities?'+q,'GET',undefined,req.signal);if(req!==cveRequest||e!==epoch)return;cveTotal=a.total;if(cveOffset>=a.total&&cveOffset>0){cveOffset=Math.max(0,Math.floor((a.total-1)/100)*100);cveRequest=null;void refreshCves();return}$('cve-count').textContent=`CVE: ${a.unique_cves} · затронуто станций: ${a.affected} · оценено: ${a.evaluated} из ${a.devices}`+(a.indexing?' · в обработке: '+a.indexing:'')+(a.stale?' · устаревшие данные: '+a.stale:'');const rows=$('cve-rows');rows.replaceChildren();for(const x of a.items){const tr=el('tr',x.cve===cveSelected?'selected':'');tr.tabIndex=0;tr.addEventListener('click',()=>showCve(x.cve));tr.addEventListener('keydown',ev=>{if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();showCve(x.cve)}});add(tr,el('td','device-name',x.cve),add(el('td'),priorityPill(x.priority)),el('td','num',x.device_count),el('td','num',x.fixable_devices),el('td','num',x.update_count));rows.append(tr)}$('cve-empty').hidden=a.items.length>0;$('cve-page').textContent=a.total?`${cveOffset+1}–${Math.min(cveOffset+100,a.total)} из ${a.total}`:'0';$('cve-prev').disabled=cveOffset===0;$('cve-next').disabled=cveOffset+100>=a.total;$('approve-all-cves').disabled=!a.unique_cves;if(!background&&cveSelected)void showCve(cveSelected)}catch(err){if(err.name!=='AbortError'&&e===epoch)error(err)}finally{if(cveRequest===req)cveRequest=null}}
@@ -262,4 +269,75 @@ $('update-prev').addEventListener('click',()=>{updateOffset=Math.max(0,updateOff
 $('update-next').addEventListener('click',()=>{updateOffset+=100;void refreshUpdateCatalog()});
 $('approve-update-fleet').addEventListener('click',()=>bulkApprove('/updates/approve-all','Одобрить все доступные поддерживаемые обновления на всех станциях?'));
 $('approve-update-os').addEventListener('click',()=>{const os=$('update-os').value;if(os)void bulkApprove('/updates/approve-os','Одобрить все доступные обновления для '+osLabel(os)+'?',{os})});
+const agentReasonLabels={device_not_approved_linux:'Отозвано / не одобрено / не Linux',updater_missing:'Нет системного модуля',heartbeat_stale:'Связь с модулем устарела',already_current:'Уже актуальная версия',incompatible:'Несовместимая архитектура, версия или ключ',release_active:'Есть активное / неподтверждённое назначение',patch_active:'Сначала завершите задание обновления ПО',not_published:'Релиз не опубликован'};
+function supervisorLabel(v){return ({configured:'Настроен',legacy:'Старая схема',unknown:'Не определён'})[v]||'Нет данных (старый агент)'}
+let agentFleet=null,agentSelection=new Set(),agentRequest=null,agentBusy=false;
+function stopAgents(){agentRequest?.abort();agentRequest=null}
+function resetAgents(){stopAgents();agentFleet=null;agentSelection.clear();$('agents-rows').replaceChildren();$('agent-release-info').replaceChildren();$('agents-search').value='';$('agents-filter').value='';$('agents-count').textContent='Загрузка…';$('agents-approve').disabled=true}
+function filteredAgents(){
+  const q=$('agents-search').value.trim().toLowerCase(),f=$('agents-filter').value;
+  return (agentFleet?.devices||[]).filter(d=>{
+    const w=d.managed_updater,active=['queued','running','installed_pending_restart','manual_review'].includes(d.latest_release?.status);
+    if(q&&![d.label,d.os_version,d.agent_version,w?.version].some(v=>String(v||'').toLowerCase().includes(q)))return false;
+    return !f||(f==='eligible'?d.eligible:f==='active'?active:f==='attention'?(!d.revoked&&d.approval==='approved'&&(!w?.online||w?.supervisor!=='configured'||['failed','manual_review','expired'].includes(d.latest_release?.status)||d.reboot_required)):f==='online'?w?.online:f==='current'?d.reason==='already_current':true);
+  })
+}
+function updateAgentSelection(){
+  $('agents-selected').textContent='Выбрано: '+agentSelection.size+'. Для пилота выберите небольшую группу, проверьте результат, затем остальные.';
+  $('agents-approve').disabled=!agentSelection.size||!agentFleet?.manifest||agentBusy;
+  $('agents-clear').disabled=!agentSelection.size;$('agents-select').disabled=!filteredAgents().some(d=>d.eligible);
+}
+function openAgentDevice(d,section){
+  setSection('ws',false);selected=d.id;tab=section;stopView();renderedView=null;detail=null;renderDevices();void loadView();
+}
+function renderAgents(){
+  const a=agentFleet;if(!a)return;
+  const valid=new Set(a.devices.filter(d=>d.eligible).map(d=>d.id));for(const id of agentSelection)if(!valid.has(id))agentSelection.delete(id);
+  const filtered=filteredAgents(),rows=$('agents-rows');rows.replaceChildren();
+  $('agents-count').textContent='Станций: '+a.devices.length+' · доступно к обновлению: '+valid.size+' · системных модулей на связи: '+a.devices.filter(d=>d.managed_updater?.online).length+' · показано: '+filtered.length;
+  const info=$('agent-release-info');info.replaceChildren();
+  if(a.manifest){const m=a.manifest;info.append(add(el('div','card-head'),el('h3','','Подписанный релиз '+m.version),pill(m.platform+' · '+m.arch,'ok')),el('p','muted','SHA-256: '+m.sha256));}
+  else info.append(el('p','warning','Подписанный релиз агента не опубликован.'));
+  if(!a.bootstrap_ready)info.append(el('p','warning','Публичный ключ для первоначального доверия не опубликован.'));
+  for(const d of filtered){
+    const w=d.managed_updater,r=d.latest_release,e=d.last_error;
+    const tr=el('tr'),check=el('input');check.type='checkbox';check.className='check';check.disabled=!d.eligible||agentBusy;check.checked=agentSelection.has(d.id);check.setAttribute('aria-label','Выбрать '+d.label);check.addEventListener('change',()=>{if(check.checked)agentSelection.add(d.id);else agentSelection.delete(d.id);updateAgentSelection()});
+    const name=add(el('td'),el('b','device-name',d.label),el('small','device-sub',d.os_version||d.platform),button('Карточка',()=>openAgentDevice(d,'agent')));
+    const user=add(el('td'),el('b','',d.agent_version||'—'),el('small','device-sub','Снимок: '+time(d.inventory_at)));
+    const system=add(el('td'),w?pill(w.online?'● На связи':'○ Не в сети',w.online?'ok':'warning'):pill('Нет модуля','warning'),el('small','device-sub',w?(w.version+' · '+time(w.last_seen)):'—'));
+    const sup=add(el('td'),pill(supervisorLabel(w?.supervisor),w?.supervisor==='configured'?'ok':'warning'));
+    const history=el('td');
+    if(r){history.append(pill(r.status==='succeeded'?'Подтверждён':labels[r.status]||r.status,r.status==='succeeded'?'ok':r.status==='failed'?'bad':'warning'),el('small','device-sub',r.version+' · '+time(r.updated_at)),el('small','device-sub',r.message||''));if(['queued','manual_review','installed_pending_restart'].includes(r.status))history.append(button('Закрыть',async()=>{if(confirm('Закрыть назначение '+d.label+'? Это не откатывает бинарник. Убедитесь, что установка не выполняется.'))try{await api('/devices/'+d.id+'/releases/'+r.id+'/cancel','POST');await refreshAgents()}catch(err){error(err)}}));}
+    else history.append(el('small','muted','Назначений нет'));
+    const diag=add(el('td'),pill(d.eligible?'Можно обновить':agentReasonLabels[d.reason]||'Недоступно',d.eligible?'ok':'warning'));
+    if(w&&d.agent_version&&w.version!==d.agent_version)diag.append(el('small','warning','Версии различаются; проверьте следующий снимок'));
+    if(d.reboot_required===true)diag.append(el('small','warning','Требуется перезагрузка'));
+    if(e){diag.append(el('small','device-sub','Последняя ошибка (история) · '+time(e.updated_at)),el('small','device-sub',e.message||labels[e.status]),button('Детали',()=>openAgentDevice(d,e.kind==='agent'?'agent':'jobs')))}
+    add(tr,add(el('td'),check),name,user,system,sup,history,diag);rows.append(tr);
+  }
+  $('agents-empty').hidden=filtered.length!==0;updateAgentSelection();
+}
+async function refreshAgents(background=false){
+  if(!token||mainSection!=='agents'||(background&&agentRequest))return;
+  agentRequest?.abort();const req=new AbortController();agentRequest=req;const e=epoch;
+  try{const a=await api('/agents','GET',undefined,req.signal);if(req!==agentRequest||e!==epoch)return;
+    if(agentFleet?.manifest?.sha256!==a.manifest?.sha256)agentSelection.clear();agentFleet=a;renderAgents();
+  }catch(err){if(err.name!=='AbortError'&&e===epoch){$('agents-count').textContent=err.message;error(err)}}finally{if(agentRequest===req)agentRequest=null}
+}
+async function assignAgents(ids,m,prompt){
+  if(agentBusy||!ids.length||!m||!confirm(prompt+' Версия '+m.version+'; станций: '+ids.length+'. Обновление самого агента выполняется без действий сотрудника.'))return;
+  agentBusy=true;const e=epoch;updateAgentSelection();
+  try{const a=await api('/agents/releases','POST',{sha256:m.sha256,device_ids:ids});if(e!==epoch)return;
+    for(const id of ids)agentSelection.delete(id);
+    const root=$('bulk-result');root.replaceChildren(el('p','muted','Версия '+a.version+' · назначено: '+a.created+' · пропущено: '+a.skipped));
+    for(const d of a.devices)root.append(row(d.label,agentReasonLabels[d.result.reason]||'',d.result.status==='queued'?'Назначено':'Пропущено'));
+    $('bulk-dialog').showModal();await refresh();await refreshAgents();
+  }catch(err){if(e===epoch)error(err)}finally{agentBusy=false;updateAgentSelection()}
+}
+$('agents-tab').addEventListener('click',()=>setSection('agents'));
+$('refresh-agents').addEventListener('click',()=>refreshAgents());
+for(const id of ['agents-search','agents-filter'])$(id).addEventListener('input',renderAgents);
+$('agents-select').addEventListener('click',()=>{for(const d of filteredAgents())if(d.eligible)agentSelection.add(d.id);renderAgents()});
+$('agents-clear').addEventListener('click',()=>{agentSelection.clear();renderAgents()});
+$('agents-approve').addEventListener('click',()=>assignAgents([...agentSelection],agentFleet?.manifest,'Назначить обновление выбранным агентам?'));
 setInterval(refresh,20000);

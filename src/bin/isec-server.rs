@@ -186,6 +186,8 @@ fn operator_routes()->Router<App>{
         .route("/api/v1/admin/devices/{id}/jobs/{job}/cancel",post(cancel_job))
         .route("/api/v1/admin/audit",get(audit_log))
         .route("/api/v1/admin/vulnerability-feed",get(feed_status).post(feed_refresh))
+        .route("/api/v1/admin/agents",get(release_api::fleet))
+        .route("/api/v1/admin/agents/releases",post(release_api::approve_bulk))
         .route("/api/v1/admin/devices/{id}/releases",post(release_api::approve))
         .route("/api/v1/admin/devices/{id}/releases/{job}/cancel",post(release_api::cancel))
         .route("/api/v1/admin/devices/{id}/patches",post(patch_api::approve_plan))

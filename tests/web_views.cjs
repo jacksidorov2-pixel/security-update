@@ -20,3 +20,26 @@ vm.runInContext(`(async()=>{
  calls[3].resolve({assessment:{status:'ok',items:[]}});await Promise.resolve();await Promise.resolve();assert.equal(detail.assessment.status,'ok');
  console.log('PASS: immediate device header, scoped tab requests, stale response cancellation, cached switching');
 })()`,ctx).catch(e=>{console.error(e);process.exitCode=1});
+
+// Agent fleet filters and request lifecycle: selections must not follow a new
+// signed manifest and stale replies must not overwrite the visible fleet.
+const fleetCode=src.slice(src.indexOf('const agentReasonLabels='),src.indexOf('async function assignAgents('));
+const fleetCtx=vm.createContext({AbortController,assert,console});
+vm.runInContext(`
+let token='admin',epoch=1,mainSection='agents';const calls=[];
+const controls={'agents-search':{value:''},'agents-filter':{value:''}};
+const $=id=>controls[id];function api(path,method,body,signal){return new Promise(resolve=>calls.push({path,signal,resolve}))}
+function error(e){throw e}
+${fleetCode}
+renderAgents=()=>{};
+(async()=>{
+ const a={id:'a',label:'alpha',eligible:true,managed_updater:{version:'0.4.11',online:true,supervisor:'configured'}};
+ const b={id:'b',label:'beta',eligible:false,reason:'already_current',managed_updater:{version:'0.4.12',online:true,supervisor:'configured'}};
+ const first=refreshAgents();calls[0].resolve({manifest:{sha256:'old'},devices:[a,b]});await first;
+ assert.equal(filteredAgents().length,2);controls['agents-filter'].value='eligible';assert.equal(filteredAgents()[0].id,'a');
+ controls['agents-search'].value='beta';assert.equal(filteredAgents().length,0);controls['agents-search'].value='';
+ agentSelection.add('a');const second=refreshAgents();const third=refreshAgents();assert.equal(calls[1].signal.aborted,true);
+ calls[2].resolve({manifest:{sha256:'new'},devices:[a,b]});await third;assert.equal(agentSelection.size,0);
+ calls[1].resolve({manifest:{sha256:'old'},devices:[]});await second;assert.equal(agentFleet.manifest.sha256,'new');
+ console.log('PASS: agent fleet filtering, manifest-bound selection and stale response cancellation');
+})()`,fleetCtx).catch(e=>{console.error(e);process.exitCode=1});

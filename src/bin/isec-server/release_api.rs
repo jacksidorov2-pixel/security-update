@@ -4,13 +4,13 @@ const ACTIVE:&str="('queued','running','installed_pending_restart')";
 const QUEUE_TTL:i64=7*86400;
 #[derive(Clone,Deserialize,serde::Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ManagedHeartbeat{version:String,arch:String,public_key:String,#[serde(default,skip_serializing_if="Option::is_none")] rollback:Option<String>}
+pub(super) struct ManagedHeartbeat{version:String,arch:String,public_key:String,#[serde(default,skip_serializing_if="Option::is_none")] rollback:Option<String>,#[serde(default,skip_serializing_if="Option::is_none")] supervisor:Option<String>}
 impl ManagedHeartbeat{
-    fn valid(&self)->bool{release::version(&self.version).is_some_and(|v|v>=(0,4,2))&&matches!(self.arch.as_str(),"x86_64"|"aarch64")&&release::valid_public_key(&self.public_key)&&self.rollback.as_ref().is_none_or(|v|valid_text(v,160))}
+    fn valid(&self)->bool{release::version(&self.version).is_some_and(|v|v>=(0,4,2))&&matches!(self.arch.as_str(),"x86_64"|"aarch64")&&release::valid_public_key(&self.public_key)&&self.rollback.as_ref().is_none_or(|v|valid_text(v,160))&&self.supervisor.as_deref().is_none_or(|v|matches!(v,"configured"|"legacy"|"unknown"))}
     fn eligible(&self,m:&Manifest)->bool{m.compatible(Platform::Linux,&self.arch,&self.version)&&self.public_key==m.public_key}
 }
 fn managed(c:&Connection,id:&str)->Result<Option<(ManagedHeartbeat,i64)>,ApiError>{
-    Ok(c.query_row("SELECT version,arch,public_key,last_seen FROM managed_updaters WHERE device_id=?1",[id],|r|Ok((ManagedHeartbeat{version:r.get(0)?,arch:r.get(1)?,public_key:r.get(2)?,rollback:None},r.get(3)?))).optional()?)
+    Ok(c.query_row("SELECT version,arch,public_key,last_seen,supervisor FROM managed_updaters WHERE device_id=?1",[id],|r|Ok((ManagedHeartbeat{version:r.get(0)?,arch:r.get(1)?,public_key:r.get(2)?,rollback:None,supervisor:r.get(4)?},r.get(3)?))).optional()?)
 }
 
 pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
@@ -20,7 +20,12 @@ pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
         nonce TEXT,lease_until INTEGER,message TEXT NOT NULL DEFAULT ''
     );CREATE INDEX IF NOT EXISTS agent_releases_device ON agent_releases(device_id,status);
     CREATE TABLE IF NOT EXISTS managed_updaters(device_id TEXT PRIMARY KEY REFERENCES devices(id),version TEXT NOT NULL,arch TEXT NOT NULL,public_key TEXT NOT NULL,last_seen INTEGER NOT NULL);
-    UPDATE agent_releases SET status='cancelled',message='Legacy interactive release; approve again for managed updater' WHERE status='awaiting_user';")
+    CREATE INDEX IF NOT EXISTS release_recent ON agent_releases(device_id,created_at DESC);
+    UPDATE agent_releases SET status='cancelled',message='Legacy interactive release; approve again for managed updater' WHERE status='awaiting_user';")?;
+    let mut q=c.prepare("PRAGMA table_info(managed_updaters)")?;
+    let cols=q.query_map([],|r|r.get::<_,String>(1))?.collect::<Result<Vec<_>,_>>()?;drop(q);
+    if !cols.iter().any(|v|v=="supervisor"){c.execute("ALTER TABLE managed_updaters ADD COLUMN supervisor TEXT",[])?;}
+    Ok(())
 }
 pub(super) fn expire(c:&Connection)->Result<(),ApiError>{
     c.execute("UPDATE agent_releases SET status='expired',message='Managed release assignment expired',updated_at=?1 WHERE status='queued' AND created_at<?2",params![now(),now()-QUEUE_TTL])?;
@@ -58,30 +63,92 @@ pub(super) async fn signing_key(State(s):State<App>,h:HeaderMap,Path(id):Path<St
 }
 pub(super) fn catalog(s:&App,c:&Connection,id:&str)->Result<Value,ApiError>{
     let managed=managed(c,id)?;
-    let worker=managed.as_ref().map(|(h,t)|json!({"version":h.version,"arch":h.arch,"public_key":h.public_key,"last_seen":t,"online":now().saturating_sub(*t)<=180}));
+    let worker=managed.as_ref().map(|(h,t)|json!({"version":h.version,"arch":h.arch,"public_key":h.public_key,"supervisor":h.supervisor,"last_seen":t,"online":now().saturating_sub(*t)<=180}));
     let bootstrap_ready=published_key(s).is_ok();
     let Ok(m)=release::current(&s.release_dir)else{return Ok(json!({"status":"not_published","managed_updater":worker,"bootstrap_ready":bootstrap_ready}))};
-    let eligible=managed.is_some_and(|(h,t)|h.eligible(&m)&&now().saturating_sub(t)<=QUEUE_TTL);
-    Ok(json!({"status":"published","manifest":m,"eligible":eligible,"managed_updater":worker,"bootstrap_ready":bootstrap_ready}))
+    let reason=approval_block(c,id,&m)?;
+    Ok(json!({"status":"published","manifest":m,"eligible":reason.is_none(),"reason":reason,"managed_updater":worker,"bootstrap_ready":bootstrap_ready}))
 }
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct Approve{sha256:String}
-pub(super) async fn approve(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(r):Json<Approve>)->Api{
-    admin(&s,&h)?;
-    let m=release::current(&s.release_dir).map_err(|_|conflict("no signed agent release published"))?;
-    if m.sha256!=r.sha256{return Err(conflict("published release changed"))}
-    release::binary(&s.release_dir,&m).map_err(|_|conflict("published binary missing or corrupt"))?;
-    let mut c=db(&s)?;let tx=c.transaction()?;super::expire(&tx)?;
-    let platform:Option<String>=tx.query_row("SELECT platform FROM devices WHERE id=?1 AND revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved'",[&id],|r|r.get(0)).optional()?;
-    if platform.as_deref()!=Some("linux"){return Err(conflict("managed updater requires an approved Linux device"))}
-    let (h,ts)=managed(&tx,&id)?.ok_or_else(||conflict("install the managed agent updater first"))?;
-    if now().saturating_sub(ts)>QUEUE_TTL{return Err(conflict("managed updater heartbeat too old"))}
-    if !h.eligible(&m){return Err(conflict("agent version, architecture or pinned release key incompatible"))}
-    if active(&tx,&id)?{return Err(conflict("another agent release assignment active"))}
-    let patches:i64=tx.query_row("SELECT count(*) FROM patch_assignments WHERE device_id=?1 AND (status IN ('awaiting_user','awaiting_operator','running') OR (status='manual_review' AND message LIKE 'Lease expired%'))",[&id],|r|r.get(0))?;
-    if patches>0{return Err(conflict("close active package update before upgrading agent"))}
+/// Shared gate for both individual and fleet assignments, inside a transaction.
+/// A signed current manifest and binary are verified before entering the DB.
+fn approval_block(c:&Connection,id:&str,m:&Manifest)->Result<Option<&'static str>,ApiError>{
+    let platform:Option<String>=c.query_row("SELECT platform FROM devices WHERE id=?1 AND revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved'",[id],|r|r.get(0)).optional()?;
+    if platform.as_deref()!=Some("linux"){return Ok(Some("device_not_approved_linux"))}
+    let Some((h,ts))=managed(c,id)? else{return Ok(Some("updater_missing"))};
+    if now().saturating_sub(ts)>QUEUE_TTL{return Ok(Some("heartbeat_stale"))}
+    if h.arch!=m.arch||h.public_key!=m.public_key||m.platform!=Platform::Linux{return Ok(Some("incompatible"))}
+    if release::version(&h.version).zip(release::version(&m.version)).is_some_and(|(a,b)|a>=b){return Ok(Some("already_current"))}
+    if !h.eligible(m){return Ok(Some("incompatible"))}
+    let active:i64=c.query_row(&format!("SELECT count(*) FROM agent_releases WHERE device_id=?1 AND (status IN {ACTIVE} OR status='manual_review')"),[id],|r|r.get(0))?;
+    if active>0{return Ok(Some("release_active"))}
+    let patches:i64=c.query_row("SELECT count(*) FROM patch_assignments WHERE device_id=?1 AND (status IN ('awaiting_user','awaiting_operator','running') OR (status='manual_review' AND message LIKE 'Lease expired%'))",[id],|r|r.get(0))?;
+    if patches>0{return Ok(Some("patch_active"))}
+    Ok(None)
+}
+fn reason_text(code:&str)->&'static str{match code{
+    "device_not_approved_linux"=>"managed updater requires an approved Linux device",
+    "updater_missing"=>"install the managed agent updater first",
+    "heartbeat_stale"=>"managed updater heartbeat too old",
+    "already_current"=>"agent is already at or above the published version",
+    "incompatible"=>"agent version, architecture or pinned release key incompatible",
+    "release_active"=>"another agent release assignment active",
+    "patch_active"=>"close active package update before upgrading agent",
+    _=>"agent release not eligible"
+}}
+async fn checked_manifest(s:&App,sha:&str)->Result<Manifest,ApiError>{
+    let dir=s.release_dir.clone();let sha=sha.to_owned();
+    tokio::task::spawn_blocking(move||{
+        let m=release::current(&dir).map_err(|_|conflict("no signed agent release published"))?;
+        if m.sha256!=sha{return Err(conflict("published release changed"))}
+        release::binary(&dir,&m).map_err(|_|conflict("published binary missing or corrupt"))?;
+        Ok(m)
+    }).await.map_err(|_|bad("release verification failed"))?
+}
+fn enqueue(c:&Connection,id:&str,m:&Manifest)->Result<String,ApiError>{
     let job=Uuid::new_v4().to_string();let t=now();
-    tx.execute("INSERT INTO agent_releases(id,device_id,manifest,status,created_at,updated_at,next_reminder) VALUES(?1,?2,?3,'queued',?4,?4,?4)",params![job,id,serde_json::to_string(&m).map_err(|_|bad("release serialization"))?,t])?;
-    audit(&tx,"admin","release.approve",&id,&m.version)?;tx.commit()?;Ok(Json(json!({"id":job,"status":"queued"})))
+    c.execute("INSERT INTO agent_releases(id,device_id,manifest,status,created_at,updated_at,next_reminder) VALUES(?1,?2,?3,'queued',?4,?4,?4)",params![job,id,serde_json::to_string(m).map_err(|_|bad("release serialization"))?,t])?;
+    audit(c,"admin","release.approve",id,&m.version)?;Ok(job)
+}
+pub(super) async fn approve(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(r):Json<Approve>)->Api{
+    admin(&s,&h)?;let m=checked_manifest(&s,&r.sha256).await?;
+    let mut c=db(&s)?;let tx=c.transaction()?;super::expire(&tx)?;
+    if let Some(reason)=approval_block(&tx,&id,&m)?{return Err(conflict(reason_text(reason)))}
+    let job=enqueue(&tx,&id,&m)?;tx.commit()?;Ok(Json(json!({"id":job,"status":"queued"})))
+}
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct BulkApprove{sha256:String,device_ids:Vec<String>}
+pub(super) async fn approve_bulk(State(s):State<App>,h:HeaderMap,Json(r):Json<BulkApprove>)->Api{
+    admin(&s,&h)?;
+    if r.device_ids.is_empty()||r.device_ids.len()>5000||r.device_ids.iter().any(|id|Uuid::parse_str(id).is_err()){return Err(bad("select between 1 and 5000 valid device IDs"))}
+    let m=checked_manifest(&s,&r.sha256).await?;
+    let ids:BTreeSet<_>=r.device_ids.into_iter().collect();let mut c=db(&s)?;let tx=c.transaction()?;super::expire(&tx)?;
+    let mut results=Vec::new();let mut created=0;
+    for id in ids{
+        let label=tx.query_row("SELECT label FROM devices WHERE id=?1",[&id],|r|r.get::<_,String>(0)).optional()?.unwrap_or_else(||id.clone());
+        let result=if let Some(reason)=approval_block(&tx,&id,&m)?{json!({"status":"skipped","reason":reason})}else{
+            let job=enqueue(&tx,&id,&m)?;created+=1;json!({"status":"queued","id":job})
+        };
+        results.push(json!({"device_id":id,"label":label,"result":result}));
+    }
+    tx.commit()?;Ok(Json(json!({"version":m.version,"created":created,"skipped":results.len()-created,"devices":results})))
+}
+/// Fleet view deliberately excludes package lists and tokens. Last inventory
+/// is distinct from the root module heartbeat (which also updates last_seen).
+pub(super) async fn fleet(State(s):State<App>,h:HeaderMap)->Api{
+    admin(&s,&h)?;
+    let m=release::current(&s.release_dir).ok();
+    let c=db(&s)?;super::expire(&c)?;
+    let mut q=c.prepare("SELECT id,label,platform,revoked,COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved'),inventory_at,json_extract(inventory_json,'$.agent_version'),json_extract(inventory_json,'$.os_version'),json_extract(inventory_json,'$.reboot_required') FROM devices ORDER BY revoked,label,id")?;
+    let mut rows=q.query([])?;let mut devices=Vec::new();
+    while let Some(r)=rows.next()?{
+        let id:String=r.get(0)?;let revoked=r.get::<_,i64>(3)?!=0;
+        let worker=managed(&c,&id)?.map(|(h,t)|json!({"version":h.version,"arch":h.arch,"supervisor":h.supervisor,"last_seen":t,"online":!revoked&&now().saturating_sub(t)<=180}));
+        let last_release=c.query_row("SELECT id,json_extract(manifest,'$.version'),status,message,updated_at FROM agent_releases WHERE device_id=?1 ORDER BY created_at DESC,rowid DESC LIMIT 1",[&id],|r|Ok(json!({"id":r.get::<_,String>(0)?,"version":r.get::<_,String>(1)?,"status":r.get::<_,String>(2)?,"message":r.get::<_,String>(3)?,"updated_at":r.get::<_,i64>(4)?}))).optional()?;
+        let last_error=c.query_row("SELECT kind,status,message,updated_at FROM (SELECT 'agent' kind,status,message,updated_at FROM agent_releases WHERE device_id=?1 AND status IN ('failed','manual_review','expired') UNION ALL SELECT 'packages',status,message,updated_at FROM patch_assignments WHERE device_id=?1 AND status IN ('failed','manual_review') UNION ALL SELECT 'scan',status,message,updated_at FROM jobs WHERE device_id=?1 AND status IN ('failed','manual_review','expired')) ORDER BY updated_at DESC LIMIT 1",[&id],|r|Ok(json!({"kind":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,"message":r.get::<_,String>(2)?,"updated_at":r.get::<_,i64>(3)?}))).optional()?;
+        let block=match m.as_ref(){Some(m)=>approval_block(&c,&id,m)?,None=>Some("not_published")};
+        devices.push(json!({"id":id,"label":r.get::<_,String>(1)?,"platform":r.get::<_,String>(2)?,"revoked":revoked,"approval":r.get::<_,String>(4)?,"inventory_at":r.get::<_,Option<i64>>(5)?,"agent_version":r.get::<_,Option<String>>(6)?,"os_version":r.get::<_,Option<String>>(7)?,"reboot_required":r.get::<_,Option<i64>>(8)?.map(|v|v!=0),"managed_updater":worker,"latest_release":last_release,"last_error":last_error,"eligible":block.is_none(),"reason":block}));
+    }
+    Ok(Json(json!({"manifest":m,"bootstrap_ready":published_key(&s).is_ok(),"devices":devices})))
 }
 pub(super) async fn cancel(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>)->Api{
     admin(&s,&h)?;let mut c=db(&s)?;let tx=c.transaction()?;expire(&tx)?;
@@ -97,7 +164,7 @@ pub(super) async fn managed_poll(State(s):State<App>,h:HeaderMap,Path(id):Path<S
     let mut c=db(&s)?;let tx=c.transaction()?;
     if device_auth(&tx,&id,&h)?!="linux"{return Err(bad("managed updater requires Linux"))}
     expire(&tx)?;
-    tx.execute("INSERT INTO managed_updaters(device_id,version,arch,public_key,last_seen) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(device_id) DO UPDATE SET version=excluded.version,arch=excluded.arch,public_key=excluded.public_key,last_seen=excluded.last_seen",params![id,r.version,r.arch,r.public_key,now()])?;
+    tx.execute("INSERT INTO managed_updaters(device_id,version,arch,public_key,last_seen,supervisor) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(device_id) DO UPDATE SET version=excluded.version,arch=excluded.arch,public_key=excluded.public_key,last_seen=excluded.last_seen,supervisor=excluded.supervisor",params![id,r.version,r.arch,r.public_key,now(),r.supervisor])?;
     tx.execute("UPDATE devices SET last_seen=?2 WHERE id=?1",params![id,now()])?;
     observe_version(&tx,&id,&r.version,Platform::Linux,&r.arch,Some(&r.public_key),"Confirmed by new managed updater heartbeat")?;
     let pending_restart:Vec<(String,String)>={let mut q=tx.prepare("SELECT id,manifest FROM agent_releases WHERE device_id=?1 AND (status='installed_pending_restart' OR (status='running' AND ?2))")?;

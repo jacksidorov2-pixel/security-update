@@ -2,3 +2,5 @@
 
 input.check{width:auto;display:inline;margin-right:8px}
 .primary-tabs{margin:18px 0 12px}.primary-tabs button{font-size:1.04rem;padding:13px 20px}.fleet-actions{margin:12px 0 18px}.registry-scope{margin:12px 20px}.cve-device{border:1px solid var(--border);border-radius:11px;padding:12px;margin:12px 0}.cve-device .card-head{padding:0;border:0}.cve-device h3{margin:0}.num small{display:block;font-size:.72rem;white-space:nowrap}.metrics{grid-template-columns:repeat(auto-fit,minmax(155px,1fr))}#bulk-dialog{width:min(720px,94vw)}#bulk-result{max-height:70vh;overflow:auto}#cve-detail .actions{margin:12px 0}
+
+.agent-table td{vertical-align:top;min-width:100px;white-space:normal;overflow-wrap:anywhere}.agent-table td:first-child{min-width:44px}.agent-table td:nth-child(2){min-width:180px}.agent-table td:nth-child(6),.agent-table td:nth-child(7){min-width:200px}.agent-table .device-sub,.agent-table small{display:block;margin-top:5px}.agent-table button{margin-top:7px}.agent-release-summary{margin-bottom:14px;overflow-wrap:anywhere}.agent-release-summary h3{margin:0}.agent-table input.check{width:auto}

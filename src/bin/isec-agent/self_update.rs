@@ -132,6 +132,17 @@ fn install_signed(path:&Path,m:&Manifest,pin:&str,bytes:&[u8],current:&str)->Res
     std::fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
+fn supervisor_status(path:&Path)->&'static str{
+    if release::trusted_path(Path::new(LEGACY_UNIT),true).is_err(){return "unknown"}
+    let Ok(raw)=release::read_bounded(Path::new(LEGACY_UNIT),64*1024)else{return "unknown"};
+    let Ok(unit)=std::str::from_utf8(&raw)else{return "unknown"};
+    let trusted=release::trusted_path(Path::new(SUPERVISOR),true).is_ok();
+    let direct=unit.lines().any(|l|l.trim()=="ExecStart=/usr/local/bin/isec-agent-supervisor");
+    let legacy=unit.lines().any(|l|l.trim()=="ExecStart=/usr/local/bin/isec-agent managed-update");
+    if trusted&&(direct||legacy&&path==Path::new(PAYLOAD)){return "configured"}
+    if legacy&&path==Path::new(release::AGENT_PATH){return "legacy"}
+    "unknown"
+}
 impl Agent{
     async fn download_release(&self,claim:&Claim,pin:&str)->Result<Vec<u8>,Error>{
         let m=&claim.manifest;m.verify(pin)?;
@@ -172,7 +183,7 @@ impl Agent{
         let pin=self.acquire_pin().await?;
         // A poll is a heartbeat from the actual executable, independent of
         // the employee desktop/session. It also confirms a previous install.
-        let mut heartbeat=json!({"version":isec_update_center::AGENT_VERSION,"arch":std::env::consts::ARCH,"public_key":pin});
+        let mut heartbeat=json!({"version":isec_update_center::AGENT_VERSION,"arch":std::env::consts::ARCH,"public_key":pin,"supervisor":supervisor_status(path)});
         if let Ok(reason)=std::env::var("ISEC_ROLLBACK_REASON"){heartbeat["rollback"]=json!(reason);}
         let pending:Option<Assignment>=self.call(Method::POST,"/releases/managed-poll",Some(&heartbeat)).await?;
         let Some(a)=pending else{return Ok(())};

@@ -272,7 +272,7 @@ with tempfile.TemporaryDirectory() as work:
         # One employee consent; expanded dependencies are audited under the
         # same running lease, never need an operator action.
         reg,path,inv,target=fixtures[0]
-        inv=dict(inv,agent_version='0.4.11');call(path+'/inventory',reg['token'],inv)
+        inv=dict(inv,agent_version='0.4.12');call(path+'/inventory',reg['token'],inv)
         pp=ap+'/'+reg['device_id']+'/patches'
         original={'updates':[{'name':'git:amd64','installed':'1.0','target':'2.0'}]}
         expanded={'updates':original['updates']+[
@@ -316,12 +316,12 @@ with tempfile.TemporaryDirectory() as work:
         kdir=Path(work)/'signing';release_dir=Path(work)/'agent-releases';payload=Path(work)/'fixture-agent'
         subprocess.run(['strip','-o',str(payload),'target/debug/isec-agent'],check=True)
         subprocess.run(['target/debug/isec-server','release-keygen',str(kdir)],check=True,timeout=10)
-        for wrong,v,arch in [(payload,'0.4.12','x86_64'),(payload,'0.4.11','aarch64'),(Path('target/debug/isec-server'),'0.4.11','x86_64')]:
+        for wrong,v,arch in [(payload,'0.4.13','x86_64'),(payload,'0.4.12','aarch64'),(Path('target/debug/isec-server'),'0.4.12','x86_64')]:
             wrong_dir=Path(work)/'wrong-release'
             result=subprocess.run(['target/debug/isec-server','sign-agent-release',str(kdir/'private.pkcs8'),str(wrong),v,arch,str(wrong_dir)],capture_output=True,timeout=20)
             assert result.returncode!=0 and not wrong_dir.exists(),result.stderr
 
-        subprocess.run(['target/debug/isec-server','sign-agent-release',str(kdir/'private.pkcs8'),str(payload),'0.4.11','x86_64',str(release_dir)],check=True,timeout=10,stdout=subprocess.DEVNULL)
+        subprocess.run(['target/debug/isec-server','sign-agent-release',str(kdir/'private.pkcs8'),str(payload),'0.4.12','x86_64',str(release_dir)],check=True,timeout=10,stdout=subprocess.DEVNULL)
         m=json.loads((release_dir/'current.json').read_text())
         rp=ap+'/'+id+'/releases'
         call(rp,ADMIN,{'sha256':m['sha256']},status=409)
@@ -339,6 +339,47 @@ with tempfile.TemporaryDirectory() as work:
         assert call(ap+'/'+id,ADMIN)['release_catalog']['eligible']
         call(rp,key,{'sha256':m['sha256']},status=401)
         call(rp,ADMIN,{'sha256':'0'*64},status=409)
+        fleet_path='/api/v1/admin/agents';bulk_path=fleet_path+'/releases'
+        call(fleet_path,key,status=401)
+        call(bulk_path,key,{'sha256':m['sha256'],'device_ids':[id]},status=401)
+        call(bulk_path,ADMIN,{'sha256':m['sha256'],'device_ids':[]},status=400)
+        call(bulk_path,ADMIN,{'sha256':'0'*64,'device_ids':[id]},status=409)
+        # Multiple explicitly selected stations, incompatible and missing modules,
+        # duplicate IDs, current version, patch conflict, old heartbeats.
+        canary=call(ap,ADMIN,{'label':'CANARY','platform':'linux'})
+        canary_id=canary['device_id'];canary_mp='/api/v1/agent/'+canary_id+'/releases/managed-poll'
+        assert call(canary_mp,canary['token'],dict(hb,supervisor='configured')) is None
+        call(canary_mp,canary['token'],dict(hb,supervisor='invalid'),status=400)
+        skip=call(ap,ADMIN,{'label':'NO-MODULE','platform':'linux'})
+        drows={d['id']:d for d in call(fleet_path,ADMIN)['devices']}
+        assert drows[id]['eligible'] and drows[id]['managed_updater']['supervisor'] is None
+        assert drows[canary_id]['managed_updater']['supervisor']=='configured'
+        assert drows[skip['device_id']]['reason']=='updater_missing'
+        assert drows[b['device_id']]['reason']=='device_not_approved_linux'
+        assert drows[id]['agent_version']=='0.4.1' and drows[id]['managed_updater']['version']=='0.4.8'
+        assert 'packages' not in drows[id] and 'token' not in drows[id]
+        bulk=call(bulk_path,ADMIN,{'sha256':m['sha256'],'device_ids':[id,id,canary_id,skip['device_id'],b['device_id']]})
+        assert bulk['created']==2 and bulk['skipped']==2,bulk
+        assigned={d['device_id']:d['result'] for d in bulk['devices']}
+        assert assigned[skip['device_id']]['reason']=='updater_missing'
+        assert call(bulk_path,ADMIN,{'sha256':m['sha256'],'device_ids':[id,canary_id]})['created']==0
+        assert next(d for d in call(fleet_path,ADMIN)['devices'] if d['id']==id)['reason']=='release_active'
+        for did in [id,canary_id]:call(ap+'/'+did+'/releases/'+assigned[did]['id']+'/cancel',ADMIN,{})
+        # A package assignment reserves the station until the operator closes it.
+        blocked_patch=str(uuid.uuid4());t=int(time.time())
+        with sqlite3.connect(Path(work)/'test.db') as db:
+            db.execute("INSERT INTO patch_assignments(id,device_id,plan,status,created_at,updated_at,next_reminder) VALUES(?,?,?,'awaiting_user',?,?,?)",(blocked_patch,canary_id,json.dumps({'updates':[]}),t,t,t))
+        assert call(bulk_path,ADMIN,{'sha256':m['sha256'],'device_ids':[canary_id]})['devices'][0]['result']['reason']=='patch_active'
+        call(ap+'/'+canary_id+'/patches/'+blocked_patch+'/cancel',ADMIN,{})
+        assert call(canary_mp,canary['token'],dict(hb,version=m['version'],supervisor='configured')) is None
+        assert next(d for d in call(fleet_path,ADMIN)['devices'] if d['id']==canary_id)['reason']=='already_current'
+        # Old heartbeat and incompatible key cannot be bypassed by bulk assignment.
+        with sqlite3.connect(Path(work)/'test.db') as db:
+            db.execute("UPDATE managed_updaters SET last_seen=0 WHERE device_id=?",(canary_id,))
+        assert call(bulk_path,ADMIN,{'sha256':m['sha256'],'device_ids':[canary_id]})['devices'][0]['result']['reason']=='heartbeat_stale'
+        assert call(canary_mp,canary['token'],dict(hb,public_key='0'*64)) is None
+        assert call(bulk_path,ADMIN,{'sha256':m['sha256'],'device_ids':[canary_id]})['devices'][0]['result']['reason']=='incompatible'
+        print('PASS: fleet diagnostics, canary/mass approval, shared compatibility gate, deduplication and authorization',flush=True)
         cancelled=call(rp,ADMIN,{'sha256':m['sha256']})
         assert cancelled['status']=='queued'
         call(rp+'/'+cancelled['id']+'/cancel',ADMIN,{})
@@ -360,15 +401,17 @@ with tempfile.TemporaryDirectory() as work:
         assert call(mp,key,hb) is None
         failed=call(ap+'/'+id,ADMIN)['agent_releases'][0]
         assert failed['status']=='failed' and 'actual managed updater 0.4.8' in failed['message']
+        frow=next(d for d in call(fleet_path,ADMIN)['devices'] if d['id']==id)
+        assert frow['latest_release']['status']=='failed' and frow['last_error']['kind']=='agent' and 'actual managed updater' in frow['last_error']['message']
         # A recovered updater may retry the correct release; do not unlock an unrelated active job.
         rj=call(rp,ADMIN,{'sha256':m['sha256']})['id'];rpath=agent+'/releases/'+rj
         assert call(mp,key,hb)['manifest']==m
         rl=call(rpath+'/claim',key,{'sha256':m['sha256']})
         assert call(rpath+'/report',key,dict(rr,nonce=rl['nonce']))['status']=='installed_pending_restart'
-        assert call(mp,key,dict(hb,version='0.4.11')) is None # no employee session needed
+        assert call(mp,key,dict(hb,version='0.4.12')) is None # no employee session needed
         detail=call(ap+'/'+id,ADMIN)
         assert detail['agent_releases'][0]['status']=='succeeded'
-        assert detail['release_catalog']['managed_updater']['version']=='0.4.11'
+        assert detail['release_catalog']['managed_updater']['version']=='0.4.12'
         assert detail['device']['agent_version']=='0.4.1' # desktop inventory is independent
         call(rp,ADMIN,{'sha256':m['sha256']},status=409) # no same-version reinstall/downgrade
         assert len(call('/api/v1/admin/audit',ADMIN)['events'])>=5
