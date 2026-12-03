@@ -27,7 +27,9 @@ pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):P
     admin(&s,&h)?;
     if section=="vulnerabilities"{
         let raw={let c=db(&s)?;inventory_raw(&c,&id)?};
-        return Ok(Json(json!({"assessment":assess(&s,raw).await,"feed_sync":s.feed_sync.status()})))
+        let mut assessment=assess(&s,raw).await;let path=s.risk.path.clone();
+        let assessment=tokio::task::spawn_blocking(move||{risk::enrich_assessment(&path,&mut assessment);assessment}).await.map_err(|_|bad("risk enrichment unavailable"))?;
+        return Ok(Json(json!({"assessment":assessment,"feed_sync":s.feed_sync.status()})))
     }
     if matches!(section.as_str(),"inventory"|"updates"){
         let raw={let c=db(&s)?;inventory_raw(&c,&id)?};

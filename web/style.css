@@ -6,3 +6,11 @@ input.check{width:auto;display:inline;margin-right:8px}
 .agent-table td{vertical-align:top;min-width:100px;white-space:normal;overflow-wrap:anywhere}.agent-table td:first-child{min-width:44px}.agent-table td:nth-child(2){min-width:180px}.agent-table td:nth-child(6),.agent-table td:nth-child(7){min-width:200px}.agent-table .device-sub,.agent-table small{display:block;margin-top:5px}.agent-table button{margin-top:7px}.agent-release-summary{margin-bottom:14px;overflow-wrap:anywhere}.agent-release-summary h3{margin:0}.agent-table input.check{width:auto}
 
 .policy-workspace{grid-template-columns:minmax(260px,1fr) minmax(0,2fr)}.policy-group{border:1px solid var(--border,#323949);padding:14px;border-radius:12px;margin-bottom:12px}.policy-group .card-head{padding:0;gap:8px;align-items:center;flex-wrap:wrap}.policy-group .card-head button{white-space:normal;overflow-wrap:anywhere;max-width:100%}.policy-check{display:flex;align-items:center;gap:9px;white-space:normal}.policy-check input{width:auto;flex-shrink:0}.policy-rule{display:grid;grid-template-columns:minmax(80px,1fr) 1.5fr 1fr;gap:10px;align-items:center;padding:8px 0}.policy-rule label{margin:0}.policy-rule input[type=number]{min-width:60px}.policy-patterns{overflow-wrap:anywhere}.policy-member-list{max-height:300px;overflow:auto;padding:8px}.policy-member-list label{margin:8px 0}.policy-rule .pill{justify-self:start}@media(max-width:850px){.policy-workspace{grid-template-columns:1fr}}
+.risk-feeds{display:flex;flex-direction:column;align-items:flex-start;gap:.65rem;margin-bottom:1rem}
+.risk-feeds .actions{flex-wrap:wrap}
+.risk-filters{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem;padding-top:0}
+.risk-filters label{display:flex;align-items:center;gap:.4rem;font-size:.8rem;color:var(--muted)}
+.risk-filters input[type=number]{width:5.7rem;min-width:0}
+.risk-filters input[type=checkbox]{width:auto;margin:0}
+.risk-table table{min-width:770px}
+.risk-vector{overflow-wrap:anywhere}

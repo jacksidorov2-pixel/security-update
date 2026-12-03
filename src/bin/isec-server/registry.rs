@@ -91,25 +91,46 @@ pub(super) fn decorate(s:&App,rows:&mut[Value])->Value{
 #[derive(Default)]struct Summary{priority:String,devices:usize,fixable:usize,updates:usize}
 fn rank(s:&str)->usize{match s{"critical"=>4,"high"=>3,"medium"=>2,"low"=>1,_=>0}}
 fn strongest(items:&[Value])->String{items.iter().filter_map(|x|x["priority"].as_str()).max_by_key(|s|rank(s)).unwrap_or("unknown").to_owned()}
-#[derive(Deserialize)]pub(super) struct Filter{#[serde(default)]q:String,#[serde(default)]priority:String,#[serde(default)]offset:usize,#[serde(default="page_size")]limit:usize}
+#[derive(Deserialize)]pub(super) struct Filter{#[serde(default)]q:String,#[serde(default)]priority:String,#[serde(default)]risk:String,#[serde(default)]kev:bool,min_cvss:Option<f64>,min_epss:Option<f64>,#[serde(default)]sort:String,#[serde(default)]offset:usize,#[serde(default="page_size")]limit:usize}
 fn page_size()->usize{100}
 fn current(s:&App)->Result<(Snapshot,Option<FeedStamp>,Vec<DeviceMeta>),ApiError>{let devices={let c=db(s)?;active_devices(&c)?};Ok((snapshot(s),stamp(s),devices))}
 pub(super) async fn list(State(s):State<App>,h:HeaderMap,Query(f):Query<Filter>)->Api{
-    admin(&s,&h)?;let (snap,feed,devices)=current(&s)?;let mut map=BTreeMap::<String,Summary>::new();let(mut evaluated,mut affected,mut indexing,mut stale)=(0,0,0,0);
+    admin(&s,&h)?;
+    if !matches!(f.risk.as_str(),""|"p1"|"p2"|"p3"|"p4"|"unknown")||!matches!(f.sort.as_str(),""|"risk"|"devices"|"cvss"|"epss")||f.min_cvss.is_some_and(|x|!x.is_finite()||!(0.0..=10.0).contains(&x))||f.min_epss.is_some_and(|x|!x.is_finite()||!(0.0..=1.0).contains(&x)){return Err(bad("invalid risk filters"))}
+    Ok(Json(tokio::task::spawn_blocking(move||list_impl(&s,f)).await.map_err(|_|bad("CVE list unavailable"))??))
+}
+fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
+    let (snap,feed,devices)=current(s)?;let mut map=BTreeMap::<String,Summary>::new();let(mut evaluated,mut affected,mut indexing,mut stale)=(0,0,0,0);
     for m in &devices{let Some(e)=matching(&snap,m,&feed)else{if m.inventory_at.is_some(){indexing+=1}continue};if !assessed(e){continue}evaluated+=1;if e.status=="stale"{stale+=1}if !e.findings.is_empty(){affected+=1}
         for (cve,items) in &e.findings{let x=map.entry(cve.clone()).or_default();let p=strongest(items);if rank(&p)>=rank(&x.priority){x.priority=p}x.devices+=1;
             if let Some(v)=e.fixes.get(cve).filter(|v|!v.is_empty()){x.fixable+=1;x.updates+=v.len();}
         }
     }
-    let all=map.len();let q=f.q.to_ascii_lowercase();let mut rows:Vec<_>=map.into_iter().filter(|(id,x)|id.to_ascii_lowercase().contains(&q)&&(f.priority.is_empty()||x.priority==f.priority)).collect();
-    rows.sort_by(|(ai,a),(bi,b)|rank(&b.priority).cmp(&rank(&a.priority)).then(b.devices.cmp(&a.devices)).then(ai.cmp(bi)));
-    let total=rows.len();let rows:Vec<_>=rows.into_iter().skip(f.offset).take(f.limit.clamp(1,200)).map(|(cve,x)|json!({"cve":cve,"priority":x.priority,"device_count":x.devices,"fixable_devices":x.fixable,"update_count":x.updates})).collect();
-    Ok(Json(json!({"items":rows,"total":total,"unique_cves":all,"devices":devices.len(),"evaluated":evaluated,"affected":affected,"indexing":indexing,"stale":stale,"indexed_at":snap.built_at,"scope":"Ubuntu standard APT exact source versions"})))
+    let all=map.len();let q=f.q.to_ascii_lowercase();
+    let ids=map.keys().cloned().collect();let infos=risk::lookup(&s.risk.path,&ids);
+    let mut urgent=0;let mut kev_count=0;let mut cvss_scored=0;let mut epss_scored=0;
+    let score=|r:&Value,k:&str|r[k]["score"].as_f64().unwrap_or(-1.0);
+    let mut rows:Vec<_>=map.into_iter().filter_map(|(id,x)|{
+        let r=risk::describe(infos.get(&id),&x.priority);
+        if r["priority"]=="p1"{urgent+=1}if r["kev"]==true{kev_count+=1}if !r["cvss"].is_null(){cvss_scored+=1}if !r["epss"].is_null(){epss_scored+=1}
+        (id.to_ascii_lowercase().contains(&q)&&(f.priority.is_empty()||x.priority==f.priority)&&(f.risk.is_empty()||r["priority"]==f.risk.as_str())&&(!f.kev||r["kev"]==true)&&f.min_cvss.is_none_or(|v|score(&r,"cvss")>=v)&&f.min_epss.is_none_or(|v|r["epss_status"]=="fresh"&&score(&r,"epss")>=v)).then_some((id,x,r))
+    }).collect();
+    rows.sort_by(|(ai,a,ar),(bi,b,br)|{
+        let rr=risk::priority_rank(br["priority"].as_str().unwrap_or("")).cmp(&risk::priority_rank(ar["priority"].as_str().unwrap_or("")));
+        let primary=match f.sort.as_str(){"devices"=>b.devices.cmp(&a.devices),"cvss"=>score(br,"cvss").total_cmp(&score(ar,"cvss")),"epss"=>score(br,"epss").total_cmp(&score(ar,"epss")),_=>rr};
+        primary.then(rr).then(b.devices.cmp(&a.devices)).then(rank(&b.priority).cmp(&rank(&a.priority))).then(ai.cmp(bi))
+    });
+    let total=rows.len();let rows:Vec<_>=rows.into_iter().skip(f.offset).take(f.limit.clamp(1,200)).map(|(cve,x,r)|json!({"cve":cve,"priority":x.priority,"device_count":x.devices,"fixable_devices":x.fixable,"update_count":x.updates,"risk":r})).collect();
+    Ok(json!({"items":rows,"total":total,"unique_cves":all,"devices":devices.len(),"evaluated":evaluated,"affected":affected,"indexing":indexing,"stale":stale,"indexed_at":snap.built_at,"risk_summary":{"urgent":urgent,"kev":kev_count,"cvss_scored":cvss_scored,"epss_scored":epss_scored},"scope":"Ubuntu standard APT exact source versions"}))
 }
+
 pub(super) async fn detail(State(s):State<App>,h:HeaderMap,Path(cve):Path<String>)->Api{
     admin(&s,&h)?;let(snap,feed,devices)=current(&s)?;let mut rows=Vec::new();let mut fixable=0;let mut priority=String::new();
     for m in &devices{let Some(e)=matching(&snap,m,&feed)else{continue};let Some(items)=e.findings.get(&cve)else{continue};let p=strongest(items);if rank(&p)>=rank(&priority){priority=p}let fixes=e.fixes.get(&cve).cloned().unwrap_or_default();if !fixes.is_empty(){fixable+=1}rows.push(json!({"device_id":m.id,"label":m.label,"os":e.os,"status":e.status,"findings":items,"updates":fixes,"inventory_at":m.inventory_at}));}
-    if rows.is_empty(){return Err(missing())}Ok(Json(json!({"cve":cve,"priority":priority,"device_count":rows.len(),"fixable_devices":fixable,"devices":rows})))
+    if rows.is_empty(){return Err(missing())}
+    let path=s.risk.path.clone();let id=cve.clone();let vendor=priority.clone();
+    let r=tokio::task::spawn_blocking(move||{let infos=risk::lookup(&path,&BTreeSet::from([id.clone()]));risk::describe(infos.get(&id),&vendor)}).await.map_err(|_|bad("risk enrichment unavailable"))?;
+    Ok(Json(json!({"cve":cve,"priority":priority,"device_count":rows.len(),"fixable_devices":fixable,"devices":rows,"risk":r})))
 }
 fn outcome(s:&App,m:&DeviceMeta,plan:Option<Plan>,revision:Option<i64>)->Value{
     let v=patch_api::approve_target(s,&m.id,plan,revision,true).unwrap_or_else(|e|json!({"status":"skipped","reason":e.1}));json!({"device_id":m.id,"label":m.label,"result":v})

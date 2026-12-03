@@ -1,0 +1,300 @@
+//! Public exploit/severity enrichment. The separate local database has no
+//! asset data. Never use these scores to declare a package vulnerable or
+//! automatically approve an update; the vendor-specific index owns that.
+use super::*;
+use flate2::read::GzDecoder;
+use serde::Serialize;
+use std::{io::{Read,BufRead,BufReader,Write},path::{Path as FsPath,PathBuf},time::Duration,sync::atomic::{AtomicBool,Ordering}};
+const KEV_URL:&str="https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
+const KEV_MIRROR:&str="https://raw.githubusercontent.com/cisagov/kev-data/develop/known_exploited_vulnerabilities.json";
+const EPSS_URL:&str="https://epss.empiricalsecurity.com/epss_scores-current.csv.gz";
+const NVD_BASE:&str="https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-";
+const DAY:i64=86400;
+const MAX_NVD:u64=1024*1024*1024;
+type ErrBox=Box<dyn std::error::Error+Send+Sync>;
+type R<T>=Result<T,ErrBox>;
+
+pub(super) fn cache_path(db:&FsPath)->PathBuf{let mut p=db.as_os_str().to_os_string();p.push(".risk.sqlite");PathBuf::from(p)}
+fn open(path:&FsPath)->R<Connection>{
+    let c=Connection::open(path)?;
+    c.busy_timeout(Duration::from_secs(10))?;
+    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+    CREATE TABLE IF NOT EXISTS risk_meta(source TEXT PRIMARY KEY,checked_at INTEGER NOT NULL,source_date TEXT,records INTEGER NOT NULL,digest TEXT);
+    CREATE TABLE IF NOT EXISTS kev(cve TEXT PRIMARY KEY,date_added TEXT NOT NULL,due_date TEXT NOT NULL,ransomware TEXT,triage TEXT);
+    CREATE TABLE IF NOT EXISTS epss(cve TEXT PRIMARY KEY,score REAL NOT NULL,percentile REAL NOT NULL);
+    CREATE TABLE IF NOT EXISTS nvd(cve TEXT PRIMARY KEY,year INTEGER NOT NULL,score REAL,version TEXT,vector TEXT,source TEXT,metric_type TEXT,modified TEXT NOT NULL,status TEXT NOT NULL,seen_at INTEGER NOT NULL);")?;
+    Ok(c)
+}
+fn read(path:&FsPath)->R<Connection>{
+    let c=Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;c.busy_timeout(Duration::from_secs(3))?;Ok(c)
+}
+#[derive(Clone,Debug,Serialize)]struct Meta{checked_at:i64,source_date:Option<String>,records:i64,digest:Option<String>}
+fn metas(c:&Connection)->R<BTreeMap<String,Meta>>{
+    let mut q=c.prepare("SELECT source,checked_at,source_date,records,digest FROM risk_meta")?;
+    let rows=q.query_map([],|r|Ok((r.get(0)?,Meta{checked_at:r.get(1)?,source_date:r.get(2)?,records:r.get(3)?,digest:r.get(4)?})))?.collect::<Result<BTreeMap<_,_>,_>>()?;Ok(rows)
+}
+fn metadata(c:&Connection,source:&str,date:Option<&str>,records:usize,digest:Option<&str>)->R<()>{
+    c.execute("INSERT INTO risk_meta(source,checked_at,source_date,records,digest) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(source) DO UPDATE SET checked_at=excluded.checked_at,source_date=excluded.source_date,records=excluded.records,digest=excluded.digest",params![source,now(),date,records,digest])?;Ok(())
+}
+fn cve_year(s:&str)->Option<u32>{
+    let rest=s.strip_prefix("CVE-")?;let (year,n)=rest.split_once('-')?;
+    if year.len()!=4||!(4..=19).contains(&n.len())||!year.bytes().all(|c|c.is_ascii_digit())||!n.bytes().all(|c|c.is_ascii_digit()){return None}
+    let year:u32=year.parse().ok()?;(1999..=2099).contains(&year).then_some(year)
+}
+fn leap(y:i64)->bool{y%4==0&&(y%100!=0||y%400==0)}
+fn date_epoch(s:&str)->Option<i64>{
+    let mut parts=s.split('-');let y:i64=parts.next()?.parse().ok()?;let m:usize=parts.next()?.parse().ok()?;let d:i64=parts.next()?.parse().ok()?;
+    if parts.next().is_some()||s.len()!=10||!(1970..=2100).contains(&y)||!(1..=12).contains(&m){return None}
+    let months=[31,if leap(y){29}else{28},31,30,31,30,31,31,30,31,30,31];
+    if !(1..=months[m-1]).contains(&d){return None}
+    Some(((1970..y).map(|v|if leap(v){366}else{365}).sum::<i64>()+months[..m-1].iter().sum::<i64>()+d-1)*DAY)
+}
+fn current_year()->u32{
+    let mut days=now().max(0)/DAY;let mut year=1970i64;while year<2099{let n=if leap(year){366}else{365};if days<n{break}days-=n;year+=1;}year as u32
+}
+fn checked(meta:Option<&Meta>,max:i64)->bool{meta.is_some_and(|m|now().saturating_sub(m.checked_at)<=max)}
+fn finite(v:f64,limit:f64)->bool{v.is_finite()&&(0.0..=limit).contains(&v)}
+fn bounded_file(path:&FsPath,limit:u64)->R<std::fs::File>{
+    let f=std::fs::File::open(path)?;let m=f.metadata()?;if !m.is_file()||m.len()>limit{return Err("risk source file is not a bounded regular file".into())}Ok(f)
+}
+#[derive(Deserialize)]#[serde(rename_all="camelCase")]
+struct KevFeed{date_released:String,count:usize,vulnerabilities:Vec<KevRecord>}
+#[derive(Clone,Deserialize,Serialize)]#[serde(rename_all="camelCase")]
+struct KevRecord{#[serde(rename="cveID")]cve_id:String,date_added:String,due_date:String,#[serde(default)]known_ransomware_campaign_use:Option<String>,#[serde(default)]forensic_triage:Option<String>}
+pub(super) fn import_kev(path:&FsPath,source:&FsPath)->R<usize>{
+    let feed:KevFeed=serde_json::from_reader(BufReader::new(bounded_file(source,16*1024*1024)?))?;
+    let n=feed.vulnerabilities.len();
+    if n==0||n>100_000||n!=feed.count||feed.date_released.get(..10).and_then(date_epoch).is_none(){return Err("invalid or incomplete KEV catalog".into())}
+    let mut c=open(path)?;let tx=c.transaction()?;
+    if metas(&tx)?.get("kev").and_then(|m|m.source_date.as_ref()).is_some_and(|d|d>&feed.date_released){return Err("older KEV feed rejected".into())}
+    tx.execute("DELETE FROM kev",[])?;
+    {let mut q=tx.prepare("INSERT INTO kev VALUES(?1,?2,?3,?4,?5)")?;
+    for v in feed.vulnerabilities{
+        if cve_year(&v.cve_id).is_none()||date_epoch(&v.date_added).is_none()||date_epoch(&v.due_date).is_none()||v.known_ransomware_campaign_use.as_deref().is_some_and(|s|!matches!(s,"Known"|"Unknown"))||v.forensic_triage.as_ref().is_some_and(|s|s.len()>32){return Err("invalid KEV entry".into())}
+        q.execute(params![v.cve_id,v.date_added,v.due_date,v.known_ransomware_campaign_use,v.forensic_triage])?;
+    }}
+    metadata(&tx,"kev",Some(&feed.date_released),n,None)?;tx.commit()?;Ok(n)
+}
+/// Read a gzip CSV with a strict size cap, bounded lines and daily model date.
+pub(super) fn import_epss(path:&FsPath,source:&FsPath)->R<usize>{
+    let file=bounded_file(source,64*1024*1024)?;let dec=GzDecoder::new(file);
+    let mut reader=BufReader::new(dec.take(128*1024*1024+1));let mut line=String::new();let mut size=0usize;let mut date=None;let mut header=false;let mut n=0usize;
+    let mut c=open(path)?;let tx=c.transaction()?;tx.execute("DELETE FROM epss",[])?;
+    {let mut q=tx.prepare("INSERT INTO epss VALUES(?1,?2,?3)")?;
+    loop{
+        line.clear();let k=reader.read_line(&mut line)?;if k==0{break}size+=k;if size>128*1024*1024||k>2048{return Err("EPSS CSV exceeds bounds".into())}
+        let row=line.trim();
+        if !header&&row.starts_with('#'){
+            date=row.split(',').find_map(|x|x.trim().strip_prefix("score_date:")).filter(|v|date_epoch(v).is_some()).map(str::to_owned);
+            continue
+        }
+        if !header{if row!="cve,epss,percentile"{return Err("unexpected EPSS CSV header".into())}header=true;continue}
+        let cols:Vec<_>=row.split(',').collect();if cols.len()!=3||cve_year(cols[0]).is_none(){return Err("invalid EPSS CSV row".into())}
+        let score:f64=cols[1].parse()?;let percentile:f64=cols[2].parse()?;
+        if !finite(score,1.0)||!finite(percentile,1.0)||n>=1_500_000{return Err("invalid EPSS score or count".into())}
+        q.execute(params![cols[0],score,percentile])?;n+=1;
+    }}
+    let date=date.ok_or("EPSS score date not present")?;
+    if !header||n==0||date_epoch(&date).is_none_or(|t|t>now()+DAY){return Err("invalid EPSS daily file".into())}
+    if metas(&tx)?.get("epss").and_then(|m|m.source_date.as_ref()).is_some_and(|d|d>&date){return Err("older EPSS file rejected".into())}
+    metadata(&tx,"epss",Some(&date),n,None)?;tx.commit()?;Ok(n)
+}
+#[derive(Deserialize)]struct NvdFeed{vulnerabilities:Vec<NvdItem>}
+#[derive(Deserialize)]struct NvdItem{cve:NvdCve}
+#[derive(Deserialize)]#[serde(rename_all="camelCase")]
+struct NvdCve{id:String,last_modified:String,vuln_status:String,#[serde(default)]metrics:NvdMetrics}
+#[derive(Default,Deserialize)]#[serde(rename_all="camelCase")]
+struct NvdMetrics{#[serde(default,rename="cvssMetricV40")]cvss_metric_v40:Vec<Metric>,#[serde(default,rename="cvssMetricV31")]cvss_metric_v31:Vec<Metric>,#[serde(default,rename="cvssMetricV30")]cvss_metric_v30:Vec<Metric>,#[serde(default,rename="cvssMetricV2")]cvss_metric_v2:Vec<Metric>}
+#[derive(Deserialize)]#[serde(rename_all="camelCase")]
+struct Metric{source:String,#[serde(rename="type")]kind:String,cvss_data:MetricData}
+#[derive(Deserialize)]#[serde(rename_all="camelCase")]
+struct MetricData{version:String,vector_string:String,base_score:f64}
+fn choose_metric(m:&NvdMetrics)->Option<&Metric>{
+    for (v,metrics) in [("4.0",&m.cvss_metric_v40),("3.1",&m.cvss_metric_v31),("3.0",&m.cvss_metric_v30),("2.0",&m.cvss_metric_v2)]{
+        let best=metrics.iter().filter(|x|x.cvss_data.version==v&&finite(x.cvss_data.base_score,10.0)&&valid_text(&x.cvss_data.vector_string,512)&&valid_text(&x.source,200)&&matches!(x.kind.as_str(),"Primary"|"Secondary")).max_by(|a,b|{
+            let weight=|m:&Metric|if m.source.eq_ignore_ascii_case("nvd@nist.gov")&&m.kind=="Primary"{3}else if m.kind=="Primary"{2}else if m.source.eq_ignore_ascii_case("nvd@nist.gov"){1}else{0};
+            weight(a).cmp(&weight(b)).then(a.cvss_data.base_score.total_cmp(&b.cvss_data.base_score)).then(a.source.cmp(&b.source))
+        });if best.is_some(){return best}
+    }None
+}
+struct NvdMeta{date:String,size:u64,gz_size:u64,sha:String}
+fn nvd_meta(source:&FsPath)->R<NvdMeta>{
+    let mut input=String::new();bounded_file(source,8192)?.read_to_string(&mut input)?;
+    let fields:BTreeMap<_,_>=input.lines().filter_map(|line|line.split_once(':').map(|(k,v)|(k.trim(),v.trim()))).collect();
+    let date=fields.get("lastModifiedDate").ok_or("NVD META date missing")?.to_string();
+    let size:u64=fields.get("size").ok_or("NVD META size missing")?.parse()?;
+    let gz_size:u64=fields.get("gzSize").ok_or("NVD META gzSize missing")?.parse()?;
+    let sha=fields.get("sha256").ok_or("NVD META hash missing")?.to_ascii_lowercase();
+    if !valid_text(&date,100)||date.get(..10).and_then(date_epoch).is_none()||size==0||size>MAX_NVD||gz_size==0||gz_size>128*1024*1024||release::unhex::<32>(&sha).is_none(){return Err("invalid NVD META data".into())}
+    Ok(NvdMeta{date,size,gz_size,sha})
+}
+struct DigestReader<T>{inner:T,hash:Sha256,n:u64,max:u64}
+impl<T:Read> Read for DigestReader<T>{
+    fn read(&mut self,buf:&mut[u8])->std::io::Result<usize>{let n=self.inner.read(buf)?;self.n+=n as u64;if self.n>self.max{return Err(std::io::Error::other("NVD JSON exceeds advertised size"))}self.hash.update(&buf[..n]);Ok(n)}
+}
+fn nvd_label(label:&str)->Option<Option<u32>>{if label=="modified"{Some(None)}else{let y=label.parse::<u32>().ok()?;(2002..=current_year()).contains(&y).then_some(Some(y))}}
+pub(super) fn import_nvd(path:&FsPath,label:&str,gz:&FsPath,meta_path:&FsPath)->R<usize>{
+    let year=nvd_label(label).ok_or("invalid NVD feed label")?;let meta=nvd_meta(meta_path)?;
+    let file=bounded_file(gz,128*1024*1024)?;if file.metadata()?.len()!=meta.gz_size{return Err("NVD compressed length mismatch".into())}
+    let mut reader=BufReader::with_capacity(128*1024,DigestReader{inner:GzDecoder::new(file),hash:Sha256::new(),n:0,max:meta.size});
+    // Only minimal CVSS fields are deserialized. Configurations, references,
+    // descriptions, CPEs and other large data are ignored by serde.
+    let feed:NvdFeed=serde_json::from_reader(&mut reader)?;
+    let hash=reader.into_inner();if hash.n!=meta.size||release::hex(&hash.hash.finalize())!=meta.sha{return Err("NVD uncompressed size or SHA-256 mismatch".into())}
+    let n=feed.vulnerabilities.len();if n==0||n>200_000{return Err("invalid NVD feed count".into())}
+    let mut seen=BTreeSet::new();let mut c=open(path)?;let tx=c.transaction()?;
+    {let mut q=tx.prepare("INSERT INTO nvd(cve,year,score,version,vector,source,metric_type,modified,status,seen_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(cve) DO UPDATE SET score=excluded.score,version=excluded.version,vector=excluded.vector,source=excluded.source,metric_type=excluded.metric_type,modified=excluded.modified,status=excluded.status,seen_at=excluded.seen_at WHERE excluded.modified>=nvd.modified")?;
+    for v in feed.vulnerabilities{
+        let v=v.cve;let y=cve_year(&v.id).ok_or("invalid NVD CVE")?.max(2002);
+        if year.is_some_and(|expected|expected!=y)||!seen.insert(v.id.clone())||!valid_text(&v.last_modified,100)||v.last_modified.get(..10).and_then(date_epoch).is_none()||!valid_text(&v.vuln_status,100){return Err("incorrect or duplicate NVD record".into())}
+        let metric=if v.vuln_status.eq_ignore_ascii_case("Rejected"){None}else{choose_metric(&v.metrics)};
+        q.execute(params![v.id,y,metric.map(|m|m.cvss_data.base_score),metric.map(|m|m.cvss_data.version.as_str()),metric.map(|m|m.cvss_data.vector_string.as_str()),metric.map(|m|m.source.as_str()),metric.map(|m|m.kind.as_str()),v.last_modified,v.vuln_status,now()])?;
+    }}
+    metadata(&tx,&format!("nvd:{label}"),Some(&meta.date),n,Some(&meta.sha))?;tx.commit()?;Ok(n)
+}
+#[derive(Clone)]pub(super) struct StateHandle{pub path:PathBuf,enabled:bool,queued:Arc<AtomicBool>,activity:Arc<Mutex<BTreeMap<String,Value>>>,wake:Arc<tokio::sync::Notify>}
+impl StateHandle{
+    pub(super) fn new(path:PathBuf,enabled:bool)->Self{Self{path,enabled,queued:Default::default(),activity:Default::default(),wake:Default::default()}}
+    fn change(&self,source:&str,phase:&str,error:Option<String>){if let Ok(mut a)=self.activity.lock(){a.insert(source.to_owned(),json!({"phase":phase,"error":error,"at":now()}));}}
+    pub(super) fn request(&self)->bool{if !self.enabled||self.queued.swap(true,Ordering::SeqCst){return false}self.wake.notify_one();true}
+    pub(super) fn status(&self)->Value{
+        let m=read(&self.path).and_then(|c|metas(&c)).unwrap_or_default();
+        let activity=self.activity.lock().map(|a|a.clone()).unwrap_or_default();
+        let years=(2002..=current_year()).filter(|y|m.contains_key(&format!("nvd:{y}"))).count();
+        let sources=["kev","epss","nvd:modified"].into_iter().map(|key|{
+            let current=m.get(key);let phase=activity.get(key).cloned().unwrap_or(json!({"phase":if !self.enabled{"disabled"}else if current.is_some(){"ready"}else{"pending"}}));
+            (key.to_owned(),json!({"metadata":current,"activity":phase,"fresh":if key=="epss"{epss_fresh(current)}else{checked(current,3*DAY)}}))
+        }).collect::<BTreeMap<_,_>>();
+        json!({"enabled":self.enabled,"queued":self.queued.load(Ordering::SeqCst),"sources":sources,"nvd_years_loaded":years,"nvd_years_total":current_year()-2002+1,"annual_activity":activity.get("nvd:annual"),"years":m.iter().filter(|(k,_)|k.starts_with("nvd:")&&k.as_str()!="nvd:modified").map(|(k,v)|(k.clone(),v)).collect::<BTreeMap<_,_>>()})
+    }
+}
+fn epss_fresh(meta:Option<&Meta>)->bool{checked(meta,3*DAY)&&meta.and_then(|m|m.source_date.as_deref()).and_then(date_epoch).is_some_and(|t|now().saturating_sub(t)<=3*DAY)}
+fn client()->R<reqwest::Client>{
+    Ok(reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).timeout(Duration::from_secs(900)).redirect(reqwest::redirect::Policy::custom(|a|{
+        let u=a.url();let allowed=u.host_str().is_some_and(|h|matches!(h,"www.cisa.gov"|"cisa.gov"|"raw.githubusercontent.com"|"epss.empiricalsecurity.com"|"epss.cyentia.com"|"epss.cyentia.com.s3.amazonaws.com"|"epss.empiricalsecurity.com.s3.amazonaws.com"|"nvd.nist.gov"|"www.nvd.nist.gov")||h.ends_with(".empiricalsecurity.com")||h.ends_with(".cyentia.com"));
+        if a.previous().len()<5&&u.scheme()=="https"&&allowed&&u.username().is_empty()&&u.password().is_none()&&u.port_or_known_default()==Some(443){a.follow()}else{a.error("untrusted public feed redirect")}
+    })).build()?)
+}
+async fn download(client:&reqwest::Client,url:&str,limit:u64)->R<tempfile::NamedTempFile>{
+    let mut response=client.get(url).header("User-Agent","ISEC-Update-Center/0.6").send().await?.error_for_status()?;
+    if response.content_length().is_some_and(|n|n>limit){return Err("public feed exceeds download limit".into())}
+    // Place temp archives beside the service's configured temp directory,
+    // never trust URLs or filenames from feed contents.
+    let mut f=tempfile::NamedTempFile::new()?;let mut size=0u64;
+    while let Some(chunk)=response.chunk().await?{size+=chunk.len() as u64;if size>limit{return Err("public feed exceeds download limit".into())}f.write_all(&chunk)?;}
+    f.as_file().sync_all()?;Ok(f)
+}
+async fn sync_kind(state:&StateHandle,client:&reqwest::Client,key:&str)->R<usize>{
+    let path=state.path.clone();
+    if key=="kev"{
+        let f=match download(client,KEV_URL,16*1024*1024).await{Ok(f)=>f,Err(_)=>download(client,KEV_MIRROR,16*1024*1024).await?};
+        return tokio::task::spawn_blocking(move||import_kev(&path,f.path())).await?
+    }
+    if key=="epss"{
+        let f=download(client,EPSS_URL,64*1024*1024).await?;
+        return tokio::task::spawn_blocking(move||import_epss(&path,f.path())).await?
+    }
+    let label=key.strip_prefix("nvd:").ok_or("unknown risk source")?.to_owned();
+    nvd_label(&label).ok_or("invalid NVD year")?;
+    let base=format!("{NVD_BASE}{label}");
+    let meta_file=download(client,&format!("{base}.meta"),8192).await?;
+    let meta=nvd_meta(meta_file.path())?;
+    let old=read(&path).and_then(|c|metas(&c)).ok().and_then(|m|m.get(key).cloned());
+    if let Some(old)=old.filter(|o|o.digest.as_deref()==Some(meta.sha.as_str())){
+        let c=open(&path)?;metadata(&c,key,Some(&meta.date),old.records as usize,Some(&meta.sha))?;return Ok(old.records as usize)
+    }
+    let gz=download(client,&format!("{base}.json.gz"),meta.gz_size).await?;
+    tokio::task::spawn_blocking(move||import_nvd(&path,&label,gz.path(),meta_file.path())).await?
+}
+async fn sync_one(state:&StateHandle,client:&reqwest::Client,key:&str,activity_key:&str){
+    state.change(activity_key,"downloading",None);
+    match sync_kind(state,client,key).await{
+        Ok(n)=>{state.change(activity_key,"ready",None);println!("ISEC risk feed {key}: {n} records checked");},
+        Err(e)=>{let message=e.to_string().chars().take(240).collect::<String>();state.change(activity_key,"error",Some(message.clone()));eprintln!("ISEC risk feed {key}: {message}; prior cache retained");}
+    }
+}
+pub(super) async fn maintain(state:StateHandle){
+    let Ok(client)=client()else{eprintln!("risk sync HTTP client initialization failed");return};
+    // Start shortly after the original Ubuntu feed sync. Each pass imports
+    // at most one annual NVD file and uses metadata to skip unchanged bytes.
+    // Modified updates every six hours, annual metadata rechecks weekly.
+    // Separate retry timestamps avoid repeatedly flooding a failing endpoint.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let mut attempts=BTreeMap::<String,i64>::new();
+    loop{
+        let force=state.queued.swap(false,Ordering::SeqCst);
+        let m=read(&state.path).and_then(|c|metas(&c)).unwrap_or_default();
+        for (key,interval) in [("kev",DAY),("epss",DAY),("nvd:modified",6*3600)]{
+            if (force||!checked(m.get(key),interval))&&(force||attempts.get(key).is_none_or(|t|now()-t>=3600)){
+                attempts.insert(key.to_owned(),now());sync_one(&state,&client,key,key).await;
+            }
+        }
+        let m=read(&state.path).and_then(|c|metas(&c)).unwrap_or_default();
+        let years:Vec<_>=(2002..=current_year()).rev().map(|y|format!("nvd:{y}")).collect();
+        let eligible=|k:&String|attempts.get(k).is_none_or(|t|now()-t>=3600);
+        let next=years.iter().find(|k|!m.contains_key(*k)&&eligible(k)).or_else(||years.iter().find(|k|!checked(m.get(*k),7*DAY)&&eligible(k)));
+        if let Some(key)=next{attempts.insert(key.clone(),now());sync_one(&state,&client,key,"nvd:annual").await;}
+        tokio::select!{_=tokio::time::sleep(Duration::from_secs(60))=>{},_=state.wake.notified()=>{}}
+    }
+}
+
+#[derive(Clone,Debug,Serialize)]pub(super) struct Cvss{score:f64,version:String,vector:String,source:String,metric_type:String,modified:String}
+#[derive(Clone,Debug,Serialize)]pub(super) struct Epss{score:f64,percentile:f64,score_date:Option<String>}
+#[derive(Clone,Debug,Serialize)]pub(super) struct Kev{date_added:String,due_date:String,ransomware:Option<String>,triage:Option<String>}
+#[derive(Clone,Debug,Default)]pub(super) struct Info{cvss:Option<Cvss>,epss:Option<Epss>,kev:Option<Kev>,kev_fresh:bool,epss_fresh:bool,cvss_fresh:bool,nvd_covered:bool}
+pub(super) fn lookup(path:&FsPath,ids:&BTreeSet<String>)->BTreeMap<String,Info>{
+    let mut result=BTreeMap::new();let Ok(mut c)=read(path)else{return result};let Ok(tx)=c.transaction()else{return result};let Ok(meta)=metas(&tx)else{return result};
+    let kev_fresh=checked(meta.get("kev"),3*DAY);let ef=epss_fresh(meta.get("epss"));
+    
+    let date=meta.get("epss").and_then(|m|m.source_date.clone());
+    let Ok(mut q)=tx.prepare("SELECT n.score,n.version,n.vector,n.source,n.metric_type,n.modified,n.seen_at,e.score,e.percentile,k.date_added,k.due_date,k.ransomware,k.triage FROM (SELECT ?1 AS id) x LEFT JOIN nvd n ON n.cve=x.id LEFT JOIN epss e ON e.cve=x.id LEFT JOIN kev k ON k.cve=x.id")else{return result};
+    for id in ids{
+        let annual=cve_year(id).and_then(|y|meta.get(&format!("nvd:{}",y.max(2002))));
+        let covered=annual.is_some();
+        let row=q.query_row([id],|r|{
+            let score:Option<f64>=r.get(0)?;let seen:Option<i64>=r.get(6)?;
+            let cvss=if let Some(score)=score{Some(Cvss{score,version:r.get(1)?,vector:r.get(2)?,source:r.get(3)?,metric_type:r.get(4)?,modified:r.get(5)?})}else{None};
+            let epss=if let Some(score)=r.get::<_,Option<f64>>(7)?{Some(Epss{score,percentile:r.get(8)?,score_date:date.clone()})}else{None};
+            let kev=if let Some(date_added)=r.get::<_,Option<String>>(9)?{Some(Kev{date_added,due_date:r.get(10)?,ransomware:r.get(11)?,triage:r.get(12)?})}else{None};
+            let cvss_fresh=checked(annual,7*DAY)||seen.is_some_and(|t|now().saturating_sub(t)<=7*DAY);
+            Ok(Info{cvss,epss,kev,kev_fresh,epss_fresh:ef,cvss_fresh,nvd_covered:(covered||seen.is_some())&&cvss_fresh})
+        });
+        if let Ok(v)=row{result.insert(id.clone(),v);}
+    }result
+}
+pub(super) fn priority_rank(p:&str)->u8{match p{"p1"=>4,"p2"=>3,"p3"=>2,"p4"=>1,_=>0}}
+pub(super) fn describe(info:Option<&Info>,vendor:&str)->Value{
+    let empty=Info::default();let i=info.unwrap_or(&empty);let cvss=i.cvss.as_ref().map(|x|x.score);
+    // Stale exploit probabilities are displayed, never used to demote or
+    // elevate a finding. Known exploitation remains a meaningful last-known fact.
+    let ep=i.epss.as_ref().filter(|_|i.epss_fresh).map(|x|x.score);
+    let (priority,reason)=if i.kev.is_some(){("p1","kev")}
+    else if vendor=="critical"{("p1","vendor_critical")}
+    else if cvss.is_some_and(|v|v>=9.0)&&ep.is_some_and(|v|v>=0.20){("p1","cvss_and_epss")}
+    else if vendor=="high"{("p2","vendor_high")}
+    else if cvss.is_some_and(|v|v>=9.0){("p2","cvss_critical")}
+    else if ep.is_some_and(|v|v>=0.10){("p2","epss_high")}
+    else if vendor=="medium"||cvss.is_some_and(|v|v>=4.0){("p3","medium_or_cvss")}
+    else if matches!(vendor,"low"|"negligible")||cvss.is_some(){("p4","low_or_cvss")}
+    else{("unknown","insufficient_data")};
+    json!({"priority":priority,"reason":reason,"cvss":i.cvss,"cvss_status":if i.cvss.is_some(){if i.cvss_fresh{"fresh"}else{"stale"}}else if i.nvd_covered{"not_scored"}else{"not_loaded"},
+        "epss":i.epss,"epss_status":if i.epss.is_some(){if i.epss_fresh{"fresh"}else{"stale"}}else if i.epss_fresh{"not_scored"}else{"not_loaded"},
+        "kev":if i.kev.is_some(){Some(true)}else if i.kev_fresh{Some(false)}else{None},"kev_details":i.kev,"kev_status":if i.kev_fresh{"fresh"}else if i.kev.is_some(){"stale"}else{"not_loaded"}})
+}
+pub(super) fn enrich_assessment(path:&FsPath,assessment:&mut Value){
+    let Some(items)=assessment["items"].as_array_mut()else{return};
+    let ids=items.iter().filter_map(|x|x["cve"].as_str().map(str::to_owned)).collect();
+    let info=lookup(path,&ids);
+    for v in items{let risk=describe(v["cve"].as_str().and_then(|id|info.get(id)),v["priority"].as_str().unwrap_or("unknown"));v["risk"]=risk;}
+}
+#[cfg(test)]mod tests{
+    use super::*;
+    #[test]fn dates_and_cves(){assert_eq!(date_epoch("1970-01-01"),Some(0));assert!(date_epoch("2024-02-29").is_some());assert!(date_epoch("2025-02-29").is_none());assert_eq!(cve_year("CVE-2025-0001"),Some(2025));assert!(cve_year("CVE-2025-1").is_none());}
+    #[test]fn risk_is_advisory_and_missing_is_unknown(){
+        let d=describe(None,"high");assert_eq!(d["priority"],"p2");assert!(d["kev"].is_null());assert!(d["cvss"].is_null());
+        let i=Info{epss:Some(Epss{score:0.9,percentile:0.99,score_date:None}),..Default::default()};
+        assert_eq!(describe(Some(&i),"low")["priority"],"p4");
+        let i=Info{epss_fresh:true,..i};assert_eq!(describe(Some(&i),"low")["priority"],"p2");
+        let i=Info{kev:Some(Kev{date_added:"2025-01-01".into(),due_date:"2025-02-01".into(),ransomware:None,triage:None}),..Default::default()};assert_eq!(describe(Some(&i),"low")["priority"],"p1");
+    }
+}

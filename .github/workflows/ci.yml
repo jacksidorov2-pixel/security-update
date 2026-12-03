@@ -21,6 +21,7 @@ jobs:
       - run: cargo build --bins
       - run: python3 tests/smoke.py
       - run: python3 tests/policy_smoke.py
+      - run: python3 tests/risk_smoke.py
       - run: python3 tests/agent_delivery_smoke.py
       - run: node tests/web_views.cjs
       - name: Verify real headless signed agent upgrade
@@ -29,7 +30,7 @@ jobs:
           cp Cargo.lock target/managed-test-Cargo.lock
           cp target/debug/isec-agent target/managed-old
           trap 'cp target/managed-test-Cargo.toml Cargo.toml; cp target/managed-test-Cargo.lock Cargo.lock; cp target/managed-old target/debug/isec-agent' EXIT
-          sed -i 's/^version = "0.5.0"/version = "0.5.1"/' Cargo.toml
+          sed -i 's/^version = "0.6.0"/version = "0.6.1"/' Cargo.toml
           cargo build --bin isec-agent
           cp target/debug/isec-agent target/managed-candidate
           strip target/managed-candidate target/managed-old

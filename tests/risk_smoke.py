@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Offline end-to-end enrichment, risk filters, cache validation, and policy isolation."""
+import datetime, gzip, hashlib, io, json, os, socket, sqlite3, subprocess, tarfile, tempfile, time
+from pathlib import Path
+import urllib.request, urllib.error
+ADMIN='a'*64
+with socket.socket() as sock:
+    sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+base=f'http://127.0.0.1:{port}'
+with tempfile.TemporaryDirectory() as work:
+    root=Path(work);dbpath=root/'test.db';riskpath=root/'test.db.risk.sqlite';archive=root/'fixture.tar.xz'
+    env=dict(os.environ,ISEC_ADMIN_TOKEN=ADMIN,ISEC_VULN_SYNC='0',ISEC_RISK_SYNC='0',ISEC_LISTEN=f'127.0.0.1:{port}',ISEC_DB=str(dbpath))
+    def run(*args,ok=True):
+        p=subprocess.run(['target/debug/isec-server',*map(str,args)],env=env,capture_output=True,text=True,timeout=30)
+        assert (p.returncode==0)==ok,(args,p.stdout,p.stderr)
+    ids=[f'CVE-2025-{n}' for n in range(1001,1006)]
+    names=['git','libdemo','libhello','libmeh','libunknown']
+    levels=['low','medium','low','high','negligible']
+    today=datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    with tarfile.open(archive,'w:xz') as tar:
+        for id,name,priority in zip(ids,names,levels):
+            record={'id':f'UBUNTU-{id}','severity':[{'type':'Ubuntu','score':priority}],
+                    'affected':[{'package':{'ecosystem':'Ubuntu:24.04:LTS','name':name},'versions':['1.0'],'ranges':[{'type':'ECOSYSTEM','events':[{'introduced':'0'},{'fixed':'2.0'}]}]}]}
+            raw=json.dumps(record).encode();info=tarfile.TarInfo('osv/cve/2025/'+record['id']+'.json');info.size=len(raw);tar.addfile(info,io.BytesIO(raw))
+    run('import-osv',archive)
+    kev=root/'kev.json';kev.write_text(json.dumps({'dateReleased':today+'T00:00:00Z','count':1,'vulnerabilities':[{'cveID':ids[0],'dateAdded':'2025-01-01','dueDate':'2025-02-01','knownRansomwareCampaignUse':'Known'}]}))
+    run('import-risk','kev',kev)
+    epss=root/'epss.gz'
+    with gzip.open(epss,'wt') as f:f.write(f'#model_version:v2025.03.14,score_date:{today}\ncve,epss,percentile\n{ids[1]},0.15,0.98\n{ids[2]},0.25,0.99\n')
+    run('import-risk','epss',epss)
+    def metric(version,score,source='nvd@nist.gov',kind='Primary'):
+        return {'source':source,'type':kind,'cvssData':{'version':version,'baseScore':score,'vectorString':'CVSS:'+version+'/AV:N'}}
+    records=[{'cve':{'id':i,'lastModified':'2025-05-01T00:00:00.000','vulnStatus':'Analyzed','metrics':m}} for i,m in [
+        (ids[0],{'cvssMetricV31':[metric('3.1',3.1)]}),
+        (ids[2],{'cvssMetricV40':[metric('4.0',9.5),metric('4.0',9.9,'cna@example.org','Secondary')],'cvssMetricV31':[metric('3.1',8.5)]}),
+        (ids[4],{})]]
+    raw=json.dumps({'vulnerabilities':records}).encode()
+    gz=root/'nvd.gz';gz.write_bytes(gzip.compress(raw))
+    meta=root/'nvd.meta'
+    def metadata(hash):meta.write_text(f'lastModifiedDate:2025-05-01T00:00:00-04:00\nsize:{len(raw)}\ngzSize:{gz.stat().st_size}\nsha256:{hash}\n')
+    metadata(hashlib.sha256(raw).hexdigest());run('import-risk','nvd','2025',gz,meta)
+    metadata('0'*64);run('import-risk','nvd','2025',gz,meta,ok=False)
+    bad=root/'bad.gz';bad.write_bytes(gzip.compress(f'#model_version:x,score_date:{today}\ncve,epss,percentile\n{ids[1]},2.0,0.5\n'.encode()))
+    run('import-risk','epss',bad,ok=False)
+    kev.write_text(json.dumps({'dateReleased':today+'T00:00:00Z','count':5,'vulnerabilities':[]}));run('import-risk','kev',kev,ok=False)
+    p=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL)
+    def call(path,token=ADMIN,body=None,status=200):
+        headers={'Content-Type':'application/json'}
+        if token:headers['Authorization']='Bearer '+token
+        req=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers=headers)
+        try:
+            with urllib.request.urlopen(req,timeout=10) as r:
+                assert r.status==status,(path,r.status,status)
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            assert e.code==status,(path,e.code,status,e.read());return None
+    try:
+        for _ in range(60):
+            try:
+                if call('/healthz')['status']=='ok':break
+            except OSError:time.sleep(.1)
+        else:raise AssertionError('server did not start')
+        ap='/api/v1/admin/devices';vp='/api/v1/admin/vulnerabilities';rp='/api/v1/admin/risk-feeds'
+        assert call(rp)['nvd_years_loaded']==1
+        call(rp,None,status=401);call(rp,body={},status=409)
+        reg=call(ap,body={'label':'Risk Linux','platform':'linux'});id=reg['device_id'];key=reg['token'];agent='/api/v1/agent/'+id
+        call(rp,key,status=401)
+        snap={'protocol':1,'agent_version':'0.5.0','platform':'linux','hostname':'Risk Linux','os_version':'Ubuntu 24.04','arch':'x86_64','distro_id':'ubuntu','distro_version':'24.04','native_apt':True,
+              'packages':[{'source':'apt','name':n+':amd64','version':'1.0','source_package':n,'source_version':'1.0'} for n in names],
+              'available':[{'source':'apt','name':n+':amd64','target':'2.0'} for n in names],
+              'sources':[{'source':'apt','state':'ok','detail':'verified'},{'source':'apt_updates','state':'ok','detail':'fresh'}],
+              'reboot_required':False}
+        call(agent+'/inventory',key,snap)
+        for _ in range(100):
+            a=call(vp)
+            if a['total']==5:break
+            time.sleep(.15)
+        else:raise AssertionError(a)
+        rows={r['cve']:r for r in a['items']}
+        assert a['risk_summary']=={'urgent':2,'kev':1,'cvss_scored':2,'epss_scored':2},a
+        assert rows[ids[0]]['risk']['priority']=='p1' and rows[ids[0]]['priority']=='low'
+        assert rows[ids[1]]['risk']['priority']=='p2' and rows[ids[1]]['risk']['epss']['score']==.15
+        assert rows[ids[2]]['risk']['priority']=='p1' and rows[ids[2]]['risk']['cvss']['score']==9.5
+        assert rows[ids[3]]['risk']['priority']=='p2'
+        assert rows[ids[4]]['risk']['cvss'] is None and rows[ids[4]]['risk']['cvss_status']=='not_scored'
+        assert rows[ids[4]]['risk']['kev'] is False and rows[ids[4]]['risk']['epss'] is None
+        assert call(vp+'?kev=true')['items'][0]['cve']==ids[0] and call(vp+'?kev=true')['total']==1
+        assert call(vp+'?risk=p1')['total']==2
+        assert call(vp+'?min_cvss=9')['total']==1
+        assert call(vp+'?min_epss=0.1&sort=epss')['items'][0]['cve']==ids[2]
+        call(vp+'?min_cvss=11',status=400);call(vp+'?sort=bad',status=400)
+        d=call(vp+'/'+ids[0]);assert d['risk']['kev'] is True and d['fixable_devices']==1
+        dev=call(ap+'/'+id+'/view/vulnerabilities')['assessment']
+        assert next(x for x in dev['items'] if x['cve']==ids[2])['risk']['cvss']['version']=='4.0'
+        assert call(agent+'/patches/pending',key) is None
+        # Risk enrichment must not change vendor-level automatic policy selection.
+        pp='/api/v1/admin/policies';rules=call(pp)['default_rules']
+        group=call(pp,body={'id':None,'revision':None,'name':'Risk advisory','enabled':False,'rules':rules,'exclusions':[],'device_ids':[id]})
+        assert call(pp+'/'+group['id']+'/run',body={})['devices'][0]['result']['candidates']==1
+        # Expired snapshots remain available, but stale EPSS does not promote.
+        with sqlite3.connect(riskpath) as c:
+            c.execute("UPDATE risk_meta SET checked_at=0 WHERE source IN ('kev','epss')")
+        old=call(vp);rows={r['cve']:r for r in old['items']}
+        assert rows[ids[0]]['risk']['kev'] is True and rows[ids[0]]['risk']['kev_status']=='stale'
+        assert rows[ids[1]]['risk']['kev'] is None and rows[ids[1]]['risk']['epss_status']=='stale' and rows[ids[1]]['risk']['priority']=='p3'
+        assert call(vp+'?min_epss=0.1')['total']==0
+        print('PASS: offline CVSS/KEV/EPSS, advisory priority, last-good cache, filters, device view, vendor-only policy, stale values and auth')
+    finally:
+        p.terminate();p.wait(timeout=10)
