@@ -11,7 +11,7 @@ use uuid::Uuid;
 #[path="isec-server/release_api.rs"] mod release_api;
 #[path="isec-server/install_api.rs"] mod install_api;
 
-#[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,release_dir:std::path::PathBuf}
+#[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache}
 #[derive(Debug)]struct ApiError(StatusCode,&'static str);
 type Api<T=Value>=Result<Json<T>,ApiError>;
 impl IntoResponse for ApiError{fn into_response(self)->Response{(self.0,Json(json!({"error":self.1}))).into_response()}}
@@ -141,6 +141,7 @@ fn agent_routes()->Router<App>{
         .route("/install.sh",get(install_api::script))
         .route("/install/manifest/{arch}",get(install_api::manifest))
         .route("/install/binary/{sha}",get(install_api::binary))
+        .route("/install/binary/{sha}/xz",get(install_api::compressed))
         .route("/api/v1/enroll",post(enroll).layer(DefaultBodyLimit::max(16*1024)))
         .route("/api/v1/agent/{id}/status",get(agent_status))
         .route("/api/v1/agent/{id}/inventory",post(submit_inventory))
@@ -240,7 +241,7 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     let vulnerability_cache=vulnerability::cache_path(std::path::Path::new(&path));
     let enabled=std::env::var("ISEC_VULN_SYNC").as_deref()!=Ok("0");
     let feed_sync=vulnerability::SyncState::new(enabled);
-    let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),release_dir};
+    let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),release_dir,install_cache:Default::default()};
     if enabled{tokio::spawn(vulnerability::maintain(vulnerability_cache,feed_sync));}
     let listener=tokio::net::TcpListener::bind(listen).await?;
     let (agent_tls,portal_tls)=https_listeners().await?;

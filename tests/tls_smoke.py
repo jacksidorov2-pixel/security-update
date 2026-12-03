@@ -2,6 +2,9 @@
 """Exercise the built-in HTTPS listener with a temporary CA, separate routes and a real agent."""
 import json
 import hashlib
+import lzma
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import sqlite3
 from http.client import BadStatusLine
 import os
@@ -26,11 +29,13 @@ def available_port():
 def openssl(*args):
     subprocess.run(['openssl', *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-def call(base, path, token=None, body=None, status=200, context=None, method=None):
+def call(base, path, token=None, body=None, status=200, context=None, method=None, extra_headers=None):
     data = json.dumps(body).encode() if body is not None else None
     headers = {'Content-Type': 'application/json'}
     if token:
         headers['Authorization'] = 'Bearer ' + token
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(base + path, data=data, headers=headers,
                                  method=method or ('POST' if data is not None else 'GET'))
     try:
@@ -41,6 +46,43 @@ def call(base, path, token=None, body=None, status=200, context=None, method=Non
     except urllib.error.HTTPError as err:
         assert err.code == status, (path, err.code, status, err.read())
         return None
+
+def verify_interrupted_transfer(root, script, compressed):
+    """Use the served Bash downloader, with an intentionally broken TLS connection."""
+    helper=script.decode().split('download_agent() {',1)[1].split('\nmain() {',1)[0]
+    command='download_agent() {'+helper+'\ndownload_agent "$@"'
+    attempts=[]
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version='HTTP/1.1'
+        def log_message(self, *args): pass
+        def do_GET(self):
+            value=self.headers.get('Range'); attempts.append(value)
+            if len(attempts)==1:
+                self.send_response(200)
+                self.send_header('Content-Length',str(len(compressed)))
+                self.end_headers(); self.wfile.write(compressed[:1234]); self.wfile.flush()
+                self.close_connection=True
+                self.connection.shutdown(socket.SHUT_RDWR)
+            else:
+                assert value=='bytes=1234-',value
+                self.send_response(206)
+                self.send_header('Content-Length',str(len(compressed)-1234))
+                self.send_header('Content-Range',f'bytes 1234-{len(compressed)-1}/{len(compressed)}')
+                self.end_headers(); self.wfile.write(compressed[1234:]); self.wfile.flush()
+    server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
+    context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(root/'server.pem',root/'server.key')
+    server.socket=context.wrap_socket(server.socket,server_side=True)
+    th=threading.Thread(target=server.serve_forever,daemon=True); th.start()
+    try:
+        out=root/'interrupted-agent.xz'; auth=root/'transfer-test-auth'; auth.write_text('Authorization: Bearer test-fixture\n')
+        result=subprocess.run(['bash','-c',command,'download',f'https://127.0.0.1:{server.server_port}/binary',str(out),str(auth)],
+            env=dict(os.environ,CURL_CA_BUNDLE=str(root/'ca.pem')),timeout=25,capture_output=True,text=True)
+        assert result.returncode==0,result.stderr
+        assert len(attempts)==2 and attempts[1]=='bytes=1234-',attempts
+        assert out.read_bytes()==compressed
+    finally:
+        server.shutdown(); server.server_close(); th.join(timeout=3)
 
 def verify_install_api(root, http, https, tls, manifest, candidate):
     kp='/api/v1/admin/enrollment-keys'
@@ -60,6 +102,31 @@ def verify_install_api(root, http, https, tls, manifest, candidate):
     assert response==manifest
     b=tls(bt,token=key['key'])
     assert b==Path(candidate).read_bytes() and hashlib.sha256(b).hexdigest()==manifest['sha256'] and len(b)==manifest['size']
+    xz=bt+'/xz'
+    tls(xz,status=401)
+    tls(xz,token='0'*64,status=401)
+    tls('/install/binary/'+'0'*64+'/xz',token=key['key'],status=409)
+    compressed=tls(xz,token=key['key'])
+    assert lzma.decompress(compressed)==b and len(compressed)<len(b)
+    assert tls(xz,token=key['key'],status=206,extra_headers={'Range':'bytes=1234-'})==compressed[1234:]
+    assert tls(xz,token=key['key'],status=206,extra_headers={'Range':'bytes=0-63'})==compressed[:64]
+    tls(xz,token=key['key'],status=416,extra_headers={'Range':f'bytes={len(compressed)}-'})
+    # Resume a partial file using the actual HTTPS endpoint and the real script helper.
+    helper=script.decode().split('download_agent() {',1)[1].split('\nmain() {',1)[0]
+    part=root/'resumed-agent.xz'; part.write_bytes(compressed[:1234])
+    auth=root/'installer-auth'; auth.write_text('Authorization: Bearer '+key['key']+'\n'); auth.chmod(0o600)
+    subprocess.run(['bash','-c','download_agent() {'+helper+'\ndownload_agent "$@"','download',https+xz,str(part),str(auth)],
+                   env=dict(os.environ,CURL_CA_BUNDLE=str(root/'ca.pem')),check=True,timeout=25)
+    assert part.read_bytes()==compressed
+    verify_interrupted_transfer(root,script,compressed)
+    # Run the production bounded decompressor and verify it rejects altered data.
+    unpack=root/'installer-unpack'; unpack.mkdir(); (unpack/'manifest.json').write_text(json.dumps(manifest)); (unpack/'agent.xz').write_bytes(compressed)
+    code='import hashlib,json,lzma,pathlib,sys'+script.decode().split('import hashlib,json,lzma,pathlib,sys',1)[1].split('\nPY',1)[0]
+    subprocess.run(['python3','-c',code,str(unpack)],check=True)
+    assert (unpack/'agent').read_bytes()==b
+    (unpack/'agent.xz').write_bytes(lzma.compress(b[:-1]+bytes([b[-1]^1])))
+    assert subprocess.run(['python3','-c',code,str(unpack)],capture_output=True).returncode!=0
+    print(f'PASS: compressed installer {len(b)} -> {len(compressed)} bytes, HTTPS resume, interrupted connection retry, size and digest enforcement',flush=True)
     (root/'installer-pub.der').write_bytes(bytes.fromhex('302a300506032b6570032100'+manifest['public_key']))
     (root/'installer.sig').write_bytes(bytes.fromhex(manifest['signature']))
     payload='ISEC-AGENT-RELEASE-V1\n'+manifest['version']+'\nlinux\n'+manifest['arch']+'\n'+str(manifest['size'])+'\n'+manifest['sha256']+'\n'
@@ -72,15 +139,18 @@ def verify_install_api(root, http, https, tls, manifest, candidate):
     subprocess.run([candidate,'enroll','--server',https,'--ca-certificate',str(root/'ca.pem'),'--config',str(cfg),'--key-file',str(keyfile),'--defer-inventory'],check=True,timeout=60)
     assert next(k for k in call(http,kp,ADMIN)['keys'] if k['id']==key['id'])['uses']==1
     tls(mt,token=key['key'],status=401)
+    tls(xz,token=key['key'],status=401)
     enrolled=json.loads(cfg.read_text())
     assert tls('/api/v1/agent/'+enrolled['device_id']+'/status',token=enrolled['token'])['approval']=='pending'
     revoked=call(http,kp,ADMIN,{'label':'revoked test','ttl_minutes':60,'max_uses':1})
     call(http,kp+'/'+revoked['id']+'/revoke',ADMIN,{})
     tls(mt,token=revoked['key'],status=401)
+    tls(xz,token=revoked['key'],status=401)
     expired=call(http,kp,ADMIN,{'label':'expired test','ttl_minutes':60,'max_uses':1})
     with sqlite3.connect(root/'test.db') as db:
         db.execute('UPDATE enrollment_keys SET expires_at=0 WHERE id=?',(expired['id'],))
     tls(mt,token=expired['key'],status=401)
+    tls(xz,token=expired['key'],status=401)
     print('PASS: HTTPS installer script, published Ed25519 signature, exact binary SHA-256, enrollment key limits and actual registration',flush=True)
 
 def verify_managed_update(root, ca, http, https, device, tls):
@@ -99,7 +169,7 @@ def verify_managed_update(root, ca, http, https, device, tls):
     signing=root/'release-key'
     published=root/'agent-releases'
     subprocess.run(['target/debug/isec-server','release-keygen',str(signing)],check=True)
-    subprocess.run(['target/debug/isec-server','sign-agent-release',str(signing/'private.pkcs8'),candidate,'0.4.5','x86_64',str(published)],check=True)
+    subprocess.run(['target/debug/isec-server','sign-agent-release',str(signing/'private.pkcs8'),candidate,'0.4.6','x86_64',str(published)],check=True)
     manifest=json.loads((published/'current.json').read_text())
     ap='/api/v1/admin/devices/'+device['device_id']
     cfg=root/'root-updater.json'
@@ -147,16 +217,16 @@ def verify_managed_update(root, ca, http, https, device, tls):
         server_pub.write_bytes((signing/'agent-release.pub').read_bytes())
         job=call(http,ap+'/releases',ADMIN,{'sha256':manifest['sha256']})
         sudo(installed,'managed-update')  # signed payload, atomic install and report
-        assert subprocess.check_output([str(installed),'--version'],text=True).strip()=='0.4.5'
+        assert subprocess.check_output([str(installed),'--version'],text=True).strip()=='0.4.6'
         assert installed.read_bytes()==Path(candidate).read_bytes()
         assert previous.read_bytes()==old.read_bytes()
         rs=call(http,ap,ADMIN)['agent_releases']
         assert next(x for x in rs if x['id']==job['id'])['status']=='installed_pending_restart'
         sudo(installed,'managed-update')  # next timer invocation confirms actual new executable
         detail=call(http,ap,ADMIN)
-        assert detail['release_catalog']['managed_updater']['version']=='0.4.5'
+        assert detail['release_catalog']['managed_updater']['version']=='0.4.6'
         assert next(x for x in detail['agent_releases'] if x['id']==job['id'])['status']=='succeeded'
-        print('PASS: real root-only headless 0.4.4 -> 0.4.5 HTTPS auto-pin, immutable trust, agent replacement, backup and verified next execution',flush=True)
+        print('PASS: real root-only headless 0.4.5 -> 0.4.6 HTTPS auto-pin, immutable trust, agent replacement, backup and verified next execution',flush=True)
     finally:
         sudo('rm','-f',installed,previous,check=False)
         sudo('rm','-rf',protected,check=False)
@@ -217,9 +287,9 @@ with tempfile.TemporaryDirectory() as work:
                 time.sleep(.1)
         else:
             raise AssertionError(f'TLS listener did not start: {last_error}')
-        assert b'0.4.4' in call(http, '/')
-        assert portal('/healthz')['version']=='0.4.4'
-        assert b'0.4.4' in portal('/')
+        assert b'0.4.5' in call(http, '/')
+        assert portal('/healthz')['version']=='0.4.5'
+        assert b'0.4.5' in portal('/')
         assert b'function' in portal('/app.js')
         assert portal('/style.css')
         portal('/api/v1/admin/devices',status=401)

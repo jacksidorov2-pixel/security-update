@@ -6,6 +6,32 @@ set +x
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 fail() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
+# Download the XZ representation with HTTP Range resume. Limit the whole
+# transfer rather than aborting a healthy but slow connection after 3 minutes.
+download_agent() {
+    local url="$1" out="$2" auth="$3" attempt rc remaining
+    local deadline=$((SECONDS + 1800))
+    for attempt in 1 2 3 4; do
+        remaining=$((deadline - SECONDS))
+        (( remaining > 0 )) || return 28
+        if curl -q --proto '=https' --tlsv1.2 --connect-timeout 20 \
+            --max-time "$remaining" --speed-limit 256 --speed-time 90 \
+            --fail --show-error --progress-bar --continue-at - \
+            --header @"$auth" "$url" -o "$out"; then
+            return 0
+        else
+            rc=$?
+        fi
+        case "$rc" in
+            6|7|18|28|52|55|56|92) ;;
+            *) return "$rc" ;;
+        esac
+        (( attempt < 4 && SECONDS < deadline )) || return "$rc"
+        printf '\nСвязь прервана. Докачка, попытка %s из 4...\n' "$((attempt + 1))" >&2
+        sleep 2
+    done
+    return 1
+}
 main() {
     [[ $# -ge 2 && $# -le 3 ]] || fail 'Использование: install.sh HTTPS_SERVER REGISTRATION_KEY [USER]'
     [[ "$(id -u)" == 0 ]] || fail 'Первоначальная установка требует root (sudo).'
@@ -16,6 +42,7 @@ main() {
     for c in curl python3 openssl systemctl runuser getent install flock mktemp; do
         command -v "$c" >/dev/null || fail "Требуется $c."
     done
+    python3 -c 'import lzma' || fail 'Требуется Python 3 с поддержкой XZ (lzma).'
     [[ -d /run/systemd/system ]] || fail 'Требуется Linux с systemd.'
     python3 - "$server" <<'PY'
 import sys, urllib.parse
@@ -123,12 +150,20 @@ PY
         local published_version
         published_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$tmp/manifest.json")"
         printf 'Доступная подписанная версия: %s\n' "$published_version"
-        fetch "$server/install/binary/$(cat "$tmp/digest")" "$tmp/agent" || fail 'Не удалось скачать бинарник.'
+        printf 'Загрузка сжатой сборки агента (с докачкой):\n'
+        download_agent "$server/install/binary/$(cat "$tmp/digest")/xz" "$tmp/agent.xz" "$tmp/auth" || fail 'Не удалось скачать бинарник. Проверьте сеть и срок действия ключа регистрации.'
         python3 - "$tmp" <<'PY'
-import hashlib,json,pathlib,sys
+import hashlib,json,lzma,pathlib,sys
 p=pathlib.Path(sys.argv[1]);m=json.loads((p/"manifest.json").read_text());b=p/"agent"
-if b.stat().st_size!=m["size"] or hashlib.sha256(b.read_bytes()).hexdigest()!=m["sha256"]:
-    raise SystemExit("Контроль целостности агента не пройден.")
+# Limit unpacked bytes to the signed size; never execute partial downloads.
+remaining=m["size"]; digest=hashlib.sha256()
+with lzma.open(p/"agent.xz","rb") as src, b.open("wb") as dst:
+    while remaining:
+        chunk=src.read(min(65536,remaining))
+        if not chunk:raise SystemExit("Загрузка неполная или архив повреждён.")
+        dst.write(chunk);digest.update(chunk);remaining-=len(chunk)
+    if src.read(1) or digest.hexdigest()!=m["sha256"]:
+        raise SystemExit("Контроль целостности агента не пройден.")
 PY
         # The verified first-use trust anchor stays root-owned, and is never replaced.
         if [[ ! -e "$pin" ]]; then install -o root -g root -m 644 "$tmp/key.pub" "$pin"; fi

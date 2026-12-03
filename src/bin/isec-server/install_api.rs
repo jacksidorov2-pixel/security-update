@@ -34,3 +34,48 @@ pub(super) async fn binary(State(s):State<App>,h:HeaderMap,Path(sha):Path<String
     let bytes=tokio::task::spawn_blocking(move||release::binary(&s.release_dir,&m)).await.map_err(|_|bad("installation binary read failed"))?.map_err(|_|conflict("published installation binary missing or corrupt"))?;
     Ok(([(header::CONTENT_TYPE,"application/octet-stream")],bytes).into_response())
 }
+
+// Keep a single verified, deterministic XZ representation in memory. All
+// range requests for a digest refer to the same compressed bytes. The original
+// signed manifest and uncompressed binary remain the trust anchor.
+pub(super) type InstallCache=Arc<tokio::sync::Mutex<Option<(String,axum::body::Bytes)>>>;
+fn range_response(h:&HeaderMap,bytes:axum::body::Bytes)->Response{
+    let total=bytes.len();
+    let mut res=Response::builder().header(header::CONTENT_TYPE,"application/x-xz")
+        .header(header::CACHE_CONTROL,"no-store").header(header::ACCEPT_RANGES,"bytes");
+    if let Some(range)=h.get(header::RANGE){
+        let parsed=range.to_str().ok().and_then(|r|r.strip_prefix("bytes="))
+            .and_then(|r|r.split_once('-')).and_then(|(a,b)|{
+                let a=a.parse::<usize>().ok()?;
+                let b=if b.is_empty(){total.checked_sub(1)?}else{b.parse::<usize>().ok()?.min(total.checked_sub(1)?)};
+                (a<=b&&a<total).then_some((a,b))
+            });
+        let Some((a,b))=parsed else{
+            return res.status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE,format!("bytes */{total}"))
+                .body(axum::body::Body::empty()).unwrap();
+        };
+        res=res.status(StatusCode::PARTIAL_CONTENT).header(header::CONTENT_RANGE,format!("bytes {a}-{b}/{total}"));
+        let part=bytes.slice(a..=b);
+        return res.header(header::CONTENT_LENGTH,part.len()).body(axum::body::Body::from(part)).unwrap();
+    }
+    res.header(header::CONTENT_LENGTH,total).body(axum::body::Body::from(bytes)).unwrap()
+}
+pub(super) async fn compressed(State(s):State<App>,h:HeaderMap,Path(sha):Path<String>)->Result<Response,ApiError>{
+    authorize(&s,&h)?;
+    let m=published(&s)?;
+    if m.sha256!=sha{return Err(conflict("published installer changed; retry installation"))}
+    let mut cache=s.install_cache.lock().await;
+    if let Some((digest,bytes))=cache.as_ref(){if digest==&sha{return Ok(range_response(&h,bytes.clone()))}}
+    let dir=s.release_dir.clone();
+    let bytes=tokio::task::spawn_blocking(move||->Result<axum::body::Bytes,ApiError>{
+        use std::io::Write;
+        let raw=release::binary(&dir,&m).map_err(|_|conflict("published installation binary missing or corrupt"))?;
+        let mut encoder=xz2::write::XzEncoder::new(Vec::new(),1);
+        encoder.write_all(&raw).map_err(|_|bad("installation compression failed"))?;
+        let compressed=encoder.finish().map_err(|_|bad("installation compression failed"))?;
+        Ok(axum::body::Bytes::from(compressed))
+    }).await.map_err(|_|bad("installation binary read failed"))??;
+    *cache=Some((sha,bytes.clone()));
+    Ok(range_response(&h,bytes))
+}
