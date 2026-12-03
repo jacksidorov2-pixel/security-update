@@ -213,7 +213,7 @@ pub(super) fn policy_devices(s:&App,ids:&BTreeSet<String>)->Result<Vec<PolicyDev
         else if let Some(e)=matching(&snap,&m,&feed){
             row.status=e.status.clone();
             if e.status=="ok"&&e.counts["fetched_at"].as_i64().is_some_and(|t|now().saturating_sub(t)<=48*3600)&&feed_key.is_some(){
-                row.findings=e.findings.iter().map(|(cve,items)|PolicyFinding{cve:cve.clone(),priority:strongest(items),sources:items.iter().filter_map(|v|v["source_package"].as_str().map(str::to_owned)).collect(),fixes:e.fixes.get(cve).cloned().unwrap_or_default()}).collect();
+                row.findings=e.findings.iter().map(|(cve,items)|PolicyFinding{cve:cve.clone(),priority:{let p=strongest(items);if matches!(p.as_str(),"critical"|"high"|"medium"|"low"){p}else{"unknown".into()}},sources:items.iter().filter_map(|v|v["source_package"].as_str().map(str::to_owned)).collect(),fixes:e.fixes.get(cve).cloned().unwrap_or_default()}).collect();
             }else if row.status=="ok"{row.status="stale".into();}
         }
         result.push(row);

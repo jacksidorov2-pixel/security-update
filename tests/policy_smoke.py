@@ -10,7 +10,7 @@ with tempfile.TemporaryDirectory() as work:
     root=Path(work);dbpath=root/'test.db';archive=root/'fixture.tar.xz'
     env=dict(os.environ,ISEC_ADMIN_TOKEN=ADMIN,ISEC_VULN_SYNC='0',ISEC_LISTEN=f'127.0.0.1:{port}',ISEC_DB=str(dbpath))
     with tarfile.open(archive,'w:xz') as tar:
-        for i,(name,priority) in enumerate([('git','high'),('openvpn','critical'),('custom-agent','high'),('libdemo','medium')],start=1001):
+        for i,(name,priority) in enumerate([('git','high'),('openvpn','critical'),('custom-agent','high'),('libdemo','medium'),('libmeh','negligible')],start=1001):
             record={'id':f'UBUNTU-CVE-2025-{i}','severity':[{'type':'Ubuntu','score':priority}],
                     'affected':[{'package':{'ecosystem':'Ubuntu:24.04:LTS','name':name},'versions':['1.0'],'ranges':[{'type':'ECOSYSTEM','events':[{'introduced':'0'},{'fixed':'2.0'}]}]}]}
             raw=json.dumps(record).encode();info=tarfile.TarInfo('osv/cve/2025/'+record['id']+'.json');info.size=len(raw);tar.addfile(info,io.BytesIO(raw))
@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory() as work:
         ap='/api/v1/admin/devices';pp='/api/v1/admin/policies'
         a=call(ap,body={'label':'Policy Linux','platform':'linux'});b=call(ap,body={'label':'Manual Linux','platform':'linux'})
         id=a['device_id'];key=a['token'];agent='/api/v1/agent/'+id
-        names=['git','openvpn','custom-agent','libdemo']
+        names=['git','openvpn','custom-agent','libdemo','libmeh']
         snap={'protocol':1,'agent_version':'0.5.0','platform':'linux','hostname':'Policy Linux','os_version':'Ubuntu 24.04','arch':'x86_64','distro_id':'ubuntu','distro_version':'24.04','native_apt':True,
               'packages':[{'source':'apt','name':n+':amd64','version':'1.0','source_package':n,'source_version':'1.0'} for n in names],
               'available':[{'source':'apt','name':n+':amd64','target':'2.0'} for n in names],
@@ -65,7 +65,8 @@ with tempfile.TemporaryDirectory() as work:
         assert call(agent+'/patches/pending',key) is None
         g=get_group();assert g['sla']['critical']['total']==1 and g['sla']['critical']['excluded']==1
         assert g['sla']['high']['total']==2 and g['sla']['high']['fixable']==1
-        assert call(gp+'/sla')['total']==4
+        assert g['sla']['unknown']['total']==1
+        assert call(gp+'/sla')['total']==5
         # A device may only be in one group. No implicit reassignment.
         call(pp,body=dict(body,name='Other'),status=409)
         # SLA starts at first observation and survives repeated assessment.
@@ -118,11 +119,11 @@ with tempfile.TemporaryDirectory() as work:
         stale['packages'][0].pop('source_version')
         call(agent+'/inventory',key,stale)
         wait_for(lambda:run()['status']=='unassessed')
-        assert call(gp+'/sla')['total']==4
+        assert call(gp+'/sla')['total']==5
         snap['packages'][0]['version']='2.1';snap['packages'][0]['source_version']='2.1';snap['available']=snap['available'][1:]
         call(agent+'/inventory',key,snap)
         def remaining():
-            run();return call(gp+'/sla')['total']==3
+            run();return call(gp+'/sla')['total']==4
         wait_for(remaining)
         assert call(gp+'/sla?overdue=true')['total']==0
         # Manual update remains possible for protected packages.

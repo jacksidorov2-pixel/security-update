@@ -187,10 +187,15 @@ fn evaluate(s:&App,d:&registry::PolicyDevice,g:&Group)->Result<Value,ApiError>{
 }
 fn cycle(s:&App,only:Option<&str>)->Result<Value,ApiError>{
     let groups={let c=db(s)?;let ids=if let Some(id)=only{vec![id.to_owned()]}else{group_ids(&c)?};let mut out=Vec::new();for id in ids{if let Some(g)=read_group(&c,&id)?{out.push((members(&c,&id)?,g));}else if only.is_some(){return Err(missing())}}out};
-    let ids=groups.iter().flat_map(|(m,_)|m.iter().cloned()).collect::<BTreeSet<_>>();
-    let data=registry::policy_devices(s,&ids)?;
+    let ids=groups.iter().flat_map(|(m,_)|m.iter().cloned()).collect::<Vec<_>>();
     let groups_by_device:BTreeMap<_,_>=groups.iter().flat_map(|(m,g)|m.iter().map(move|id|(id.as_str(),g))).collect();
-    let mut results=Vec::new();for d in data{if let Some(g)=groups_by_device.get(d.id.as_str()){let result=evaluate(s,&d,g)?;results.push(json!({"device_id":d.id,"result":result}));}}
+    // Bound the cloned assessment working set even for large fleets.
+    let mut results=Vec::new();
+    for batch in ids.chunks(32){
+        let batch=batch.iter().cloned().collect::<BTreeSet<_>>();
+        let data=registry::policy_devices(s,&batch)?;
+        for d in data{if let Some(g)=groups_by_device.get(d.id.as_str()){let result=evaluate(s,&d,g)?;results.push(json!({"device_id":d.id,"result":result}));}}
+    }
     Ok(json!({"devices":results,"evaluated_at":now()}))
 }
 pub(super) async fn maintain(s:App){
