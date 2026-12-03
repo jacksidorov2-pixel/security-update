@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the built-in HTTPS listener with a temporary CA, separate routes and a real agent."""
 import json
+import hashlib
+import sqlite3
 from http.client import BadStatusLine
 import os
 import socket
@@ -40,6 +42,47 @@ def call(base, path, token=None, body=None, status=200, context=None, method=Non
         assert err.code == status, (path, err.code, status, err.read())
         return None
 
+def verify_install_api(root, http, https, tls, manifest, candidate):
+    kp='/api/v1/admin/enrollment-keys'
+    key=call(http,kp,ADMIN,{'label':'installer integration test','ttl_minutes':60,'max_uses':1})
+    mt='/install/manifest/x86_64'
+    bt='/install/binary/'+manifest['sha256']
+    script=tls('/install.sh')
+    assert b'@@USER_UNIT@@' not in script and b'@@UPDATER_UNIT@@' not in script and b'@@UPDATER_TIMER@@' not in script
+    assert b'--defer-inventory' in script and b'--version' in script
+    subprocess.run(['bash','-n'],input=script,check=True)
+    tls(mt,status=401)
+    tls(bt,status=401)
+    tls(mt,token='0'*64,status=401)
+    tls('/install/manifest/aarch64',token=key['key'],status=409)
+    tls('/install/binary/'+'0'*64,token=key['key'],status=409)
+    response=tls(mt,token=key['key'])
+    assert response==manifest
+    b=tls(bt,token=key['key'])
+    assert b==Path(candidate).read_bytes() and hashlib.sha256(b).hexdigest()==manifest['sha256'] and len(b)==manifest['size']
+    (root/'installer-pub.der').write_bytes(bytes.fromhex('302a300506032b6570032100'+manifest['public_key']))
+    (root/'installer.sig').write_bytes(bytes.fromhex(manifest['signature']))
+    payload='ISEC-AGENT-RELEASE-V1\n'+manifest['version']+'\nlinux\n'+manifest['arch']+'\n'+str(manifest['size'])+'\n'+manifest['sha256']+'\n'
+    (root/'installer.payload').write_text(payload)
+    openssl('pkeyutl','-verify','-pubin','-inkey',str(root/'installer-pub.der'),'-keyform','DER','-rawin','-in',str(root/'installer.payload'),'-sigfile',str(root/'installer.sig'))
+    assert next(k for k in call(http,kp,ADMIN)['keys'] if k['id']==key['id'])['uses']==0
+    # The download itself must never consume the key. Exercise enrollment of a real agent.
+    keyfile=root/'install-enrollment.key'; keyfile.write_text(key['key']); keyfile.chmod(0o600)
+    cfg=root/'installed-agent.json'
+    subprocess.run([candidate,'enroll','--server',https,'--ca-certificate',str(root/'ca.pem'),'--config',str(cfg),'--key-file',str(keyfile),'--defer-inventory'],check=True,timeout=60)
+    assert next(k for k in call(http,kp,ADMIN)['keys'] if k['id']==key['id'])['uses']==1
+    tls(mt,token=key['key'],status=401)
+    enrolled=json.loads(cfg.read_text())
+    assert tls('/api/v1/agent/'+enrolled['device_id']+'/status',token=enrolled['token'])['approval']=='pending'
+    revoked=call(http,kp,ADMIN,{'label':'revoked test','ttl_minutes':60,'max_uses':1})
+    call(http,kp+'/'+revoked['id']+'/revoke',ADMIN,{})
+    tls(mt,token=revoked['key'],status=401)
+    expired=call(http,kp,ADMIN,{'label':'expired test','ttl_minutes':60,'max_uses':1})
+    with sqlite3.connect(root/'test.db') as db:
+        db.execute('UPDATE enrollment_keys SET expires_at=0 WHERE id=?',(expired['id'],))
+    tls(mt,token=expired['key'],status=401)
+    print('PASS: HTTPS installer script, published Ed25519 signature, exact binary SHA-256, enrollment key limits and actual registration',flush=True)
+
 def verify_managed_update(root, ca, http, https, device, tls):
     """Run the same fixed-path, root-only command as the timer on an ephemeral CI runner."""
     candidate = os.environ.get('ISEC_MANAGED_TEST_BINARY')
@@ -56,7 +99,7 @@ def verify_managed_update(root, ca, http, https, device, tls):
     signing=root/'release-key'
     published=root/'agent-releases'
     subprocess.run(['target/debug/isec-server','release-keygen',str(signing)],check=True)
-    subprocess.run(['target/debug/isec-server','sign-agent-release',str(signing/'private.pkcs8'),candidate,'0.4.4','x86_64',str(published)],check=True)
+    subprocess.run(['target/debug/isec-server','sign-agent-release',str(signing/'private.pkcs8'),candidate,'0.4.5','x86_64',str(published)],check=True)
     manifest=json.loads((published/'current.json').read_text())
     ap='/api/v1/admin/devices/'+device['device_id']
     cfg=root/'root-updater.json'
@@ -91,6 +134,7 @@ def verify_managed_update(root, ca, http, https, device, tls):
         server_pub=published/'agent-release.pub'
         server_pub.write_bytes((signing/'agent-release.pub').read_bytes())
         assert tls(signing_path,token=device['token'])=={'public_key':manifest['public_key']}
+        verify_install_api(root,http,https,tls,manifest,candidate)
         sudo(installed,'managed-update')  # auto-pin and actual heartbeat
         local_pub=protected/'agent-release.pub'
         assert local_pub.read_bytes()==server_pub.read_bytes()
@@ -103,16 +147,16 @@ def verify_managed_update(root, ca, http, https, device, tls):
         server_pub.write_bytes((signing/'agent-release.pub').read_bytes())
         job=call(http,ap+'/releases',ADMIN,{'sha256':manifest['sha256']})
         sudo(installed,'managed-update')  # signed payload, atomic install and report
-        assert subprocess.check_output([str(installed),'--version'],text=True).strip()=='0.4.4'
+        assert subprocess.check_output([str(installed),'--version'],text=True).strip()=='0.4.5'
         assert installed.read_bytes()==Path(candidate).read_bytes()
         assert previous.read_bytes()==old.read_bytes()
         rs=call(http,ap,ADMIN)['agent_releases']
         assert next(x for x in rs if x['id']==job['id'])['status']=='installed_pending_restart'
         sudo(installed,'managed-update')  # next timer invocation confirms actual new executable
         detail=call(http,ap,ADMIN)
-        assert detail['release_catalog']['managed_updater']['version']=='0.4.4'
+        assert detail['release_catalog']['managed_updater']['version']=='0.4.5'
         assert next(x for x in detail['agent_releases'] if x['id']==job['id'])['status']=='succeeded'
-        print('PASS: real root-only headless 0.4.3 -> 0.4.4 HTTPS auto-pin, immutable trust, agent replacement, backup and verified next execution',flush=True)
+        print('PASS: real root-only headless 0.4.4 -> 0.4.5 HTTPS auto-pin, immutable trust, agent replacement, backup and verified next execution',flush=True)
     finally:
         sudo('rm','-f',installed,previous,check=False)
         sudo('rm','-rf',protected,check=False)
@@ -173,9 +217,9 @@ with tempfile.TemporaryDirectory() as work:
                 time.sleep(.1)
         else:
             raise AssertionError(f'TLS listener did not start: {last_error}')
-        assert b'0.4.3' in call(http, '/')
-        assert portal('/healthz')['version']=='0.4.3'
-        assert b'0.4.3' in portal('/')
+        assert b'0.4.4' in call(http, '/')
+        assert portal('/healthz')['version']=='0.4.4'
+        assert b'0.4.4' in portal('/')
         assert b'function' in portal('/app.js')
         assert portal('/style.css')
         portal('/api/v1/admin/devices',status=401)
@@ -194,6 +238,7 @@ with tempfile.TemporaryDirectory() as work:
             tls(path, token=ADMIN, status=404)
         tls('/api/v1/admin/enrollment-keys', token=ADMIN, body={}, status=404)
         tls('/api/v1/ingest/findings', token=INGEST, body={}, status=404)
+        portal('/install.sh', status=404)
         try:
             call(https, '/healthz')  # default roots must not accept our private CA
         except urllib.error.URLError as e:

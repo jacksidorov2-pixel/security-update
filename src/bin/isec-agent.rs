@@ -59,7 +59,7 @@ async fn hardware_uuid(platform:Platform)->Option<String>{
     if parsed.is_nil(){None}else{Some(parsed.to_string())}
 }
 async fn enroll(mut args:impl Iterator<Item=String>)->Result<(),Error>{
-    let mut config=None;let mut server=None;let mut key_file=None;let updater:Option<String>=None;let mut ca=None;let mut local=false;
+    let mut config=None;let mut server=None;let mut key_file=None;let updater:Option<String>=None;let mut ca=None;let mut local=false;let mut defer_inventory=false;
     while let Some(flag)=args.next(){match flag.as_str(){
         "--config"=>config=Some(PathBuf::from(args.next().ok_or("missing configuration path")?)),
         "--server"=>server=Some(args.next().ok_or("missing server URL")?),
@@ -67,6 +67,7 @@ async fn enroll(mut args:impl Iterator<Item=String>)->Result<(),Error>{
         "--updater-path"=>return Err("legacy updater removed; no shell file required".into()),
         "--ca-certificate"=>ca=Some(args.next().ok_or("missing CA certificate path")?),
         "--allow-local-http"=>local=true,
+        "--defer-inventory"=>defer_inventory=true,
         _=>return Err("unknown enrollment option".into())
     }}
     let path=config.ok_or("--config is required")?;let server=server.ok_or("--server is required")?;private_parent(&path)?;
@@ -95,7 +96,7 @@ async fn enroll(mut args:impl Iterator<Item=String>)->Result<(),Error>{
     if answer.get("device_id").and_then(Value::as_str)!=Some(cfg.device_id.as_str())||!matches!(state,"approved"|"pending"){return Err("invalid enrollment response".into())}
     std::fs::hard_link(&pending,&path)?;std::fs::remove_file(&pending)?;
     println!("Устройство зарегистрировано: {}",cfg.device_id);
-    if state=="pending"{println!("Ожидает одобрения в портале. Запустите агент в фоновом режиме.")}else{println!("Устройство одобрено. Конфигурация сохранена.");if let Err(e)=agent.send_inventory().await{eprintln!("Первая инвентаризация не отправлена; повторится при запуске агента: {e}")}}
+    if state=="pending"{println!("Ожидает одобрения в портале. Запустите агент в фоновом режиме.")}else{println!("Устройство одобрено. Конфигурация сохранена.");if !defer_inventory{if let Err(e)=agent.send_inventory().await{eprintln!("Первая инвентаризация не отправлена; повторится при запуске агента: {e}")}}}
     Ok(())
 }
 fn unprivileged()->Result<(),Error>{if !cfg!(any(target_os="linux",target_os="macos")){return Err("only Linux and macOS are supported".into())}let id=if Path::new("/usr/bin/id").is_file(){"/usr/bin/id"}else{"/bin/id"};let r=std::process::Command::new(id).arg("-u").output()?;if !r.status.success()||String::from_utf8_lossy(&r.stdout).trim()=="0"{return Err("do not start the agent as root; run under the employee or a dedicated unprivileged account".into())}Ok(())}

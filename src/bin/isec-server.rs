@@ -9,6 +9,7 @@ use std::{sync::{Arc,Mutex,MutexGuard},collections::{BTreeMap,BTreeSet},net::Soc
 use uuid::Uuid;
 #[path="isec-server/patch_api.rs"] mod patch_api;
 #[path="isec-server/release_api.rs"] mod release_api;
+#[path="isec-server/install_api.rs"] mod install_api;
 
 #[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,release_dir:std::path::PathBuf}
 #[derive(Debug)]struct ApiError(StatusCode,&'static str);
@@ -137,6 +138,9 @@ async fn secure_headers(req:Request<axum::body::Body>,next:Next)->Response{let m
 // Separate native TLS sockets for enrolled agents and the operator portal.
 fn agent_routes()->Router<App>{
     Router::new()
+        .route("/install.sh",get(install_api::script))
+        .route("/install/manifest/{arch}",get(install_api::manifest))
+        .route("/install/binary/{sha}",get(install_api::binary))
         .route("/api/v1/enroll",post(enroll).layer(DefaultBodyLimit::max(16*1024)))
         .route("/api/v1/agent/{id}/status",get(agent_status))
         .route("/api/v1/agent/{id}/inventory",post(submit_inventory))

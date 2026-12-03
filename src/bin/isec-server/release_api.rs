@@ -42,7 +42,7 @@ fn decode(s:&str)->Result<Manifest,ApiError>{
     let m:Manifest=serde_json::from_str(s).map_err(|_|bad("invalid release manifest"))?;
     m.verify(&m.public_key).map_err(|_|bad("invalid release signature"))?;Ok(m)
 }
-fn published_key(s:&App)->Result<String,ApiError>{
+pub(super) fn published_key(s:&App)->Result<String,ApiError>{
     let bytes=release::read_bounded(&s.release_dir.join("agent-release.pub"),256)
         .map_err(|_|conflict("operator has not published the agent signing public key"))?;
     let key=String::from_utf8(bytes).map_err(|_|conflict("invalid published signing public key"))?.trim().to_owned();
