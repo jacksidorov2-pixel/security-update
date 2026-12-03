@@ -33,9 +33,6 @@ jobs:
           cp target/managed-test-Cargo.lock Cargo.lock
           cp target/managed-old target/debug/isec-agent
           ISEC_MANAGED_TEST_BINARY="$PWD/target/managed-candidate" python3 tests/tls_smoke.py
-      - name: Verify live Canonical OSV archive
-        run: python3 tests/osv_live_smoke.py
-        timeout-minutes: 10
       - run: node --check web/app.js
       - run: cargo build --release --bins
       - name: Stage pilot bundle
@@ -46,6 +43,9 @@ jobs:
         with:
           name: isec-linux-x86_64
           path: dist/
+      - name: Verify live Canonical OSV archive
+        run: python3 tests/osv_live_smoke.py
+        timeout-minutes: 10
   macos:
     if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
