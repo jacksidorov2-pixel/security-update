@@ -84,7 +84,7 @@ pub fn trusted_path(path:&Path,file:bool)->Result<(),Error>{
     if !path.is_absolute(){return Err("trusted path must be absolute".into())}
     for (n,p) in path.ancestors().enumerate(){
         let m=std::fs::symlink_metadata(p)?;
-        if m.uid()!=0||m.mode()&0o022!=0||(if n==0&&file{!m.is_file()}else{!m.is_dir()}){return Err("trusted path is not a protected root-owned file/directory".into())}
+        if m.uid()!=0||m.mode()&0o022!=0||(if n==0&&file{!m.is_file()}else{!m.is_dir()}){return Err(format!("trusted path {} is not protected (uid={}, mode={:o})",p.display(),m.uid(),m.mode()&0o7777).into())}
     }
     Ok(())
 }

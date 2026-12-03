@@ -5,6 +5,7 @@ from http.client import BadStatusLine
 import os
 import socket
 import ssl
+import stat
 import subprocess
 import tempfile
 import time
@@ -62,7 +63,19 @@ def verify_managed_update(root, ca, http, https, device, tls):
     cfg.write_text(json.dumps(dict(device,ca_certificate='/etc/isec-update/server-ca.pem')))
     cfg.chmod(0o600)
     old=Path('target/debug/isec-agent')
+    # Hosted CI images can have developer-writable /usr/local directories.
+    # Temporarily establish production-style ownership only in this disposable
+    # runner; never relax the program's production trust checks.
+    changed=[]
     try:
+        for directory in (Path('/usr/local'),Path('/usr/local/bin')):
+            m=directory.lstat()
+            assert stat.S_ISDIR(m.st_mode), f'not a real directory: {directory}'
+            print(f'CI trust directory {directory}: uid={m.st_uid} gid={m.st_gid} mode={stat.S_IMODE(m.st_mode):o}',flush=True)
+            if m.st_uid!=0 or m.st_mode&0o022:
+                changed.append((directory,m.st_uid,m.st_gid,stat.S_IMODE(m.st_mode)))
+                sudo('chown','root:root',directory)
+                sudo('chmod',f'{stat.S_IMODE(m.st_mode)&~0o022:o}',directory)
         sudo('install','-d','-o','root','-g','root','-m','755',protected)
         sudo('install','-o','root','-g','root','-m','644',ca,protected/'server-ca.pem')
         sudo('install','-o','root','-g','root','-m','644',signing/'agent-release.pub',protected/'agent-release.pub')
@@ -86,6 +99,9 @@ def verify_managed_update(root, ca, http, https, device, tls):
     finally:
         sudo('rm','-f',installed,previous,check=False)
         sudo('rm','-rf',protected,check=False)
+        for directory,uid,gid,mode in reversed(changed):
+            sudo('chown',f'{uid}:{gid}',directory,check=False)
+            sudo('chmod',f'{mode:o}',directory,check=False)
 
 with tempfile.TemporaryDirectory() as work:
     root = Path(work)
