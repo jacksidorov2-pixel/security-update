@@ -1,12 +1,11 @@
-# ISEC Security Update Center · 0.4.0
+# ISEC Security Update Center · 0.4.1
 
 Самостоятельный пилот центра управления уязвимостями и обновлениями на Rust.
-Один сервер и кроссплатформенный агент. В этой версии нативная установка
-и оценка CVE реализованы для **Ubuntu APT**. Инвентаризация Linux/macOS,
+Один сервер и кроссплатформенный агент. В этой версии нативная установка реализована для **Ubuntu APT и Snap**, оценка CVE — для стандартных Ubuntu APT-пакетов. Инвентаризация Linux/macOS,
 регистрация, HTTPS и существующие данные сохраняются. Никаких внешних
 updater-скриптов, удалённых shell-команд или интеграции с Lansweeper.
 
-## Что делает 0.4.0
+## Что делает 0.4.1
 
 - Агент с отдельным токеном отправляет инвентаризацию, включая архитектуру
   пакетов APT, исходные имена и версии, дистрибутив и доступные кандидаты;
@@ -53,9 +52,7 @@ updater-скриптов, удалённых shell-команд или инте�
 
 ### Ограничения первого пилота
 
-Ubuntu стандартные APT-пакеты, только уже установленные пакеты; новые
-зависимости и смена релиза требуют отдельной реализации. Snap, Flatpak,
-RPM, Homebrew и Apple пока доступны для инвентаризации, не для установки.
+Ubuntu APT и Snap, только уже установленные пакеты; новые APT-зависимости и смена релиза требуют отдельной реализации. Flatpak, RPM, Homebrew и Apple пока доступны для инвентаризации, не для установки. Snap поддерживается для подписанных ревизий, предложенных Snap Store; snapd может управлять зависимостями базовых/content snaps самостоятельно. Отчёт проверяет точные запрошенные версии.
 Ubuntu Pro/ESM, ПО вне Ubuntu archive, браузеры в Snap/DMG, CVSS NVD,
 CISA KEV и полное покрытие CVE будут добавлены позже. OSV содержит
 в том числе записи с неоконченной оценкой, поэтому отчёт — не аттестация
@@ -81,7 +78,7 @@ cargo build --release --bins
 CI выполняет unit и API smoke-тесты; они не устанавливают реальные
 пакеты и не тестируют графический запрос пароля.
 
-## Обновление существующего тестового сервера (0.2.x)
+## Обновление существующего тестового сервера (0.2.x / 0.4.0)
 
 Не нужно заново регистрировать устройство. Не меняйте TLS-конфигурацию, токен,
 `ISEC_LISTEN` и `ISEC_DB`. Сначала распакуйте новый артефакт, найдите бинарники:
@@ -97,10 +94,10 @@ find . -type f -name isec-server
 ```bash
 test -f ./isec-server
 sudo systemctl stop isec-server
-sudo cp -a /usr/local/bin/isec-server /usr/local/bin/isec-server.bak-0.2
-sudo cp -a /var/lib/isec-update/isec.db /var/lib/isec-update/isec.db.bak-0.2
+sudo cp -a /usr/local/bin/isec-server /usr/local/bin/isec-server.bak-prev
+sudo cp -a /var/lib/isec-update/isec.db /var/lib/isec-update/isec.db.bak-prev
 for f in /var/lib/isec-update/isec.db-wal /var/lib/isec-update/isec.db-shm; do
-  if sudo test -e "$f"; then sudo cp -a "$f" "$f.bak-0.2"; fi
+  if sudo test -e "$f"; then sudo cp -a "$f" "$f.bak-prev"; fi
 done
 sudo install -o root -g root -m 755 ./isec-server /usr/local/bin/isec-server
 sudo systemctl start isec-server
@@ -109,7 +106,7 @@ curl -fsS http://127.0.0.1:8080/healthz; echo
 sudo journalctl -u isec-server -n 40 --no-pager
 ```
 
-Ожидается `"version":"0.4.0"`. Старый `ISEC_INGEST_TOKEN` или
+Ожидается `"version":"0.4.1"`. Старый `ISEC_INGEST_TOKEN` или
 `ISEC_UPDATER_BUNDLE` в env игнорируются. Удалять прежние данные не нужно.
 Ожидайте лог `Canonical Ubuntu OSV feed refreshed` (может занять
 несколько минут и сотни МБ диска). Если база недоступна, портал работает,
@@ -135,7 +132,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8080:127.0.0.1:8080 esidorov@185
 ```bash
 test -f ./isec-agent
 systemctl --user stop isec-agent
-sudo cp -a /usr/local/bin/isec-agent /usr/local/bin/isec-agent.bak-0.2
+sudo cp -a /usr/local/bin/isec-agent /usr/local/bin/isec-agent.bak-prev
 sudo install -o root -g root -m 755 ./isec-agent /usr/local/bin/isec-agent
 # На рабочей станции с GUI (не нужно на сервере без GUI):
 sudo apt-get install -y zenity pkexec
@@ -172,7 +169,7 @@ isec-agent refresh --config ~/.config/isec-update/agent.json
 ```
 
 Для теста откройте карточку устройства → «Обновления», выберите
-простой пакет/согласованный набор из списка, нажмите «Одобрить выбранные».
+простой пакет APT или Snap/согласованный набор из списка, нажмите «Одобрить выбранные».
 На устройстве должно появиться окно. «Напомнить через 4 часа» — в
 задании меняется срок и счётчик. Для немедленного интерактивного
 теста независимо от срока:
@@ -198,6 +195,98 @@ isec-agent enroll --server https://YOUR_SERVER:8443 --config ~/.config/isec-upda
 используйте `--ca-certificate /path/to/ca.pem`; проверка сертификата не
 отключается. У каждого агента индивидуальный токен. Установка user unit
 как выше, `systemctl --user enable --now isec-agent`.
+
+## Новое в 0.4.1: Snap, диагностика OSV и обновление агента
+
+- Доступные Snap (например, core22 и firmware-updater) теперь можно
+  выбирать и одобрять. Требуется новый агент и свежий снимок, где
+  `native_snap=true`. Старый 0.4.0 по-прежнему поддерживает только APT.
+  Ревизия проверяется перед установкой и перед каждым вызовом
+  `snap refresh --revision=<ревизия> <имя>`; активное приложение может
+  помешать обновлению. Отчёт включает источник и реальную новую ревизию.
+- Вкладка «Уязвимости» показывает скачивание, импорт, время последней
+  попытки и текст ошибки; кнопка «Синхронизировать базу» запускает
+  повторную попытку. Действующий кэш сохраняется при сбое.
+- Синхронизация проверяется реальным архивом Canonical в CI. На VPS
+  доступ к внешнему HTTPS и свободное место всё равно должны быть.
+  Для диагностики: `sudo journalctl -u isec-server -n 100 --no-pager`.
+- Если VPS не может скачать архив, скачайте его с доверенного рабочего
+  места по официальному HTTPS URL, передайте на VPS и импортируйте
+  локально. Остановите сервер перед импортом; используйте тот же DB путь
+  и пользователя службы:
+  ```bash
+  sudo systemctl stop isec-server
+  sudo -u isec-update env ISEC_DB=/var/lib/isec-update/isec.db     /usr/local/bin/isec-server import-osv /var/lib/isec-update/osv-all.tar.xz
+  sudo systemctl start isec-server
+  ```
+  Предварительно установите файл архива с правами чтения для isec-update.
+  Для прямой проверки скачивания аналогично используйте команду
+  `sync-osv` без пути к архиву.
+
+### Централизованное обновление самого агента (Linux x86_64 / aarch64)
+
+Старый 0.4.0 не способен обновить себя по заданию. **Один раз** установите
+0.4.1 вручную и закрепите публичный ключ подписи. Последующие версии
+доставляются самим сервером по HTTPS. Подпись Ed25519 охватывает версию,
+архитектуру, размер и SHA-256 бинарника. Установщик повторно проверяет
+подпись после повышения привилегий, запрещает downgrade и атомарно
+заменяет только `/usr/local/bin/isec-agent`. Старый бинарник сохраняется
+как `isec-agent.previous`. Настройки и учётная запись не меняются.
+Установка требует локального согласия и штатного sudo/PolicyKit,
+а новая версия подтверждается после перезапуска службы.
+
+**1. Один раз на VPS под учётной записью оператора (не service user):**
+
+```bash
+umask 077
+/usr/local/bin/isec-server release-keygen ~/isec-release-key
+```
+
+Сохраните `~/isec-release-key/private.pkcs8` отдельно и ограничьте доступ.
+Не передавайте ключ подписи агентам и не помещайте его в каталог сервиса
+или GitHub. Только публичный `agent-release.pub` переносится на устройства.
+
+**2. Один раз на тестовом устройстве (после установки агента 0.4.1):**
+
+```bash
+sudo install -d -o root -g root -m 755 /etc/isec-update
+sudo install -o root -g root -m 644 ./agent-release.pub /etc/isec-update/agent-release.pub
+systemctl --user restart isec-agent
+```
+
+Сверьте публичный ключ с исходным файлом оператора. Новая инвентаризация
+сообщит отпечаток ключа. Не менять существующий ключ без отдельной
+процедуры ротации доверия.
+
+**3. Публикация будущей сборки на VPS (например, 0.4.2):**
+
+Перенесите именно бинарник будущей сборки в каталог оператора, проверьте
+его происхождение и версию (`./isec-agent --version`; для другой
+архитектуры сверяйте метаданные сборки). Затем подпишите и опубликуйте:
+
+```bash
+/usr/local/bin/isec-server sign-agent-release   ~/isec-release-key/private.pkcs8 ./isec-agent 0.4.2 x86_64 ~/isec-published
+sudo install -d -o root -g isec-update -m 750 /var/lib/isec-update/agent-releases
+sudo install -o root -g isec-update -m 640 ~/isec-published/*.bin /var/lib/isec-update/agent-releases/
+sudo install -o root -g isec-update -m 640 ~/isec-published/current.json /var/lib/isec-update/agent-releases/current.json
+```
+
+Заменять current.json нужно последним, уже после бинарника. Храните прежние
+бинарники по SHA-256, пока назначенные релизы не завершены. Портал читает
+каталог при открытии карточки. Перезапуск сервера для публикации не нужен.
+
+**4. В портале** выберите устройство → «Агент» → «Назначить обновление
+агента». Если агент новый, архитектура совпадает и ключ закреплён,
+кнопка активна. Сотрудник увидит запрос. Для headless-устройства:
+```bash
+isec-agent update-agent --config ~/.config/isec-update/agent.json
+```
+
+После согласия/авторизации агент проверит подпись, заменит бинарник и
+перезапустит службу. Статус «Ожидает запуска новой версии» меняется на успех
+только после инвентаризации с новой версией. Если сервис не запускается,
+локально восстановите `/usr/local/bin/isec-agent.previous` и проверьте журнал;
+сервер не должен автоматически откатывать или повторять установку.
 
 ## Проверки
 

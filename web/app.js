@@ -1,6 +1,6 @@
 'use strict';
 const $=id=>document.getElementById(id);let token='',devices=[],selected=null,detail=null,tab='inventory',busy=false,epoch=0;
-const labels={queued:'В очереди',leased:'Получено агентом',awaiting_user:'Ожидает сотрудника',running:'Установка выполняется',succeeded:'Команда завершена',failed:'Ошибка',manual_review:'Ручная проверка',reboot_required:'Нужна перезагрузка',cancelled:'Отменено',expired:'Истекло',ok:'Проверено',cached:'Кэш',unavailable:'Не подтверждено',not_supported:'Не поддерживается'};
+const labels={queued:'В очереди',leased:'Получено агентом',awaiting_user:'Ожидает сотрудника',running:'Установка выполняется',succeeded:'Команда завершена',failed:'Ошибка',manual_review:'Ручная проверка',reboot_required:'Нужна перезагрузка',installed_pending_restart:'Ожидает запуска новой версии',cancelled:'Отменено',expired:'Истекло',ok:'Проверено',cached:'Кэш',unavailable:'Не подтверждено',not_supported:'Не поддерживается'};
 function el(tag,cls='',text=''){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==''&&text!=null)e.textContent=String(text);return e}
 function add(parent,...children){for(const c of children)parent.append(c);return parent}
 function pill(text,kind=''){return el('span','pill '+kind,text)}
@@ -25,27 +25,45 @@ async function approveUpdates(d,updates){
 function drawUpdates(c,d,inv){
   title(c,'Каталог доступных обновлений');
   const checked=checkedUpdates.get(d.id)||new Map();checkedUpdates.set(d.id,checked);
-  const supported=inv.native_apt===true&&!d.revoked&&d.approval==='approved';
+  const supported=p=>!d.revoked&&d.approval==='approved'&&((p.source==='apt'&&inv.native_apt===true)||(p.source==='snap'&&inv.native_snap===true));
+  const key=p=>p.source+':'+p.name;
   const affected=new Map();for(const x of (detail.assessment?.items||[])){for(const n of x.binaries){const prev=affected.get(n)||[];prev.push(x);affected.set(n,prev)}}
-  const installed=new Map(inv.packages.filter(p=>p.source==='apt').map(p=>[p.name,p.version]));
-  const candidates=inv.available.filter(p=>p.source==='apt'&&installed.has(p.name)&&installed.get(p.name)!==p.target);
-  const allowed=new Map(candidates.map(p=>[p.name,{name:p.name,installed:installed.get(p.name),target:p.target}]));
+  const installed=new Map(inv.packages.map(p=>[key(p),p.version]));
+  const exactSnap=v=>typeof v==='string'&&/^\S+@rev[1-9]\d{0,9}$/.test(v);
+  const candidates=inv.available.filter(p=>supported(p)&&installed.has(key(p))&&installed.get(key(p))!==p.target&&(p.source!=='snap'||exactSnap(p.target)&&exactSnap(installed.get(key(p)))));
+  const allowed=new Map(candidates.map(p=>[key(p),{source:p.source,name:p.name,installed:installed.get(key(p)),target:p.target}]));
   for(const [name,v] of checked){const current=allowed.get(name);if(!current||current.target!==v.target||current.installed!==v.installed)checked.delete(name)}
-  c.append(el('p','muted',supported?'Выберите точные версии APT, которые разрешено установить. При необходимости зависимостей вне выбранного плана установка будет остановлена.':'Нативная установка пока доступна только с агентом 0.4.0 на Ubuntu; другие источники — инвентаризация.'));
+  c.append(el('p','muted','Одобряются точные версии APT и ревизии Snap. APT не устанавливает незапланированные зависимости; Snap использует штатный менеджер snapd.'));
+  if(!inv.native_snap&&inv.available.some(p=>p.source==='snap'))c.append(el('p','warning','Обновления Snap найдены, но для установки требуется агент 0.4.1 и успешное сканирование Snap.'));
+  if(!candidates.length)c.append(el('p','muted','Нет доступных для одобрения обновлений. Источники только для обзора не включаются в задание.'));
   const actions=el('div','actions'),count=el('span','muted');
   const approve=button('Одобрить выбранные',()=>approveUpdates(d,Array.from(checked.values())),'primary');
-  const updateCount=()=>{count.textContent='Выбрано: '+checked.size;approve.disabled=!supported||!checked.size||checked.size>100};
+  const updateCount=()=>{count.textContent='Выбрано: '+checked.size;approve.disabled=!checked.size||checked.size>100};
   const field=el('input');field.placeholder='Поиск по пакету';const list=el('div','detail-list');
   const draw=()=>{list.replaceChildren();const q=field.value.toLowerCase();const found=inv.available.filter(p=>p.name.toLowerCase().includes(q)||p.source.toLowerCase().includes(q));for(const p of found.slice(0,300)){
-    const item=el('div','list-row'),left=el('div'),selectable=supported&&p.source==='apt'&&allowed.has(p.name);
-    if(selectable){const box=el('input','check');box.type='checkbox';box.checked=checked.has(p.name);box.setAttribute('aria-label','Выбрать '+p.name);box.addEventListener('change',()=>{if(box.checked)checked.set(p.name,allowed.get(p.name));else checked.delete(p.name);updateCount()});left.append(box)}
-    left.append(el('b','',p.name),el('small','',p.source+(selectable?' · '+installed.get(p.name):' · только обзор')));const risks=affected.get(p.name)||[];if(risks.length)left.append(el('small','','Совпадений CVE: '+risks.length+' · '+[...new Set(risks.map(x=>x.priority))].join(', ')));list.append(add(item,left,el('div','value',p.target)))}
+    const k=key(p),item=el('div','list-row'),left=el('div'),selectable=allowed.has(k);
+    if(selectable){const box=el('input','check');box.type='checkbox';box.checked=checked.has(k);box.setAttribute('aria-label','Выбрать '+p.source+' '+p.name);box.addEventListener('change',()=>{if(box.checked)checked.set(k,allowed.get(k));else checked.delete(k);updateCount()});left.append(box)}
+    left.append(el('b','',p.name),el('small','',p.source+(selectable?' · '+installed.get(k):' · только обзор')));const risks=p.source==='apt'?(affected.get(p.name)||[]):[];if(risks.length)left.append(el('small','','Совпадений CVE: '+risks.length+' · '+[...new Set(risks.map(x=>x.priority))].join(', ')));list.append(add(item,left,el('div','value',p.target)))}
     if(!found.length)list.append(el('p','empty','Нет найденных обновлений. Проверьте статус индексов.'));if(found.length>300)list.append(el('p','muted','Показано 300 из '+found.length));updateCount()};
-  actions.append(approve,button('Выбрать первые 100 APT',()=>{checked.clear();for(const p of candidates.slice(0,100))checked.set(p.name,allowed.get(p.name));draw()}),button('Снять выбор',()=>{checked.clear();draw()}),count);
-  if(supported)c.append(actions);c.append(field,list);field.addEventListener('input',draw);draw()
+  const all=button('Выбрать первые 100 доступных',()=>{checked.clear();for(const p of candidates.slice(0,100))checked.set(key(p),allowed.get(key(p)));draw()});all.disabled=!candidates.length;
+  actions.append(approve,all,button('Снять выбор',()=>{checked.clear();draw()}),count);
+  if(!d.revoked&&d.approval==='approved')c.append(actions);c.append(field,list);field.addEventListener('input',draw);draw()
 }
-function drawVulnerabilities(c,a){
+function drawVulnerabilities(c,a,feed){
   title(c,'Уязвимости · Ubuntu OSV');
+  const phases={idle:'Ожидание синхронизации',queued:'В очереди',downloading:'Загрузка базы',importing:'Импорт в SQLite',ready:'Синхронизация завершена',error:'Ошибка синхронизации',disabled:'Синхронизация отключена'};
+  if(feed){
+    const active=['queued','downloading','importing'].includes(feed.phase);
+    const line=el('div','actions');line.append(pill(phases[feed.phase]||feed.phase,feed.phase==='ready'?'ok':feed.phase==='error'?'bad':'warning'));
+    const sync=button('↻ Синхронизировать базу',async()=>{sync.disabled=true;try{await api('/vulnerability-feed','POST',{});await refresh()}catch(e){error(e);sync.disabled=false}});sync.disabled=active||feed.phase==='disabled';line.append(sync);c.append(line);
+    if(feed.attempt_at)c.append(el('small','muted','Последняя попытка: '+time(feed.attempt_at)));
+    if(feed.phase==='downloading'||feed.phase==='importing'){
+      const mb=n=>(n/1048576).toFixed(1)+' МБ';
+      c.append(el('p','muted','Получено: '+mb(feed.downloaded||0)+(feed.total?' / '+mb(feed.total):'')));
+    }
+    if(feed.rows!=null)c.append(el('small','muted','Записей пакет/CVE: '+feed.rows));
+    if(feed.error)c.append(el('p','error',feed.error));
+  }
   const status={ok:'База актуальна',stale:'База устарела — требуется синхронизация',feed_unavailable:'База ещё не загружена или недоступна',unsupported:'ОС пока не поддерживается',no_inventory:'Нет инвентаризации',release_not_covered:'Релиз отсутствует в базе',incomplete_inventory:'Требуется полная инвентаризация новым агентом'};
   c.append(pill(status[a.status]||a.status,a.status==='ok'?'ok':'warning'));
   if(a.fetched_at)c.append(el('p','muted','Время загрузки базы: '+time(a.fetched_at)));
@@ -57,12 +75,38 @@ function drawVulnerabilities(c,a){
       const item=el('div','list-row');const body=add(el('div'),el('b','',x.cve+' · '+x.source_package),el('small','','Исходная версия: '+x.source_version),el('small','','Пакеты: '+x.binaries.join(', ')),el('small','',x.state==='reported_needs_review'?'Сообщено поставщиком; требуется проверка статуса':'Исправленная исходная версия: '+x.fixed_source_version));const link=el('a','', 'Canonical ↗');link.href='https://ubuntu.com/security/'+encodeURIComponent(x.cve);link.target='_blank';link.rel='noopener noreferrer';body.append(link);item.append(body,pill(x.priority,x.priority==='critical'||x.priority==='high'?'bad':'warning'));list.append(item)
   }if(!list.children.length)list.append(el('p','empty','Нет совпадений в выбранном охвате.'));};field.addEventListener('input',draw);c.append(field,list);draw()
 }
+function drawAgentReleases(c,d,inv){
+  title(c,'Обновление самого агента');
+  c.append(row('Установленная версия','',d.agent_version||'—'));
+  if(inv?.agent_release_key)c.append(row('Ключ подписи установлен','Отпечаток публичного ключа',inv.agent_release_key.slice(0,16)+'…'));
+  else c.append(el('p','muted','Для централизованного обновления требуется агент 0.4.1 и однократная установка доверенного публичного ключа.'));
+  const cat=detail.release_catalog;
+  if(cat?.status==='published'){
+    const m=cat.manifest;
+    c.append(row('Опубликованная версия',m.platform+' · '+m.arch+' · '+(m.size/1048576).toFixed(1)+' МБ',m.version));
+    c.append(el('p','muted','SHA-256: '+m.sha256));
+    const b=button('↑ Назначить обновление агента',async()=>{
+      if(!confirm('Назначить подписанное обновление агента до '+m.version+'? Сотрудник подтвердит установку.'))return;
+      try{await api('/devices/'+d.id+'/releases','POST',{sha256:m.sha256});await refresh()}catch(e){error(e)}
+    },'primary');
+    b.disabled=!cat.eligible||d.revoked||d.approval!=='approved';
+    c.append(b);if(!cat.eligible)c.append(el('p','muted','Текущая версия, архитектура или ключ подписи не подходят для этого релиза.'));
+  }else c.append(el('p','muted','На сервере ещё не опубликован подписанный релиз агента.'));
+  title(c,'История назначений агента');
+  for(const r of detail.agent_releases||[]){
+    const body=add(el('div'),el('b','','Версия '+r.manifest.version),el('small','',time(r.created_at)),el('small','',r.message||'Ожидает сотрудника'));
+    if(r.status==='awaiting_user')body.append(el('small','','Следующее уведомление: '+time(r.next_reminder)));
+    const side=add(el('div'),pill(labels[r.status]||r.status,r.status==='succeeded'?'ok':'warning'));
+    if(['awaiting_user','manual_review'].includes(r.status))side.append(button('Закрыть',async()=>{if(confirm('Отозвать задание обновления агента?'))try{await api('/devices/'+d.id+'/releases/'+r.id+'/cancel','POST');await refresh()}catch(e){error(e)}}));
+    c.append(add(el('div','list-row'),body,side));
+  }
+}
 function drawPatches(c,d,patches){
   title(c,'Одобренные установки и отчёты');const list=el('div','detail-list');
   for(const p of patches){
-    const block=el('div','list-row'),body=add(el('div'),el('b','','APT · '+p.plan.updates.length+' пакетов'),el('small','','Одобрено: '+time(p.created_at)),el('small','',p.message||'Ожидает локального согласия'));
+    const block=el('div','list-row'),body=add(el('div'),el('b','',[...new Set(p.plan.updates.map(u=>(u.source||'apt').toUpperCase()))].join(' + ')+' · '+p.plan.updates.length+' пакетов'),el('small','','Одобрено: '+time(p.created_at)),el('small','',p.message||'Ожидает локального согласия'));
     if(p.status==='awaiting_user')body.append(el('small','','Напоминаний: '+p.reminders+' · следующее: '+time(p.next_reminder)));
-    for(const u of p.plan.updates){const r=p.report?.packages?.find(x=>x.name===u.name);body.append(el('small','',u.name+': '+u.installed+' → '+u.target+(r?' · факт: '+(r.after??'не проверено'):'')))}
+    for(const u of p.plan.updates){const r=p.report?.packages?.find(x=>x.name===u.name&&(x.source||'apt')===(u.source||'apt'));body.append(el('small','',(u.source||'apt')+' · '+u.name+': '+u.installed+' → '+u.target+(r?' · факт: '+(r.after??'не проверено'):'')))}
     if(p.report)body.append(el('small','','Код: '+(p.report.exit_code??'не запускалось')+' · перезагрузка: '+(p.report.reboot_required===true?'да':p.report.reboot_required===false?'нет':'не определено')));
     const side=add(el('div'),pill(labels[p.status]||p.status,p.status==='succeeded'?'ok':p.status==='failed'?'bad':'warning'));
     if(p.status==='awaiting_user'||p.status==='manual_review'&&p.message.startsWith('Lease expired'))side.append(button('Закрыть',async()=>{if(confirm('Отозвать задание?'))try{await api('/devices/'+d.id+'/patches/'+p.id+'/cancel','POST');await refresh()}catch(e){error(e)}}));
@@ -72,8 +116,9 @@ function drawPatches(c,d,patches){
 }
 function title(parent,text){parent.append(el('div','section-title',text))}
 function row(name,sub,value){return add(el('div','list-row'),add(el('div'),el('b','',name),el('small','',sub)),el('div','value',value))}
-function renderDetail(){if(!detail)return;const d=detail.device,inv=detail.inventory,root=$('detail');root.replaceChildren();let head=add(el('div','card-head'),el('h2','',d.label),state(d));root.append(head);let c=el('div','content');root.append(c);c.append(el('p','muted',`${d.os_version||d.platform} · агент ${d.agent_version||'не зарегистрирован'} · связь ${time(d.last_seen)}`));c.append(el('div','mono',d.id));const acts=el('div','actions');if(!d.revoked){if(d.approval==='pending'){acts.append(button('Одобрить устройство',async()=>{if(confirm('Одобрить регистрацию этого устройства? Проверьте его имя и данные.'))try{await api('/devices/'+d.id+'/approve','POST');await refresh()}catch(e){error(e)}},'primary'))}else add(acts,button('↻ Сканировать',()=>createJob('scan')),button('↑ Одобрить обновления',()=>{tab='updates';renderDetail()},'primary'));acts.append(button('Отозвать',async()=>{if(confirm('Отозвать учётные данные устройства?'))try{await api('/devices/'+d.id+'/revoke','POST');await refresh()}catch(e){error(e)}},'danger'))}c.append(acts);if(d.enrollment){title(c,'Данные регистрации (со слов агента)');for(const [k,v] of [['Имя',d.enrollment.hostname],['Пользователь',d.enrollment.username],['Архитектура',d.enrollment.arch],['Hardware UUID',d.enrollment.hardware_uuid]])c.append(row(k,'',v||'Не доступно'))}if(d.approval==='pending'&&!d.revoked){c.append(el('p','muted','До одобрения инвентаризация и задания недоступны.'));return}if(d.reboot_required===true)c.append(pill('Требуется перезагрузка','warning'));const tabs=el('div','tabs');for(const [id,name]of[['inventory','Инвентаризация'],['vulnerabilities','Уязвимости'],['updates','Обновления'],['jobs','Задания'],['changes','История']]){tabs.append(button(name,()=>{tab=id;renderDetail()},id===tab?'active':''))}c.append(tabs);
-if(tab==='vulnerabilities'){drawVulnerabilities(c,detail.assessment);return}
+function renderDetail(){if(!detail)return;const d=detail.device,inv=detail.inventory,root=$('detail');root.replaceChildren();let head=add(el('div','card-head'),el('h2','',d.label),state(d));root.append(head);let c=el('div','content');root.append(c);c.append(el('p','muted',`${d.os_version||d.platform} · агент ${d.agent_version||'не зарегистрирован'} · связь ${time(d.last_seen)}`));c.append(el('div','mono',d.id));const acts=el('div','actions');if(!d.revoked){if(d.approval==='pending'){acts.append(button('Одобрить устройство',async()=>{if(confirm('Одобрить регистрацию этого устройства? Проверьте его имя и данные.'))try{await api('/devices/'+d.id+'/approve','POST');await refresh()}catch(e){error(e)}},'primary'))}else add(acts,button('↻ Сканировать',()=>createJob('scan')),button('↑ Одобрить обновления',()=>{tab='updates';renderDetail()},'primary'));acts.append(button('Отозвать',async()=>{if(confirm('Отозвать учётные данные устройства?'))try{await api('/devices/'+d.id+'/revoke','POST');await refresh()}catch(e){error(e)}},'danger'))}c.append(acts);if(d.enrollment){title(c,'Данные регистрации (со слов агента)');for(const [k,v] of [['Имя',d.enrollment.hostname],['Пользователь',d.enrollment.username],['Архитектура',d.enrollment.arch],['Hardware UUID',d.enrollment.hardware_uuid]])c.append(row(k,'',v||'Не доступно'))}if(d.approval==='pending'&&!d.revoked){c.append(el('p','muted','До одобрения инвентаризация и задания недоступны.'));return}if(d.reboot_required===true)c.append(pill('Требуется перезагрузка','warning'));const tabs=el('div','tabs');for(const [id,name]of[['inventory','Инвентаризация'],['vulnerabilities','Уязвимости'],['updates','Обновления'],['jobs','Задания'],['agent','Агент'],['changes','История']]){tabs.append(button(name,()=>{tab=id;renderDetail()},id===tab?'active':''))}c.append(tabs);
+if(tab==='vulnerabilities'){drawVulnerabilities(c,detail.assessment,detail.feed_sync);return}
+if(tab==='agent'){drawAgentReleases(c,d,inv);return}
 if(tab==='inventory'||tab==='updates'){if(!inv){c.append(el('div','empty','Агент ещё не отправил первую инвентаризацию.'));return}c.append(el('p','muted',`Последний снимок: ${time(d.inventory_at)}. Кэшированные списки не гарантируют отсутствие обновлений.`));const sources=el('div','source-list');for(const s of inv.sources){const p=pill(`${s.source}: ${labels[s.state]||s.state}`,s.state==='ok'?'ok':s.state==='cached'?'':'warning');p.title=s.detail;sources.append(p)}c.append(sources);if(tab==='updates'){drawUpdates(c,d,inv);return}const field=el('input');field.placeholder='Поиск по названию или источнику';c.append(field);const list=el('div','detail-list');c.append(list);const packageRows=tab==='inventory'?inv.packages:inv.available;const draw=()=>{list.replaceChildren();const q=field.value.toLowerCase();const found=packageRows.filter(p=>`${p.name} ${p.source}`.toLowerCase().includes(q));for(const p of found.slice(0,300))list.append(row(p.name,p.source,p.version||p.target));if(!found.length)list.append(el('p','empty','Нет записей. Проверьте статусы источников.'));if(found.length>300)list.append(el('p','muted',`Показано 300 из ${found.length}; уточните поиск.`))};field.addEventListener('input',draw);draw()}
 if(tab==='jobs'){drawPatches(c,d,detail.patches||[]);title(c,'Очередь и история сканирований');const list=el('div','detail-list');for(const j of detail.jobs){const item=el('div','list-row');const body=add(el('div'),el('b','',j.kind==='scan'?'Сканирование':'Запрос обновления'),el('small','',time(j.created_at)),el('small','',j.message||'—'),el('small','',j.exit_code==null?'':`Код: ${j.exit_code}`));const side=add(el('div'),pill(labels[j.status]||j.status,j.status==='succeeded'?'ok':j.status==='failed'?'bad':'warning'));if(['queued','leased','awaiting_user'].includes(j.status)||(j.status==='manual_review'&&j.message.startsWith('Lease expired'))){side.append(button('Закрыть',async()=>{if(confirm('Закрыть это задание?'))try{await api(`/devices/${d.id}/jobs/${j.id}/cancel`,'POST');await refresh()}catch(e){error(e)}}))}add(item,body,side);list.append(item)}if(!detail.jobs.length)list.append(el('p','empty','Заданий нет.'));c.append(list)}
 if(tab==='changes'){title(c,'Изменения установленных версий');c.append(el('p','muted','Сравнение подтверждённых снимков; актуальная оценка CVE — на отдельной вкладке.'));for(const h of detail.changes){const block=el('div','detail-list');block.append(row(time(h.ts),'Количество изменений',h.details.total));for(const item of h.details.items){block.append(row(item.name,item.source,`${(item.before||[]).join(', ')||'—'} → ${(item.after||[]).join(', ')||'—'}`))}if(h.details.total>h.details.items.length)block.append(el('p','muted','Список сокращён.'));c.append(block)}if(!detail.changes.length)c.append(el('p','empty','Нет подтверждённых изменений.'))}}

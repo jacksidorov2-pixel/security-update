@@ -9,6 +9,10 @@ async fn run(path:&str,args:&[&str], seconds:u64)->Result<(i32,String),String>{
     let result=timeout(Duration::from_secs(seconds),cmd.output()).await.map_err(|_|"timeout".to_string())?.map_err(|_|"command unavailable".to_string())?;
     if result.stdout.len()>16*1024*1024{return Err("output limit exceeded".into())}
     let mut text=String::from_utf8(result.stdout).map_err(|_|"non-UTF8 output".to_string())?;if path=="/usr/sbin/softwareupdate"&&result.stderr.len()<1024*1024{text.push_str(&String::from_utf8_lossy(&result.stderr));}
+    if path.ends_with("/snap")&&result.status.success()&&text.trim().is_empty(){
+        let message=String::from_utf8_lossy(&result.stderr);let message=message.trim();
+        if matches!(message,"All snaps up to date."|"All snaps up to date"|"No updates available"|"No snaps installed"){text=message.to_owned()}
+    }
     Ok((result.status.code().unwrap_or(-1),text))
 }
 fn status(i:&mut Inventory,source:&str,state:&str,detail:&str){i.sources.push(SourceStatus{source:source.into(),state:state.into(),detail:detail.into()})}
@@ -19,6 +23,41 @@ fn dpkg_rows(text:&str)->Vec<(&str,&str,&str,&str)>{text.lines().filter_map(|l|{
 fn apt_candidates(text:&str)->Vec<(&str,&str)>{ text.lines().filter_map(|l|{let mut p=l.strip_prefix("Inst ")?.split_whitespace();let name=p.next()?;let version=p.find_map(|x|x.strip_prefix('('))?.trim_end_matches(')');Some((name,version))}).collect() }
 fn two_cols(text:&str)->Vec<(&str,&str)>{text.lines().filter_map(|l|{let mut p=l.split_whitespace();Some((p.next()?,p.next()?))}).collect()}
 fn apk_rows(text:&str)->Vec<(String,String)>{text.split("\n\n").filter_map(|block|{let n=block.lines().find_map(|l|l.strip_prefix("P:"))?;let v=block.lines().find_map(|l|l.strip_prefix("V:"))?;Some((n.to_string(),v.to_string()))}).collect()}
+fn snap_rows(text:&str,updates:bool)->Option<Vec<(String,String)>>{
+    if text.trim()=="All snaps up to date."||text.trim()=="All snaps up to date"||text.trim()=="No updates available"||text.trim()=="No snaps installed"{return Some(vec![])}
+    let mut lines=text.lines().filter(|l|!l.trim().is_empty());
+    let header=lines.next()?.split_whitespace().collect::<Vec<_>>();
+    if header.get(..3)!=Some(&["Name","Version","Rev"][..]){return None}
+    let mut rows=Vec::new();
+    for line in lines{
+        let fields:Vec<_>=line.split_whitespace().collect();
+        if fields.len()<3||!valid_text(fields[0],300)||!valid_text(fields[1],200)||!valid_text(fields[2],32){return None}
+        let version=format!("{}@rev{}",fields[1],fields[2]);
+        // Keep local/unasserted installed revisions in inventory, but never offer
+        // them for automatic installation. Store candidates must be asserted.
+        if updates&&crate::patch::snap_revision(&version).is_none(){continue}
+        rows.push((fields[0].to_owned(),version));
+    }
+    Some(rows)
+}
+pub async fn collect_snap(i:&mut Inventory){
+    let Some(p)=find(&["/usr/bin/snap","/bin/snap"])else{return};
+    match run(&p,&["list"],30).await{
+        Ok((0,t))=>match snap_rows(&t,false){
+            Some(rows)=>{for(n,v)in rows{add(i,"snap",&n,&v)}status(i,"snap","ok","Installed snap revisions")},
+            None=>status(i,"snap","unavailable","Unrecognized installed snap list")
+        },
+        _=>status(i,"snap","unavailable","snap list failed")
+    }
+    match run(&p,&["refresh","--list"],60).await{
+        Ok((0,t))=>match snap_rows(&t,true){
+            Some(rows)=>{for(n,v)in rows{candidate(i,"snap",&n,&v)}status(i,"snap_updates","ok","Snap Store offered revisions; no installation")},
+            None=>status(i,"snap_updates","unavailable","Unrecognized refresh list")
+        },
+        _=>status(i,"snap_updates","unavailable","Refresh list failed")
+    }
+    i.native_snap=i.distro_id.as_deref()==Some("ubuntu")&&i.sources.iter().any(|s|s.source=="snap"&&s.state=="ok")&&i.sources.iter().any(|s|s.source=="snap_updates"&&s.state=="ok");
+}
 async fn linux(i:&mut Inventory){
     if let Some(p)=find(&["/usr/bin/dpkg-query","/bin/dpkg-query"]){
         match run(&p,&["-W","-f=${Package}:${Architecture}\\t${Version}\\t${db:Status-Status}\\t${source:Package}\\t${source:Version}\\n"],30).await {
@@ -51,7 +90,7 @@ async fn linux(i:&mut Inventory){
     }else if let Some(p)=find(&["/usr/bin/pacman","/bin/pacman"]){match run(&p,&["-Q"],30).await{Ok((0,t))=>{for(n,v)in two_cols(&t){add(i,"pacman",n,v)}status(i,"pacman","ok","Installed package inventory")},_=>status(i,"pacman","unavailable","pacman query failed")};status(i,"pacman_updates","not_supported","No repository refresh in the read-only agent")}
     else if let Ok(t)=std::fs::read_to_string("/lib/apk/db/installed"){let rows=apk_rows(&t);if rows.is_empty(){status(i,"apk","unavailable","No APK records")}else{for(n,v)in rows{add(i,"apk",&n,&v)}status(i,"apk","ok","Installed APK database")};status(i,"apk_updates","not_supported","No repository refresh in the read-only agent")}
     else{status(i,"system","not_supported","Unknown system package manager")}
-    if let Some(p)=find(&["/usr/bin/snap","/bin/snap"]){match run(&p,&["list"],30).await{Ok((0,t))=>{for l in t.lines().skip(1){let f:Vec<_>=l.split_whitespace().collect();if f.len()>=3{add(i,"snap",f[0],&format!("{}@rev{}",f[1],f[2]))}}status(i,"snap","ok","Installed snap revisions")},_=>status(i,"snap","unavailable","snap list failed")};match run(&p,&["refresh","--list"],30).await{Ok((0,t))=>{let mut header=false;for l in t.lines(){if l.starts_with("Name "){header=true;continue}if header{let f:Vec<_>=l.split_whitespace().collect();if f.len()>=3{candidate(i,"snap",f[0],&format!("{}@rev{}",f[1],f[2]))}}}if header||t.contains("All snaps up to date")||t.contains("No updates available"){status(i,"snap_updates","ok","Refresh list only; no installation")}else{status(i,"snap_updates","unavailable","Unrecognized result")}},_=>status(i,"snap_updates","unavailable","Refresh list failed")}}
+    collect_snap(i).await;
     if let Some(p)=find(&["/usr/bin/flatpak","/bin/flatpak"]){for (scope,source) in [("--system","flatpak_system"),("--user","flatpak_user")]{match run(&p,&["list",scope,"--columns=ref:full,version:full,active:full"],30).await{Ok((0,t))=>{for l in t.lines(){let f:Vec<_>=l.split('\t').collect();if f.len()==3{add(i,source,f[0],&format!("{}@{}",f[1],f[2]))}}status(i,source,"ok","Installed refs and active commit")},_=>status(i,source,"unavailable","Flatpak list failed")};let update_source=format!("{source}_updates");match run(&p,&["remote-ls",scope,"--cached","--updates","--columns=ref"],45).await{Ok((0,t))=>{for line in t.lines().filter(|l|l.contains('/')){candidate(i,source,line.trim(),"update available")};status(i,&update_source,"cached","Cached remote information")},_=>status(i,&update_source,"unavailable","Cached update list failed")}}}
     i.reboot_required=if Path::new("/run/reboot-required").exists()||Path::new("/var/run/reboot-required").exists(){Some(true)}else if i.sources.iter().any(|s|s.source=="apt"&&s.state=="ok"){Some(false)}else{None};
 }
@@ -70,7 +109,7 @@ pub async fn identity()->Inventory{
     let release=std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let distro_id=(platform==Platform::Linux).then(||os_release(&release,"ID")).filter(|v|!v.is_empty());
     let distro_version=(platform==Platform::Linux).then(||os_release(&release,"VERSION_ID")).filter(|v|!v.is_empty());
-    Inventory{protocol:PROTOCOL,agent_version:AGENT_VERSION.into(),platform,hostname,os_version,arch:std::env::consts::ARCH.into(),packages:vec![],available:vec![],sources:vec![],reboot_required:None,distro_id,distro_version,native_apt:false}
+    Inventory{protocol:PROTOCOL,agent_version:AGENT_VERSION.into(),platform,hostname,os_version,arch:std::env::consts::ARCH.into(),packages:vec![],available:vec![],sources:vec![],reboot_required:None,distro_id,distro_version,native_apt:false,native_snap:false,agent_release_key:crate::release::pinned_key().ok()}
 }
 pub async fn collect()->Inventory{
     let mut i=identity().await;
@@ -80,3 +119,9 @@ pub async fn collect()->Inventory{
     i
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn apt_parse(){assert_eq!(apt_candidates("Inst git [1.0] (2.0 repo [amd64])\nInst foo (1.0 repo)"),vec![("git","2.0"),("foo","1.0")]);assert_eq!(dpkg_rows("git:amd64\t2.0\tinstalled\tgit\t2.0\nfoo:amd64\t1.0\tconfig-files\tfoo\t1.0"),vec![("git:amd64","2.0","git","2.0")]);}#[test]fn alpine(){assert_eq!(apk_rows("P:foo-bar\nV:1.0-r0\nA:x86_64\n\n"),vec![("foo-bar".into(),"1.0-r0".into())]);}#[test]fn parse_release(){assert_eq!(os_release("ID=ubuntu\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"","PRETTY_NAME"),"Ubuntu 24.04 LTS");}}
+
+#[cfg(test)]mod snap_tests{use super::*;#[test]fn real_list_columns(){
+    let t="Name                 Version               Rev   Channel          Publisher    Notes\ncore22               20261106              3177  latest/stable    canonical    base\nfirmware-updater     0+git.021a495         293   latest/stable    canonical    -\n";
+    assert_eq!(snap_rows(t,true).unwrap(),vec![("core22".into(),"20261106@rev3177".into()),("firmware-updater".into(),"0+git.021a495@rev293".into())]);
+    assert!(snap_rows("All snaps up to date.",true).unwrap().is_empty());assert!(snap_rows("connection refused",true).is_none());
+}}

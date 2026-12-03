@@ -2,6 +2,7 @@
 pub mod inventory;
 pub mod patch;
 pub mod vulnerability;
+pub mod release;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,6 +30,8 @@ pub struct Inventory {
     #[serde(default)] pub distro_id: Option<String>,
     #[serde(default)] pub distro_version: Option<String>,
     #[serde(default)] pub native_apt: bool,
+    #[serde(default)] pub native_snap: bool,
+    #[serde(default)] pub agent_release_key: Option<String>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="snake_case")]
@@ -72,6 +75,7 @@ pub fn valid_text(s:&str, max:usize)->bool { !s.is_empty() && s.len()<=max && !s
 pub fn valid_inventory(i:&Inventory)->bool {
     i.protocol==PROTOCOL && valid_text(&i.hostname,253) && valid_text(&i.os_version,200) && valid_text(&i.arch,32) && valid_text(&i.agent_version,40)
         && i.distro_id.as_ref().is_none_or(|s|valid_text(s,40)) && i.distro_version.as_ref().is_none_or(|s|valid_text(s,40))
+        && i.agent_release_key.as_ref().is_none_or(|key|release::valid_public_key(key))
         && i.packages.len()<=MAX_PACKAGES && i.available.len()<=MAX_PACKAGES && i.sources.len()<=40
         && i.packages.iter().all(|p|valid_text(&p.source,32)&&valid_text(&p.name,300)&&valid_text(&p.version,300)&&p.source_package.as_ref().is_none_or(|v|valid_text(v,300))&&p.source_version.as_ref().is_none_or(|v|valid_text(v,300)))
         && i.available.iter().all(|p|valid_text(&p.source,32)&&valid_text(&p.name,300)&&valid_text(&p.target,300))

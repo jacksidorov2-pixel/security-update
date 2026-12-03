@@ -20,6 +20,9 @@ jobs:
       - run: cargo build --bins
       - run: python3 tests/smoke.py
       - run: python3 tests/tls_smoke.py
+      - name: Verify live Canonical OSV archive
+        run: python3 tests/osv_live_smoke.py
+        timeout-minutes: 10
       - run: node --check web/app.js
       - run: cargo build --release --bins
       - name: Stage pilot bundle

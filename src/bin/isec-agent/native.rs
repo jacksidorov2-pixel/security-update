@@ -1,10 +1,11 @@
 use super::*;
-use isec_update_center::patch::{self,Assignment,Claim,Report,Plan};
+use isec_update_center::Inventory;
+use isec_update_center::patch::{self,Assignment,Claim,Report,Plan,PatchSource,Update};
 use tokio::process::Command;
 use std::process::Stdio;
 
 #[derive(Clone,Copy)]enum LocalUi{Terminal,Desktop}
-fn desktop_available()->bool{
+pub(super) fn desktop_available()->bool{
     cfg!(target_os="linux")&&Path::new("/usr/bin/zenity").is_file()&&Path::new("/usr/bin/pkexec").is_file()
         &&(std::env::var_os("DISPLAY").is_some()||std::env::var_os("WAYLAND_DISPLAY").is_some())
 }
@@ -24,7 +25,7 @@ fn apt_args(plan:&Plan,simulate:bool)->Vec<String>{
 }
 fn display_plan(plan:&Plan)->String{
     let mut text=format!("Одобрено обновлений: {}\n\n",plan.updates.len());
-    for u in &plan.updates{text.push_str(&format!("{}: {} → {}\n",u.name,u.installed,u.target));}
+    for u in &plan.updates{text.push_str(&format!("[{}] {}: {} → {}\n",u.source.as_str(),u.name,u.installed,u.target));}
     text.push_str("\nСохраните работу. После установки может потребоваться перезагрузка.\n\nПодтвердите, что подключены к корпоративному VPN или офисной сети. Для установки может потребоваться пароль администратора.");
     text
 }
@@ -57,7 +58,7 @@ async fn inform(ui:LocalUi,text:&str){
     }
 }
 async fn simulate(plan:&Plan)->Result<(),Error>{
-    if !patch::valid_plan(plan){return Err("invalid approved plan".into())}
+    if !patch::valid_plan(plan)||plan.updates.iter().any(|u|u.source!=PatchSource::Apt){return Err("invalid approved APT plan".into())}
     // Prevent any downgrade even if an old or manipulated candidate was supplied.
     for u in &plan.updates{
         let st=Command::new("/usr/bin/dpkg").args(["--compare-versions",&u.target,"gt",&u.installed]).status().await?;
@@ -67,6 +68,38 @@ async fn simulate(plan:&Plan)->Result<(),Error>{
     if !out.status.success()||!patch::simulation_matches(plan,&String::from_utf8_lossy(&out.stdout)){
         return Err("APT simulation differs from the approved plan; dependencies, versions or package state changed".into())
     }
+    Ok(())
+}
+fn snap_args(u:&Update)->Option<Vec<String>>{
+    if u.source!=PatchSource::Snap||!patch::valid_update(u){return None}
+    Some(vec!["refresh".into(),format!("--revision={}",patch::snap_revision(&u.target)?),u.name.clone()])
+}
+async fn snap_inventory()->Inventory{
+    let mut i=inventory::identity().await;
+    inventory::collect_snap(&mut i).await;
+    i
+}
+async fn preflight(plan:&Plan)->Result<(),Error>{
+    if !patch::valid_plan(plan){return Err("invalid approved plan".into())}
+    let apt=patch::only_source(plan,PatchSource::Apt);
+    if !apt.updates.is_empty(){simulate(&apt).await?}
+    let snap=patch::only_source(plan,PatchSource::Snap);
+    if !snap.updates.is_empty()&&!patch::matches_inventory(&snap,&snap_inventory().await){
+        return Err("Snap installed or offered revisions changed; re-scan and approve again".into())
+    }
+    Ok(())
+}
+async fn apply_snap(u:&Update)->Result<(),Error>{
+    let i=snap_inventory().await;
+    if patch::source_verified(&i,PatchSource::Snap)&&i.packages.iter().any(|p|p.source=="snap"&&p.name==u.name&&p.version==u.target){
+        println!("{}: approved revision already installed",u.name);return Ok(())
+    }
+    if !patch::matches_inventory(&Plan{updates:vec![u.clone()]},&i){return Err("Snap revision or candidate changed; refresh not started".into())}
+    let args=snap_args(u).ok_or("invalid Snap refresh arguments")?;
+    let status=Command::new("/usr/bin/snap").args(args)
+        .env_clear().env("PATH","/usr/sbin:/usr/bin:/sbin:/bin").env("LC_ALL","C").env("HOME","/root")
+        .stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit()).status().await?;
+    if !status.success(){return Err(format!("Snap refresh returned {}",status.code().unwrap_or(-1)).into())}
     Ok(())
 }
 const INSTALLED_AGENT:&str="/usr/local/bin/isec-agent";
@@ -102,11 +135,21 @@ pub(super) async fn apply_native(mut args:impl Iterator<Item=String>)->Result<()
     if raw.len()>80_000||args.next().is_some(){return Err("invalid plan arguments".into())}
     let plan:Plan=serde_json::from_str(&raw)?;
     if !patch::valid_plan(&plan)||inventory::identity().await.distro_id.as_deref()!=Some("ubuntu"){return Err("invalid plan or unsupported distribution".into())}
-    simulate(&plan).await?;
-    let status=Command::new("/usr/bin/apt-get").args(apt_args(&plan,false))
-        .env_clear().env("PATH","/usr/sbin:/usr/bin:/sbin:/bin").env("LC_ALL","C").env("HOME","/root")
-        .env("DEBIAN_FRONTEND","noninteractive").stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit()).status().await?;
-    if !status.success(){std::process::exit(status.code().unwrap_or(1))}
+    preflight(&plan).await?;
+    let apt=patch::only_source(&plan,PatchSource::Apt);
+    let mut failed=false;
+    if !apt.updates.is_empty(){
+        let status=Command::new("/usr/bin/apt-get").args(apt_args(&apt,false))
+            .env_clear().env("PATH","/usr/sbin:/usr/bin:/sbin:/bin").env("LC_ALL","C").env("HOME","/root")
+            .env("DEBIAN_FRONTEND","noninteractive").stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit()).status().await?;
+        if !status.success(){eprintln!("APT installation failed: {}",status.code().unwrap_or(-1));failed=true;}
+    }
+    // Snapd resolves its own signed base/content dependencies; request only
+    // the named revisions, never a global refresh or channel switch.
+    for u in plan.updates.iter().filter(|u|u.source==PatchSource::Snap){
+        if let Err(e)=apply_snap(u).await{eprintln!("Snap {}: {e}",u.name);failed=true}
+    }
+    if failed{std::process::exit(1)}
     Ok(())
 }
 impl Agent{
@@ -148,7 +191,7 @@ impl Agent{
         if lease.id!=assignment.id||lease.plan!=assignment.plan||!valid_text(&lease.nonce,128){return Err("invalid patch lease".into())}
         let before=tokio::time::timeout(Duration::from_secs(600),inventory::collect()).await.ok();
         let preflight=if before.as_ref().is_some_and(|i|patch::matches_inventory(&lease.plan,i)){
-            simulate(&lease.plan).await
+            preflight(&lease.plan).await
         }else{Err("installed versions or cached update candidates changed; re-scan and approve again".into())};
         let (exit_code,message)=match preflight{
             Err(e)=>(None,format!("Installation not started: {e}")),
@@ -161,19 +204,19 @@ impl Agent{
                 let result=install(&lease.plan,ui).await;
                 if let Some(child)=progress.as_mut(){drop(child.stdin.take());let _=child.kill().await;}
                 match result{
-                    Ok(0)=>(Some(0),"APT finished; package versions verified separately".into()),
-                    Ok(code)=>(Some(code),format!("APT or native authentication returned exit code {code}")),
+                    Ok(0)=>(Some(0),"Native updater finished; package versions verified separately".into()),
+                    Ok(code)=>(Some(code),format!("Native updater or authentication returned exit code {code}")),
                     Err(e)=>(None,format!("Installation could not start: {e}")),
                 }
             }
         };
         let after=tokio::time::timeout(Duration::from_secs(600),inventory::collect()).await.ok();
-        let verified=after.as_ref().is_some_and(patch::inventory_verified);
+        let verified=after.as_ref().is_some_and(|i|patch::plan_verified(&lease.plan,i));
         if let Some(snapshot)=&after{
             if let Err(e)=self.call::<Value,_>(Method::POST,"/inventory",Some(snapshot)).await{eprintln!("Post-install inventory delivery failed: {e}")}
         }
         let report=Report{nonce:lease.nonce,exit_code,message:message.chars().filter(|c|!c.is_control()).take(200).collect(),reboot_required:after.as_ref().and_then(|i|i.reboot_required),inventory_verified:verified,
-            packages:patch::results(&lease.plan,after.as_ref().filter(|_|verified))};
+            packages:patch::results(&lease.plan,after.as_ref())};
         let done=report.packages.iter().filter(|p|p.after.as_ref()==Some(&p.target)).count();
         let state=self.patch_report(&lease.id,&report).await?;
         let text=format!("Обновление завершено.\nПодтверждена целевая версия: {done} из {}.\nСтатус: {}.\n{}\nРезультат передан в отдел ИБ.",lease.plan.updates.len(),
@@ -194,8 +237,13 @@ impl Agent{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn exact_snap_arguments(){
+        let mut u=Update{source:PatchSource::Snap,name:"core22".into(),installed:"2026@rev3000".into(),target:"20261106@rev3177".into()};
+        assert_eq!(snap_args(&u).unwrap(),vec!["refresh","--revision=3177","core22"]);
+        u.target="v@rev3177 --channel=edge".into();assert!(snap_args(&u).is_none());
+    }
     #[test]fn no_shell_arguments(){
-        let p=Plan{updates:vec![patch::Update{name:"git:amd64".into(),installed:"1".into(),target:"2".into()}]};
+        let p=Plan{updates:vec![patch::Update{source:PatchSource::Apt,name:"git:amd64".into(),installed:"1".into(),target:"2".into()}]};
         let a=apt_args(&p,false);
         assert!(a.contains(&"--no-remove".to_owned()));assert!(a.contains(&"--only-upgrade".to_owned()));assert_eq!(a.last().unwrap(),"git:amd64=2");
     }

@@ -46,6 +46,7 @@ pub(super) async fn approve_plan(State(s):State<App>,h:HeaderMap,Path(id):Path<S
     if !patch::valid_plan(&plan){return Err(bad("invalid exact package update plan"))}
     let mut c=db(&s)?;let tx=c.transaction()?;expire(&tx)?;
     let inv=latest(&tx,&id)?;
+    if super::release_api::active(&tx,&id)?{return Err(conflict("agent upgrade is active; finish or close it first"))}
     if !patch::matches_inventory(&plan,&inv){return Err(conflict("updates are not in the latest supported Ubuntu inventory"))}
     let active:i64=tx.query_row("SELECT count(*) FROM patch_assignments WHERE device_id=?1 AND (status IN ('awaiting_user','running') OR (status='manual_review' AND message LIKE 'Lease expired%'))",[&id],|r|r.get(0))?;
     let legacy:i64=tx.query_row("SELECT count(*) FROM jobs WHERE device_id=?1 AND kind='request_update' AND (status='running' OR (status='manual_review' AND message LIKE 'Lease expired%'))",[&id],|r|r.get(0))?;

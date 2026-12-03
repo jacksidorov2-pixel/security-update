@@ -142,8 +142,61 @@ with tempfile.TemporaryDirectory() as work:
         call(patch_path+'/'+cancel+'/cancel',ADMIN,{})
         call(agent+'/patches/'+cancel+'/claim',key,{'plan':plan,'consent':True,'network_confirmed':True},status=409)
         assert call(agent+'/patches/pending',key) is None
+        # Exact Snap candidate and backward compatibility: 0.4.0 does not
+        # advertise native Snap, so it cannot receive a Snap assignment.
+        snap['packages'].append({'source':'snap','name':'core22','version':'20261001@rev3100'})
+        snap['available'].append({'source':'snap','name':'core22','target':'20261106@rev3177'})
+        snap['sources'] += [{'source':'snap','state':'ok','detail':'verified'},{'source':'snap_updates','state':'ok','detail':'listed'}]
+        sp={'updates':[{'source':'snap','name':'core22','installed':'20261001@rev3100','target':'20261106@rev3177'}]}
+        call(agent+'/inventory',key,snap)
+        call(patch_path,ADMIN,sp,status=409)
+        snap.update(agent_version='0.4.1',native_snap=True)
+        call(agent+'/inventory',key,snap)
+        call(patch_path,ADMIN,{'updates':[dict(sp['updates'][0],target='20261106@rev3178')]},status=409)
+        call(patch_path,ADMIN,{'updates':[dict(sp['updates'][0],target='v@rev1;whoami')]},status=400)
+        sj=call(patch_path,ADMIN,sp)['id'];spath=agent+'/patches/'+sj
+        assert call(agent+'/patches/pending',key)['plan']==sp
+        sl=call(spath+'/claim',key,{'plan':sp,'consent':True,'network_confirmed':True})
+        sr={'nonce':sl['nonce'],'exit_code':0,'message':'verified','inventory_verified':True,'reboot_required':False,'packages':[{'source':'snap','name':'core22','before':'20261001@rev3100','target':'20261106@rev3177','after':'20261106@rev3177'}]}
+        call(spath+'/report',key,dict(sr,packages=[dict(sr['packages'][0],source='apt')]),status=400)
+        snap['packages'][-1]['version']='20261106@rev3177';snap['available']=[];call(agent+'/inventory',key,snap)
+        assert call(spath+'/report',key,sr)['status']=='succeeded'
+        # Disabled offline feed status is admin-only and cannot queue a job.
+        call('/api/v1/admin/vulnerability-feed',key,status=401)
+        assert call('/api/v1/admin/vulnerability-feed',ADMIN)['phase']=='disabled'
+        call('/api/v1/admin/vulnerability-feed',ADMIN,{},status=409)
+        # Sign a fake payload and exercise the real release protocol without
+        # executing test payloads or changing the installed system binary.
+        kdir=Path(work)/'signing';release_dir=Path(work)/'agent-releases';payload=Path(work)/'fixture-agent'
+        payload.write_bytes(b'signed fixture, never executed')
+        subprocess.run(['target/debug/isec-server','release-keygen',str(kdir)],check=True,timeout=10)
+        subprocess.run(['target/debug/isec-server','sign-agent-release',str(kdir/'private.pkcs8'),str(payload),'0.4.2','x86_64',str(release_dir)],check=True,timeout=10,stdout=subprocess.DEVNULL)
+        m=json.loads((release_dir/'current.json').read_text())
+        rp=ap+'/'+id+'/releases'
+        call(rp,ADMIN,{'sha256':m['sha256']},status=409) # key not pinned
+        snap['agent_release_key']=m['public_key'];call(agent+'/inventory',key,snap)
+        assert call(ap+'/'+id,ADMIN)['release_catalog']['eligible']
+        call(rp,key,{'sha256':m['sha256']},status=401)
+        call(rp,ADMIN,{'sha256':'0'*64},status=409)
+        rj=call(rp,ADMIN,{'sha256':m['sha256']})['id'];rpath=agent+'/releases/'+rj
+        call(rp,ADMIN,{'sha256':m['sha256']},status=409)
+        assert call(agent+'/releases/pending',key)['manifest']==m
+        call(rpath+'/binary',key,status=404)
+        call(rpath+'/claim',key,{'sha256':m['sha256'],'consent':False,'network_confirmed':True},status=400)
+        assert call(rpath+'/defer',key,{})['next_reminder']>=int(time.time())+14395
+        rl=call(rpath+'/claim',key,{'sha256':m['sha256'],'consent':True,'network_confirmed':True})
+        assert call(rpath+'/binary',key)==payload.read_bytes()
+        call(rpath+'/binary',other,status=401)
+        call(rp+'/'+rj+'/cancel',ADMIN,{},status=409)
+        rr={'nonce':rl['nonce'],'installed':True,'message':'installed, restart pending'}
+        call(rpath+'/report',key,dict(rr,nonce='invalid'),status=409)
+        assert call(rpath+'/report',key,rr)['status']=='installed_pending_restart'
+        assert call(ap+'/'+id,ADMIN)['agent_releases'][0]['status']=='installed_pending_restart'
+        snap['agent_version']='0.4.2';call(agent+'/inventory',key,snap)
+        assert call(ap+'/'+id,ADMIN)['agent_releases'][0]['status']=='succeeded'
+        call(rp,ADMIN,{'sha256':m['sha256']},status=409) # no same-version reinstall/downgrade
         assert len(call('/api/v1/admin/audit',ADMIN)['events'])>=5
         call(ap+'/'+id+'/revoke',ADMIN,{});call(agent+'/poll',key,{},status=401);call(ap+'/'+id+'/jobs',ADMIN,{'kind':'scan'},status=404)
-        print('PASS: enrollment keys, automatic registration, approval, CLI configuration, portal, authorization boundaries, isolated device credentials, inventory deltas, Ubuntu OSV, typed scan and native patch assignment, reminders, consent, exact reports, audit and revocation')
+        print('PASS: enrollment keys, automatic registration, approval, CLI configuration, portal, authorization boundaries, isolated device credentials, inventory deltas, Ubuntu OSV, typed APT/Snap patch assignment, signed agent release flow, reminders, consent, exact reports, audit and revocation')
     finally:
         p.terminate();p.wait(timeout=10)
