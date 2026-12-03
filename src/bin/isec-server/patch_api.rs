@@ -29,11 +29,11 @@ pub(super) fn cancel_device(c:&Connection,id:&str)->Result<(),ApiError>{
     c.execute("UPDATE patch_assignments SET status='cancelled',message='Device revoked',updated_at=?2 WHERE device_id=?1 AND status IN ('awaiting_user','awaiting_operator')",params![id,now()])?;Ok(())
 }
 pub(super) fn list(c:&Connection,id:&str)->Result<Vec<Value>,ApiError>{
-    let mut q=c.prepare("SELECT id,plan,status,created_at,updated_at,next_reminder,reminders,report,message,received_at,delivery_at,delivery_state,proposal FROM patch_assignments WHERE device_id=?1 ORDER BY created_at DESC LIMIT 100")?;
+    let mut q=c.prepare("SELECT id,plan,status,created_at,updated_at,next_reminder,reminders,report,message,received_at,delivery_at,delivery_state,proposal,(SELECT group_name FROM policy_jobs WHERE assignment_id=patch_assignments.id) FROM patch_assignments WHERE device_id=?1 ORDER BY created_at DESC LIMIT 100")?;
     let rows=q.query_map([id],|r|Ok(json!({
         "id":r.get::<_,String>(0)?,"plan":parse_value(Some(r.get(1)?)),"status":r.get::<_,String>(2)?,
         "created_at":r.get::<_,i64>(3)?,"updated_at":r.get::<_,i64>(4)?,"next_reminder":r.get::<_,i64>(5)?,
-        "reminders":r.get::<_,u32>(6)?,"report":parse_value(r.get(7)?),"message":r.get::<_,String>(8)?,"received_at":r.get::<_,Option<i64>>(9)?,"delivery_at":r.get::<_,Option<i64>>(10)?,"delivery_state":r.get::<_,Option<String>>(11)?,"proposal":parse_value(r.get(12)?)
+        "reminders":r.get::<_,u32>(6)?,"report":parse_value(r.get(7)?),"message":r.get::<_,String>(8)?,"received_at":r.get::<_,Option<i64>>(9)?,"delivery_at":r.get::<_,Option<i64>>(10)?,"delivery_state":r.get::<_,Option<String>>(11)?,"proposal":parse_value(r.get(12)?),"policy_group":r.get::<_,Option<String>>(13)?
     })))?.collect::<Result<Vec<_>,_>>()?;
     Ok(rows)
 }
@@ -58,8 +58,15 @@ fn verify_plan(plan:&Plan,inv:&Inventory)->Result<(),ApiError>{
 // All approval paths own the same validation and transaction. Bulk operations
 // may extend an unclaimed plan but never replace a running or consented one.
 pub(super) fn approve_target(s:&App,id:&str,plan:Option<Plan>,expected_revision:Option<i64>,merge:bool)->Result<Value,ApiError>{
-    let mut c=db(s)?;let tx=c.transaction()?;expire(&tx)?;
-    let (inv,rev)=latest(&tx,id)?;
+    let mut c=db(s)?;let tx=c.transaction()?;
+    let result=approve_in(&tx,id,plan,expected_revision,merge,"admin")?;tx.commit()?;Ok(result)
+}
+/// The policy engine shares the exact plan validation, conflicts and insert,
+/// but owns the outer transaction to atomically record its provenance.
+pub(super) fn approve_in(tx:&Connection,id:&str,plan:Option<Plan>,expected_revision:Option<i64>,merge:bool,actor:&str)->Result<Value,ApiError>{
+    expire(tx)?;
+    let (inv,rev)=latest(tx,id)?;
+    if actor=="policy"&&!release::version(&inv.agent_version).is_some_and(|v|v>=(0,4,10)){return Err(conflict("automatic policy requires agent 0.4.10 or newer"))}
     if expected_revision.is_some_and(|expected|expected!=rev){return Err(conflict("inventory changed; refresh the vulnerability registry"))}
     let plan=plan.unwrap_or_else(||patch::available_plan(&inv));
     if plan.updates.is_empty(){return Err(conflict("no eligible exact update candidates"))}
@@ -71,6 +78,7 @@ pub(super) fn approve_target(s:&App,id:&str,plan:Option<Plan>,expected_revision:
     let pending:Option<(String,String)>=tx.query_row("SELECT id,plan FROM patch_assignments WHERE device_id=?1 AND status='awaiting_user' ORDER BY created_at,id LIMIT 1",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     if let Some((job,raw))=pending{
         if !merge{return Err(conflict("another update assignment is active or unresolved"))}
+        if super::policy::is_policy_job(tx,&job)?{return Err(conflict("policy assignment pending; close it before changing scope manually"))}
         let old=decode_plan(&raw)?;let mut combined:BTreeMap<_,_>=old.updates.iter().cloned().map(|u|((u.source,u.name.clone()),u)).collect();
         let count=combined.len();for u in plan.updates{let key=(u.source,u.name.clone());if combined.get(&key).is_some_and(|v|v!=&u){return Err(conflict("pending assignment contains a different exact version; review first"))}combined.insert(key,u);}
         let next=Plan{updates:combined.into_values().collect()};verify_plan(&next,&inv)?;
@@ -78,12 +86,12 @@ pub(super) fn approve_target(s:&App,id:&str,plan:Option<Plan>,expected_revision:
         // Claim compares the entire plan, so a previously displayed prompt
         // cannot authorize new packages. Preserve a future reminder deadline.
         tx.execute("UPDATE patch_assignments SET plan=?3,updated_at=?4,received_at=NULL,delivery_at=NULL,delivery_state=NULL,message='Plan extended; new local consent required' WHERE id=?1 AND device_id=?2 AND status='awaiting_user'",params![job,id,serde_json::to_string(&next).map_err(|_|bad("invalid plan"))?,now()])?;
-        audit(&tx,"admin","patch.extend",id,&job)?;tx.commit()?;
+        audit(tx,actor,"patch.extend",id,&job)?;
         return Ok(json!({"id":job,"status":"extended","packages":next.updates.len()}))
     }
     let job=Uuid::new_v4().to_string();let t=now();
     tx.execute("INSERT INTO patch_assignments(id,device_id,plan,status,created_at,updated_at,next_reminder) VALUES(?1,?2,?3,'awaiting_user',?4,?4,?4)",params![job,id,serde_json::to_string(&plan).map_err(|_|bad("invalid plan"))?,t])?;
-    audit(&tx,"admin","patch.approve",id,&job)?;tx.commit()?;
+    audit(tx,actor,"patch.approve",id,&job)?;
     Ok(json!({"id":job,"status":"awaiting_user","packages":plan.updates.len()}))
 }
 pub(super) async fn approve_plan(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(plan):Json<Plan>)->Api{
@@ -152,6 +160,7 @@ pub(super) async fn resolve(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<
         return Ok(Json(json!({"status":"running"})))
     }
     let old=decode_plan(&raw)?;verify_extension(&tx,&id,&old,&input.plan)?;
+    super::policy::check_dependencies(&tx,&id,&job,&input.plan)?;
     let extra=input.plan.updates.len()-old.updates.len();
     tx.execute("UPDATE patch_assignments SET proposal=?3,updated_at=?4,message=?5 WHERE id=?1 AND device_id=?2",params![job,id,serde_json::to_string(&input.plan).map_err(|_|bad("invalid resolved plan"))?,now(),format!("Employee consent includes {extra} required APT dependencies")])?;
     audit(&tx,"agent","patch.dependencies",&id,&format!("{job}: {extra} additional packages"))?;tx.commit()?;
@@ -165,6 +174,7 @@ pub(super) async fn propose(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<
     if state=="awaiting_user"&&nonce.as_deref()==Some(input.nonce.as_str())&&decode_plan(&raw)?==input.plan{return Ok(Json(json!({"status":"awaiting_user"})))}
     if state!="running"||nonce.as_deref()!=Some(input.nonce.as_str()){return Err(conflict("assignment lease mismatch"))}
     let old=decode_plan(&raw)?;verify_extension(&tx,&id,&old,&input.plan)?;
+    super::policy::check_dependencies(&tx,&id,&job,&input.plan)?;
     let extra=input.plan.updates.len()-old.updates.len();
     tx.execute("UPDATE patch_assignments SET plan=?3,proposal=NULL,status='awaiting_user',lease_until=NULL,next_reminder=?4,updated_at=?4,received_at=NULL,delivery_at=NULL,delivery_state=NULL,message=?5 WHERE id=?1 AND device_id=?2",params![job,id,serde_json::to_string(&input.plan).map_err(|_|bad("invalid resolved plan"))?,now(),format!("Legacy agent: {extra} required APT dependencies; waiting for employee consent")])?;
     audit(&tx,"agent","patch.dependencies_legacy",&id,&format!("{job}: {extra} additional packages"))?;tx.commit()?;

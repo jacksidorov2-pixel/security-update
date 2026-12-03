@@ -194,3 +194,29 @@ pub(super) async fn approve_os(State(s):State<App>,h:HeaderMap,Json(g):Json<OsGr
     admin(&s,&h)?;if !valid_text(&g.os,300){return Err(bad("invalid OS group"))}
     Ok(Json(tokio::task::spawn_blocking(move||bulk_updates(&s,&g.os,None)).await.map_err(|_|bad("bulk approval failed"))??))
 }
+
+// Restricted policy input: only revision-matched, complete, fresh assessments
+// and their vendor-proven exact update candidates. No guessed version matches.
+pub(super) struct PolicyFinding{pub cve:String,pub priority:String,pub sources:Vec<String>,pub fixes:Vec<Update>}
+pub(super) struct PolicyDevice{pub id:String,pub revision:i64,pub status:String,pub feed_key:Option<String>,pub findings:Vec<PolicyFinding>}
+fn policy_stamp_key(f:&FeedStamp)->Option<String>{
+    let t=f.modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("{}:{}:{}",t.as_secs(),t.subsec_nanos(),f.size))
+}
+pub(super) fn policy_feed_key(s:&App)->Option<String>{stamp(s).as_ref().and_then(policy_stamp_key)}
+pub(super) fn policy_devices(s:&App,ids:&BTreeSet<String>)->Result<Vec<PolicyDevice>,ApiError>{
+    let(snap,feed,devices)=current(s)?;let feed_key=feed.as_ref().and_then(policy_stamp_key);
+    let mut result=Vec::new();
+    for m in devices.into_iter().filter(|m|ids.contains(&m.id)){
+        let mut row=PolicyDevice{id:m.id.clone(),revision:m.revision,status:"indexing".into(),feed_key:feed_key.clone(),findings:vec![]};
+        if !fresh(&m){row.status=if m.inventory_at.is_none(){"no_inventory"}else{"old_inventory"}.into();}
+        else if let Some(e)=matching(&snap,&m,&feed){
+            row.status=e.status.clone();
+            if e.status=="ok"&&e.counts["fetched_at"].as_i64().is_some_and(|t|now().saturating_sub(t)<=48*3600)&&feed_key.is_some(){
+                row.findings=e.findings.iter().map(|(cve,items)|PolicyFinding{cve:cve.clone(),priority:strongest(items),sources:items.iter().filter_map(|v|v["source_package"].as_str().map(str::to_owned)).collect(),fixes:e.fixes.get(cve).cloned().unwrap_or_default()}).collect();
+            }else if row.status=="ok"{row.status="stale".into();}
+        }
+        result.push(row);
+    }
+    Ok(result)
+}

@@ -12,6 +12,7 @@ use uuid::Uuid;
 #[path="isec-server/install_api.rs"] mod install_api;
 #[path="isec-server/view_api.rs"] mod view_api;
 #[path="isec-server/registry.rs"] mod registry;
+#[path="isec-server/policy.rs"] mod policy;
 
 #[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache,assessment_cache:view_api::AssessmentCache,registry:registry::Registry}
 #[derive(Debug)]struct ApiError(StatusCode,&'static str);
@@ -46,7 +47,7 @@ CREATE TABLE IF NOT EXISTS enrollments(device_id TEXT PRIMARY KEY REFERENCES dev
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,device_id TEXT NOT NULL REFERENCES devices(id),kind TEXT NOT NULL,status TEXT NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,lease_until INTEGER,nonce TEXT,message TEXT NOT NULL DEFAULT '',exit_code INTEGER);
 CREATE INDEX IF NOT EXISTS jobs_device_status ON jobs(device_id,status,created_at);
 CREATE TABLE IF NOT EXISTS changes(id INTEGER PRIMARY KEY,device_id TEXT NOT NULL REFERENCES devices(id),ts INTEGER NOT NULL,details TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,ts INTEGER NOT NULL,actor TEXT NOT NULL,action TEXT NOT NULL,device_id TEXT NOT NULL,detail TEXT NOT NULL);")?;patch_api::initialize(c)?;release_api::initialize(c)?;registry::initialize(c)}
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,ts INTEGER NOT NULL,actor TEXT NOT NULL,action TEXT NOT NULL,device_id TEXT NOT NULL,detail TEXT NOT NULL);")?;patch_api::initialize(c)?;release_api::initialize(c)?;registry::initialize(c)?;policy::initialize(c)}
 fn expire(c:&Connection)->Result<(),ApiError>{patch_api::expire(c)?;release_api::expire(c)?;let t=now();c.execute("UPDATE jobs SET status='manual_review',message='Lease expired during local update; verify the device before another attempt',updated_at=?1 WHERE status='running' AND lease_until<?1",[t])?;c.execute("UPDATE jobs SET status='expired',message='Task expired',updated_at=?1 WHERE status IN ('queued','leased','awaiting_user') AND expires_at<?1",[t])?;c.execute("UPDATE jobs SET status='queued',nonce=NULL,lease_until=NULL,updated_at=?1 WHERE status='leased' AND lease_until<?1 AND expires_at>=?1",[t])?;Ok(())}
 fn parse_value(t:Option<String>)->Value{t.and_then(|v|serde_json::from_str(&v).ok()).unwrap_or(Value::Null)}
 fn device_row(r:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
@@ -186,6 +187,10 @@ fn operator_routes()->Router<App>{
         .route("/api/v1/admin/devices/{id}/jobs/{job}/cancel",post(cancel_job))
         .route("/api/v1/admin/audit",get(audit_log))
         .route("/api/v1/admin/vulnerability-feed",get(feed_status).post(feed_refresh))
+        .route("/api/v1/admin/policies",get(policy::list).post(policy::save))
+        .route("/api/v1/admin/policies/{id}/archive",post(policy::archive))
+        .route("/api/v1/admin/policies/{id}/run",post(policy::run))
+        .route("/api/v1/admin/policies/{id}/sla",get(policy::sla))
         .route("/api/v1/admin/agents",get(release_api::fleet))
         .route("/api/v1/admin/agents/releases",post(release_api::approve_bulk))
         .route("/api/v1/admin/devices/{id}/releases",post(release_api::approve))
@@ -264,6 +269,7 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),release_dir,install_cache:Default::default(),assessment_cache:Default::default(),registry:Default::default()};
     if enabled{tokio::spawn(vulnerability::maintain(vulnerability_cache,feed_sync));}
     tokio::spawn(registry::maintain(s.clone()));
+    tokio::spawn(policy::maintain(s.clone()));
     let listener=tokio::net::TcpListener::bind(listen).await?;
     let (agent_tls,portal_tls)=https_listeners().await?;
     println!("ISEC Update Center http://{listen} (operator loopback only)");
