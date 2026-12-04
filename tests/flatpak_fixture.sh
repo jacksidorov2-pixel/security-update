@@ -4,6 +4,10 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y --no-install-recommends flatpak gir1.2-flatpak-1.0 python3-gi gnupg ostree dbus-x11 ca-certificates
+# The headless container has no systemd/login session, but Flatpak app
+# installation consults D-Bus. Provide actual buses instead of mocking them.
+mkdir -p /run/dbus
+dbus-daemon --system --fork
 FIXTURE=/tmp/isec-flatpak
 mkdir -p "$FIXTURE/repo" "$FIXTURE/gpg"
 chmod 700 "$FIXTURE/gpg"
@@ -37,12 +41,14 @@ app "$OTHER" 1 one
 flatpak build-update-repo --gpg-sign="$KEY" --gpg-homedir="$GNUPGHOME" "$repo"
 chmod -R a+rX "$repo"
 useradd -m isec-employee
-user(){ runuser -u isec-employee -- env -u GNUPGHOME "$@"; }
+employee_uid=$(id -u isec-employee)
+install -d -o isec-employee -g isec-employee -m 700 "/run/user/$employee_uid"
+user(){ runuser -u isec-employee -- env -u GNUPGHOME XDG_RUNTIME_DIR="/run/user/$employee_uid" dbus-run-session -- "$@"; }
 # Keep separate scope installations even for identical refs.
 flatpak remote-add --system --gpg-import="$FIXTURE/key.gpg" ci "file://$repo"
 user flatpak remote-add --user --gpg-import="$FIXTURE/key.gpg" ci "file://$repo"
 user flatpak install --user -y --noninteractive ci "runtime/$RUNTIME/$ARCH/one" "app/$APP/$ARCH/stable" "app/$OTHER/$ARCH/stable"
-flatpak install --system -y --noninteractive ci "runtime/$RUNTIME/$ARCH/one" "app/$APP/$ARCH/stable" "app/$OTHER/$ARCH/stable"
+dbus-run-session -- flatpak install --system -y --noninteractive ci "runtime/$RUNTIME/$ARCH/one" "app/$APP/$ARCH/stable" "app/$OTHER/$ARCH/stable"
 old=$(flatpak info --system --show-commit "$APP")
 other_old=$(flatpak info --system --show-commit "$OTHER")
 runtime two
