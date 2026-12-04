@@ -4,6 +4,7 @@ pub mod patch;
 pub mod vulnerability;
 pub mod debian;
 pub mod rhel_vex;
+pub mod rpm_feed;
 pub mod vendor_evidence;
 pub mod release;
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,7 @@ pub struct Inventory {
     #[serde(default,skip_serializing_if="Vec::is_empty")] pub apt_evidence: Vec<vendor_evidence::AptEvidence>,
     #[serde(default,skip_serializing_if="Vec::is_empty")] pub rpm_advisories: Vec<vendor_evidence::RpmAdvisory>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub rpm_advisory_at: Option<i64>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")] pub rpm_candidate_origins: Vec<vendor_evidence::RpmCandidateOrigin>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="snake_case")]

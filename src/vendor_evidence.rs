@@ -13,6 +13,16 @@ pub struct AptEvidence{pub name:String,pub installed:String,pub target:String,pu
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq,PartialOrd,Ord)]
 #[serde(deny_unknown_fields)]
 pub struct RpmAdvisory{pub cve:String,pub name:String,pub fixed:String,pub severity:String,pub repo:String}
+/// Exact candidate seen in a locally enabled vendor-named repository.
+/// It does not show exclusive provenance or pin the installation transaction.
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq,PartialOrd,Ord)]
+#[serde(deny_unknown_fields)]
+pub struct RpmCandidateOrigin{pub name:String,pub target:String,pub repo:String}
+pub fn valid_origin(e:&RpmCandidateOrigin)->bool{
+    patch::rpm_name(&e.name)&&patch::normalize_evr(&e.target).as_ref()==Some(&e.target)
+        &&valid_text(&e.repo,100)&&e.repo.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b))
+}
+
 pub fn debian_suite(i:&Inventory)->Option<&'static str>{
     if i.platform!=Platform::Linux||i.distro_id.as_deref()!=Some("debian"){return None}
     match i.distro_version.as_deref(){Some("11")=>Some("bullseye"),Some("12")=>Some("bookworm"),Some("13")=>Some("trixie"),_=>None}
@@ -39,6 +49,7 @@ pub fn valid_rpm(e:&RpmAdvisory)->bool{
 pub fn valid(i:&Inventory)->bool{
     i.apt_evidence.len()<=MAX_PACKAGES&&i.apt_evidence.iter().all(valid_apt)
         &&i.rpm_advisories.len()<=MAX_ADVISORIES&&i.rpm_advisories.iter().all(valid_rpm)
+        &&i.rpm_candidate_origins.len()<=MAX_PACKAGES&&i.rpm_candidate_origins.iter().all(valid_origin)
         &&i.rpm_advisory_at.is_none_or(|t|t>0&&t<=now()+300)
 }
 pub fn rpm_repos(i:&Inventory)->Vec<String>{

@@ -1,5 +1,5 @@
 use axum::{Router, Json, extract::{State,Path,DefaultBodyLimit}, http::{HeaderMap,StatusCode,header,HeaderValue,Request}, middleware::{self,Next}, response::{IntoResponse,Response,Html}, routing::{get,post}};
-use isec_update_center::{Inventory,Platform,JobKind,NewJob,Lease,JobResult,Outcome,now,valid_text,valid_inventory,EnrollmentRequest,vulnerability,debian,rhel_vex,vendor_evidence,release};
+use isec_update_center::{Inventory,Platform,JobKind,NewJob,Lease,JobResult,Outcome,now,valid_text,valid_inventory,EnrollmentRequest,vulnerability,debian,rhel_vex,rpm_feed,release};
 use rusqlite::{Connection,params,OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json,Value};
@@ -16,14 +16,14 @@ use uuid::Uuid;
 #[path="isec-server/risk.rs"] mod risk;
 #[path="isec-server/sources.rs"] mod sources;
 
-#[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,debian_cache:std::path::PathBuf,debian_sync:vulnerability::SyncState,rhel_cache:std::path::PathBuf,rhel_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache,assessment_cache:view_api::AssessmentCache,registry:registry::Registry,risk:risk::StateHandle}
+#[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,debian_cache:std::path::PathBuf,debian_sync:vulnerability::SyncState,rhel_cache:std::path::PathBuf,rhel_sync:vulnerability::SyncState,rpm_cache:std::path::PathBuf,rpm_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache,assessment_cache:view_api::AssessmentCache,registry:registry::Registry,risk:risk::StateHandle}
 fn vendor_assessment(s:&App,i:Option<&Inventory>,full:bool)->Value{
     if let Some(i)=i.filter(|i|i.platform==Platform::Linux&&i.distro_id.as_deref()==Some("debian")){
         return debian::assess(&s.debian_cache,i,if full{usize::MAX}else{2000})
     }
     if let Some(i)=i.filter(|i|rhel_vex::major(i).is_some()){return rhel_vex::assess(&s.rhel_cache,i,if full{usize::MAX}else{2000})}
     if let Some(i)=i.filter(|i|i.platform==Platform::Linux&&matches!(i.distro_id.as_deref(),Some("fedora"|"rhel"|"rocky"|"almalinux"))){
-        return vendor_evidence::rpm_assess(i,if full{usize::MAX}else{2000})
+        return if rpm_feed::scope(i).is_some(){rpm_feed::assess(&s.rpm_cache,i,if full{usize::MAX}else{2000})}else{isec_update_center::vendor_evidence::rpm_assess(i,if full{usize::MAX}else{2000})}
     }
     let mut a=if full{vulnerability::assess_full(&s.vulnerability_cache,i)}else{vulnerability::assess(&s.vulnerability_cache,i)};
     if i.is_some_and(|i|i.platform==Platform::Linux&&i.distro_id.as_deref()==Some("ubuntu")){
@@ -32,7 +32,7 @@ fn vendor_assessment(s:&App,i:Option<&Inventory>,full:bool)->Value{
     }
     a
 }
-fn assessment_sync(s:&App,a:&Value)->Value{match a["vendor"].as_str(){Some("canonical")=>s.feed_sync.status(),Some("debian")=>s.debian_sync.status(),Some("rhel")=>s.rhel_sync.status(),_=>Value::Null}}
+fn assessment_sync(s:&App,a:&Value)->Value{match a["vendor"].as_str(){Some("canonical")=>s.feed_sync.status(),Some("debian")=>s.debian_sync.status(),Some("rhel")=>s.rhel_sync.status(),Some("fedora"|"rocky"|"almalinux")=>s.rpm_sync.status(),_=>Value::Null}}
 #[derive(Debug)]struct ApiError(StatusCode,&'static str);
 type Api<T=Value>=Result<Json<T>,ApiError>;
 impl IntoResponse for ApiError{fn into_response(self)->Response{(self.0,Json(json!({"error":self.1}))).into_response()}}
@@ -144,8 +144,17 @@ fn inventory_delta(old:&Inventory,new:&Inventory)->Value{
 }
 async fn submit_inventory(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(i):Json<Inventory>)->Api{
     if !valid_inventory(&i){return Err(bad("invalid inventory"))}let mut c=db(&s)?;let tx=c.transaction()?;let platform=device_auth(&tx,&id,&h)?;if platform!=i.platform.as_str(){return Err(bad("platform mismatch"))}
-    let old:Option<String>=tx.query_row("SELECT inventory_json FROM devices WHERE id=?1",[&id],|r|r.get(0))?;if let Some(old)=old.and_then(|x|serde_json::from_str::<Inventory>(&x).ok()){let delta=inventory_delta(&old,&i);if delta.get("total").and_then(Value::as_u64).unwrap_or(0)>0{tx.execute("INSERT INTO changes(device_id,ts,details) VALUES(?1,?2,?3)",params![id,now(),delta.to_string()])?;tx.execute("DELETE FROM changes WHERE device_id=?1 AND id NOT IN (SELECT id FROM changes WHERE device_id=?1 ORDER BY id DESC LIMIT 100)",[&id])?;}}
-    let serialized=serde_json::to_string(&i).map_err(|_|bad("invalid inventory"))?;tx.execute("UPDATE devices SET last_seen=?2,inventory_at=?2,inventory_json=?3,inventory_revision=inventory_revision+1 WHERE id=?1",params![id,now(),serialized])?;tx.commit()?;s.registry.wake.notify_one();Ok(Json(json!({"ok":true,"server_time":now()})))
+    let (old,label):(Option<String>,String)=tx.query_row("SELECT inventory_json,label FROM devices WHERE id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?)))?;if let Some(old)=old.and_then(|x|serde_json::from_str::<Inventory>(&x).ok()){let delta=inventory_delta(&old,&i);if delta.get("total").and_then(Value::as_u64).unwrap_or(0)>0{tx.execute("INSERT INTO changes(device_id,ts,details) VALUES(?1,?2,?3)",params![id,now(),delta.to_string()])?;tx.execute("DELETE FROM changes WHERE device_id=?1 AND id NOT IN (SELECT id FROM changes WHERE device_id=?1 ORDER BY id DESC LIMIT 100)",[&id])?;}}
+    // Only authenticated, approved inventory can rename this registered ID.
+    // The agent uses "unknown" when hostname retrieval fails; never replace
+    // a known name with that placeholder or a blank value.
+    let hostname=i.hostname.trim();
+    let label=if !hostname.is_empty()&&!hostname.eq_ignore_ascii_case("unknown")&&hostname!=label{
+        let change=json!({"before":label,"after":hostname});
+        audit(&tx,"agent","device.hostname.changed",&id,&change.to_string())?;
+        hostname.to_owned()
+    }else{label};
+    let serialized=serde_json::to_string(&i).map_err(|_|bad("invalid inventory"))?;tx.execute("UPDATE devices SET last_seen=?2,inventory_at=?2,inventory_json=?3,inventory_revision=inventory_revision+1,label=?4 WHERE id=?1",params![id,now(),serialized,label])?;tx.commit()?;s.registry.wake.notify_one();Ok(Json(json!({"ok":true,"server_time":now()})))
 }
 async fn poll(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api<Option<Lease>>{let mut c=db(&s)?;let tx=c.transaction()?;device_auth(&tx,&id,&h)?;expire(&tx)?;tx.execute("UPDATE devices SET last_seen=?2 WHERE id=?1",params![id,now()])?;let row:Option<(String,String,i64)>=tx.query_row("SELECT id,kind,expires_at FROM jobs WHERE device_id=?1 AND kind='scan' AND status='queued' ORDER BY created_at,id LIMIT 1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;let lease=if let Some((job,kind,expires))=row{let nonce=random_token();let until=(now()+900).min(expires);tx.execute("UPDATE jobs SET status='leased',nonce=?2,lease_until=?3,updated_at=?4 WHERE id=?1",params![job,nonce,until,now()])?;Some(Lease{id:job,kind:if kind=="scan"{JobKind::Scan}else{JobKind::RequestUpdate},nonce,expires_at:until})}else{None};tx.commit()?;Ok(Json(lease)) }
 async fn result(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>,Json(r):Json<JobResult>)->Api{
@@ -304,16 +313,25 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     let rhel_cache=rhel_vex::cache_path(std::path::Path::new(&path));
     let rhel_enabled=enabled&&std::env::var("ISEC_RHEL_SYNC").as_deref()!=Ok("0");
     let rhel_sync=vulnerability::SyncState::new(rhel_enabled);
+    let rpm_cache=rpm_feed::cache_path(std::path::Path::new(&path));
+    let rpm_enabled=enabled&&std::env::var("ISEC_RPM_SYNC").as_deref()!=Ok("0");
+    let rpm_sync=vulnerability::SyncState::new(rpm_enabled);
     let risk_enabled=std::env::var("ISEC_RISK_SYNC").map(|v|v!="0").unwrap_or(enabled);
     let risk=risk::StateHandle::new(risk::cache_path(std::path::Path::new(&path)),risk_enabled);
-    sources::apply(&c,&feed_sync,&debian_sync,&rhel_sync,&risk)?;
+    sources::apply(&c,&feed_sync,&debian_sync,&rhel_sync,&rpm_sync,&risk)?;
     if risk_enabled{tokio::spawn(risk::maintain(risk.clone()));}
-    let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),debian_cache:debian_cache.clone(),debian_sync:debian_sync.clone(),rhel_cache:rhel_cache.clone(),rhel_sync:rhel_sync.clone(),release_dir,install_cache:Default::default(),assessment_cache:Default::default(),registry:Default::default(),risk};
+    let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),debian_cache:debian_cache.clone(),debian_sync:debian_sync.clone(),rhel_cache:rhel_cache.clone(),rhel_sync:rhel_sync.clone(),rpm_cache:rpm_cache.clone(),rpm_sync:rpm_sync.clone(),release_dir,install_cache:Default::default(),assessment_cache:Default::default(),registry:Default::default(),risk};
     if enabled{tokio::spawn(vulnerability::maintain(vulnerability_cache,feed_sync));}
     if debian_enabled{tokio::spawn(debian::maintain(debian_cache,debian_sync));}
     if rhel_enabled{let app=s.clone();tokio::spawn(rhel_vex::maintain(rhel_cache,rhel_sync,move||{
         // Only enrolled active RHEL inventories trigger the large first sync.
         db(&app).ok().and_then(|c|c.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE revoked=0 AND json_valid(inventory_json) AND json_extract(inventory_json,'$.distro_id')='rhel' AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved')",[],|r|r.get::<_,bool>(0)).ok()).unwrap_or(false)
+    }));}
+    if rpm_enabled{let app=s.clone();tokio::spawn(rpm_feed::maintain(rpm_cache,rpm_sync,move||{
+        let Ok(c)=db(&app)else{return BTreeSet::new()};
+        let Ok(mut q)=c.prepare("SELECT DISTINCT json_extract(inventory_json,'$.distro_id'),json_extract(inventory_json,'$.distro_version'),json_extract(inventory_json,'$.arch') FROM devices WHERE platform='linux' AND revoked=0 AND json_valid(inventory_json) AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved'")else{return BTreeSet::new()};
+        let Ok(rows)=q.query_map([],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?)))else{return BTreeSet::new()};
+        rows.filter_map(Result::ok).filter_map(|(vendor,release,arch)|rpm_feed::scope_parts(vendor.as_deref()?,release.as_deref()?,arch.as_deref()?)).collect()
     }));}
     tokio::spawn(registry::maintain(s.clone()));
     tokio::spawn(policy::maintain(s.clone()));

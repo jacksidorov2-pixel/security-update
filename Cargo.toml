@@ -1,6 +1,6 @@
 [package]
 name = "isec-update-center"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2021"
 license = "UNLICENSED"
 publish = false
@@ -26,6 +26,7 @@ tar = "0.4"
 xz2 = "0.1"
 flate2 = "1"
 zstd = "0.13"
+quick-xml = { version = "0.38", features = ["serialize"] }
 
 [profile.release]
 strip = true

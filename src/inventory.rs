@@ -87,6 +87,8 @@ async fn rpm_advisories(i:&mut Inventory,dnf:&str,dnf5:bool){
     let selected:Vec<_>=allowed.iter().filter(|r|enabled.contains(*r)).collect();
     if selected.is_empty(){status(i,"rpm_advisories","unavailable","No supported enabled vendor repository");return}
     let mut rows=BTreeSet::new();
+    let mut origins=BTreeSet::new();let mut origin_ok=true;
+    let offered=i.available.iter().filter(|a|a.source=="rpm").map(|a|(a.name.clone(),a.target.clone())).collect::<BTreeSet<_>>();
     for repo in selected{
         let opt=format!("--repo={repo}");
         let skip=format!("--setopt={repo}.skip_if_unavailable=false");
@@ -102,9 +104,24 @@ async fn rpm_advisories(i:&mut Inventory,dnf:&str,dnf5:bool){
         };
         let Some(parsed)=parsed else{status(i,"rpm_advisories","unavailable","Vendor advisory query failed or unsupported format");return};
         rows.extend(parsed);if rows.len()>ve::MAX_ADVISORIES{status(i,"rpm_advisories","unavailable","Advisory limit exceeded");return}
+        // Separate cache-only query of each enabled vendor-named repository:
+        // find exact offered NEVRAs visible there, not a transaction pin.
+        if !offered.is_empty(){
+            let qf="%{name}.%{arch}|%{epoch}:%{version}-%{release}\\n";
+            let args=["-q","--cacheonly",opt.as_str(),skip.as_str(),"repoquery","--upgrades","--latest-limit=1","--queryformat",qf];
+            match run(dnf,&args,30).await{
+                Ok((0,t))=>if let Some(found)=rpm_rows(&t){for (name,target) in found{if offered.contains(&(name.clone(),target.clone())){origins.insert(ve::RpmCandidateOrigin{name,target,repo:repo.to_string()});}}}else{origin_ok=false},
+                _=>origin_ok=false
+            }
+        }
+        if origins.len()>MAX_PACKAGES{origin_ok=false;origins.clear();}
     }
     i.rpm_advisories=rows.into_iter().collect();i.rpm_advisory_at=Some(crate::now());
     status(i,"rpm_advisories","ok","Advisories from locally enabled distribution repository IDs; partial coverage");
+    if origin_ok&&origins.len()<=MAX_PACKAGES{
+        i.rpm_candidate_origins=origins.into_iter().collect();
+        status(i,"rpm_candidate_origin","ok","Exact offered NEVRAs also visible in enabled vendor-named repositories; not a transaction pin");
+    }else{status(i,"rpm_candidate_origin","unavailable","Candidate repository comparison incomplete");}
 }
 async fn apt_evidence(i:&mut Inventory){
     use crate::vendor_evidence as ve;
@@ -121,25 +138,26 @@ async fn apt_evidence(i:&mut Inventory){
     }
 }
 // RPM source name and vendor are read from the local database. Only an
-// ordinary Red Hat RPM with a consistent .elN release and no module label
-// can participate in central RHEL component review. No attestation claim.
-fn rhel_identity(line:&str,major:&str)->Option<((String,String),String)>{
-    let parts:Vec<_>=line.split('\t').collect();if parts.len()!=5||parts[3]!="Red Hat, Inc."||!matches!(parts[4],"(none)"|""){return None}
+// ordinary distributor RPM with a consistent release tag and no module label
+// can participate in central repository review. No attestation claim.
+fn rpm_identity(line:&str,vendor:&str,major:&str)->Option<((String,String),String)>{
+    let parts:Vec<_>=line.split('\t').collect();if parts.len()!=5||!(if vendor=="rhel"{parts[3]=="Red Hat, Inc."}else{crate::rpm_feed::vendor_tag(vendor,parts[3])})||!matches!(parts[4],"(none)"|""){return None}
     let name=parts[0];let evr=crate::patch::normalize_evr(parts[1])?;
     if !crate::patch::rpm_name(name){return None}
-    if !crate::rhel_vex::ordinary_release(&evr,major){return None}
+    if !(if vendor=="rhel"{crate::rhel_vex::ordinary_release(&evr,major)}else{crate::rpm_feed::ordinary_release(&evr,vendor,major)}){return None}
     let srpm=parts[2].strip_suffix(".src.rpm")?;let (n_v,_r)=srpm.rsplit_once('-')?;let (src,_v)=n_v.rsplit_once('-')?;
     if !crate::patch::rpm_name(&format!("{src}.noarch")){return None}
     Some(((name.into(),evr),src.into()))
 }
-async fn collect_rhel_identity(i:&mut Inventory,rpm:&str){
-    let Some(major)=crate::rhel_vex::major(i).map(str::to_owned)else{return};
+async fn collect_rpm_identity(i:&mut Inventory,rpm:&str){
+    let (vendor,major)=if let Some(major)=crate::rhel_vex::major(i){("rhel".to_owned(),major.to_owned())}
+        else if let Some(scope)=crate::rpm_feed::scope(i){(scope.vendor,scope.release)}else{return};
     let format="%{NAME}.%{ARCH}\\t%{EPOCH}:%{VERSION}-%{RELEASE}\\t%{SOURCERPM}\\t%{VENDOR}\\t%{MODULARITYLABEL}\\n";
     match run(rpm,&["-qa","--qf",format],45).await{
-        Ok((0,raw))=>{let mut map=std::collections::BTreeMap::new();for row in raw.lines(){if let Some((key,src))=rhel_identity(row,&major){map.entry(key).and_modify(|v|*v=None).or_insert(Some(src));}}
+        Ok((0,raw))=>{let mut map=std::collections::BTreeMap::new();for row in raw.lines(){if let Some((key,src))=rpm_identity(row,&vendor,&major){map.entry(key).and_modify(|v|*v=None).or_insert(Some(src));}}
             let mut n=0;for p in i.packages.iter_mut().filter(|p|p.source=="rpm"){
                 if let Some(Some(src))=map.get(&(p.name.clone(),p.version.clone())){p.source_package=Some(src.clone());n+=1;}
-            }status(i,"rpm_vendor_identity",if n>0{"ok"}else{"unavailable"},"Local RPM vendor/source metadata; ordinary Red Hat non-modular RPMs only");},
+            }status(i,"rpm_vendor_identity",if n>0{"ok"}else{"unavailable"},"Local RPM vendor/source metadata; ordinary distribution non-modular RPMs only");},
         _=>status(i,"rpm_vendor_identity","unavailable","RPM source/vendor metadata unavailable")
     }
 }
@@ -149,7 +167,7 @@ pub async fn collect_rpm(i:&mut Inventory){
         Ok((0,t))=>match rpm_rows(&t){Some(rows) if !rows.is_empty()=>{for(n,v)in rows{add(i,"rpm",&n,&v)}status(i,"rpm","ok","Installed RPM NEVRA")},_=>status(i,"rpm","unavailable","Incomplete RPM inventory")},
         _=>status(i,"rpm","unavailable","rpm query failed")
     }
-    collect_rhel_identity(i,&rpm).await;
+    collect_rpm_identity(i,&rpm).await;
     let dnf5=find(&["/usr/bin/dnf5"]);
     let dnf4=if dnf5.is_none(){dnf4_python().await.is_some()}else{false};
     if let Some(dnf)=dnf5.clone().or_else(||find(&["/usr/bin/dnf4","/usr/bin/dnf","/usr/bin/yum"])){
@@ -260,7 +278,7 @@ pub async fn identity()->Inventory{
     let release=std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let distro_id=(platform==Platform::Linux).then(||os_release(&release,"ID")).filter(|v|!v.is_empty());
     let distro_version=(platform==Platform::Linux).then(||os_release(&release,"VERSION_ID")).filter(|v|!v.is_empty());
-    Inventory{protocol:PROTOCOL,agent_version:AGENT_VERSION.into(),platform,hostname,os_version,arch:std::env::consts::ARCH.into(),packages:vec![],available:vec![],sources:vec![],reboot_required:None,distro_id,distro_version,native_apt:false,native_snap:false,native_rpm:false,agent_release_key:crate::release::pinned_key().ok(),apt_evidence:vec![],rpm_advisories:vec![],rpm_advisory_at:None}
+    Inventory{protocol:PROTOCOL,agent_version:AGENT_VERSION.into(),platform,hostname,os_version,arch:std::env::consts::ARCH.into(),packages:vec![],available:vec![],sources:vec![],reboot_required:None,distro_id,distro_version,native_apt:false,native_snap:false,native_rpm:false,agent_release_key:crate::release::pinned_key().ok(),apt_evidence:vec![],rpm_advisories:vec![],rpm_advisory_at:None,rpm_candidate_origins:vec![]}
 }
 pub async fn collect()->Inventory{
     let mut i=identity().await;

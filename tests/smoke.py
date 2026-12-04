@@ -102,6 +102,22 @@ with tempfile.TemporaryDirectory() as work:
         lease=call(agent+'/poll',key,{});assert lease['id']==job['id'];result=f"{agent}/jobs/{job['id']}/result"
         report={'nonce':lease['nonce'],'outcome':'scanned','exit_code':None,'message':'Inventory received'};call(result,key,dict(report,nonce='invalid'),status=409);call(result,key,report);assert call(result,key,report)['duplicate']
         assert call(agent+'/poll',key,{}) is None
+        # Rename affects the existing ID, never credentials, enrollment or jobs.
+        before=call(ap+'/'+id,ADMIN)
+        renamed=dict(snap,hostname='PILOT-LINUX-RENAMED')
+        call(agent+'/inventory',other,renamed,status=401)
+        call(agent+'/inventory',key,renamed)
+        after=call(ap+'/'+id,ADMIN)
+        assert after['device']['id']==id and after['device']['label']==renamed['hostname']
+        assert after['device']['hostname']==renamed['hostname'] and after['jobs']==before['jobs'] and after['changes']==before['changes']
+        assert next(d for d in call(ap,ADMIN)['devices'] if d['id']==id)['label']==renamed['hostname']
+        for name in ['unknown','   ',renamed['hostname']]:
+            call(agent+'/inventory',key,dict(snap,hostname=name))
+            assert call(ap+'/'+id,ADMIN)['device']['label']==renamed['hostname']
+        events=[x for x in call('/api/v1/admin/audit',ADMIN)['events'] if x['device_id']==id and x['action']=='device.hostname.changed']
+        assert len(events)==1 and json.loads(events[0]['detail'])=={'before':'PILOT-LINUX','after':renamed['hostname']}
+        snap['hostname']=renamed['hostname']
+
         # Legacy script assignment and delivery cannot be used after migration.
         call(ap+'/'+id+'/jobs',ADMIN,{'kind':'request_update'},status=409)
         call(agent+'/jobs/'+str(uuid.uuid4())+'/updater',key,status=404)

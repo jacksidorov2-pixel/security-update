@@ -4,9 +4,9 @@ use axum::extract::Query;
 use isec_update_center::patch::{self,Plan,Update,PatchSource};
 use std::{cmp::Ordering,time::SystemTime};
 #[derive(Clone,PartialEq,Eq)]struct FileStamp{modified:SystemTime,size:u64}
-#[derive(Clone,PartialEq,Eq)]pub(super) struct FeedStamp{canonical:Option<FileStamp>,debian:Option<FileStamp>,rhel:Option<FileStamp>}
+#[derive(Clone,PartialEq,Eq)]pub(super) struct FeedStamp{canonical:Option<FileStamp>,debian:Option<FileStamp>,rhel:Option<FileStamp>,rpm:Option<FileStamp>}
 fn file_stamp(path:&std::path::Path)->Option<FileStamp>{let m=std::fs::metadata(path).ok()?;Some(FileStamp{modified:m.modified().ok()?,size:m.len()})}
-pub(super) fn stamp(s:&App)->Option<FeedStamp>{let canonical=file_stamp(&s.vulnerability_cache);let debian=file_stamp(&s.debian_cache);let rhel=file_stamp(&s.rhel_cache);if canonical.is_none()&&debian.is_none()&&rhel.is_none(){None}else{Some(FeedStamp{canonical,debian,rhel})}}
+pub(super) fn stamp(s:&App)->Option<FeedStamp>{let canonical=file_stamp(&s.vulnerability_cache);let debian=file_stamp(&s.debian_cache);let rhel=file_stamp(&s.rhel_cache);let rpm=file_stamp(&s.rpm_cache);if canonical.is_none()&&debian.is_none()&&rhel.is_none()&&rpm.is_none(){None}else{Some(FeedStamp{canonical,debian,rhel,rpm})}}
 #[derive(Clone)]struct DeviceMeta{id:String,label:String,revision:i64,inventory_at:Option<i64>}
 fn active_devices(c:&Connection)->Result<Vec<DeviceMeta>,ApiError>{
     let mut q=c.prepare("SELECT id,label,inventory_revision,inventory_at FROM devices WHERE revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved' ORDER BY label,id")?;

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Server verification: RPM partial scope, exact EVR, distro isolation and safe approval."""
-import json, os, socket, subprocess, tempfile, time, urllib.error, urllib.request
+import json, os, socket, sqlite3, subprocess, tempfile, time, urllib.error, urllib.request
 from pathlib import Path
 admin='d'*64
 with socket.socket() as sock:
@@ -8,6 +8,18 @@ with socket.socket() as sock:
 base=f'http://127.0.0.1:{port}';ap='/api/v1/admin'
 with tempfile.TemporaryDirectory() as work:
     env=dict(os.environ,ISEC_ADMIN_TOKEN=admin,ISEC_VULN_SYNC='0',ISEC_RISK_SYNC='0',ISEC_LISTEN=f'127.0.0.1:{port}',ISEC_DB=str(Path(work)/'test.db'))
+    # Simulate previously downloaded, verified updateinfo snapshots. The Rust
+    # parser/import test independently checks XML, scope and checksum.
+    with sqlite3.connect(env['ISEC_DB']+'.rpm-updateinfo.sqlite') as c:
+        c.executescript("CREATE TABLE scopes(scope TEXT PRIMARY KEY,checked_at INTEGER,records INTEGER); CREATE TABLE entries(scope TEXT,name TEXT,cve TEXT,fixed TEXT,severity TEXT,repo TEXT,PRIMARY KEY(scope,name,cve,fixed,severity,repo)) WITHOUT ROWID;")
+        c.executemany("INSERT INTO scopes VALUES(?,?,?)",[('fedora/44/x86_64',int(time.time()),5),('rocky/9/x86_64',int(time.time())-172801,1)])
+        c.executemany("INSERT INTO entries VALUES(?,?,?,?,?,?)",[
+            ('fedora/44/x86_64','demo.x86_64','CVE-2026-1234','1:2-1.fc44','high','updates'),
+            ('fedora/44/x86_64','demo.x86_64','CVE-2026-2000','1:2-1.fc44','critical','updates'),
+            ('fedora/44/x86_64','demo.x86_64','CVE-2026-2000','1:3-1.fc44','critical','updates'),
+            ('fedora/44/x86_64','demo.i686','CVE-2026-2001','1:2-1.fc44','high','updates'),
+            ('fedora/44/x86_64','third.x86_64','CVE-2026-2002','0:2-1.fc44','high','updates'),
+            ('rocky/9/x86_64','demo.x86_64','CVE-2026-2003','1:2-1.el9','high','baseos')])
     p=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL)
     def call(path,token=admin,body=None,status=200):
         h={'Authorization':'Bearer '+token,'Content-Type':'application/json'}
@@ -63,6 +75,25 @@ with tempfile.TemporaryDirectory() as work:
         assert cve['items'][0]['fixable_devices']==0
         assert call(ap+'/vulnerabilities/'+a['cve']+'/approve',body={})['created']==0
         assert call(d+'/patches/all',body={})['packages']==1
+        current=dict(raw,agent_version='0.7.6',packages=[dict(raw['packages'][0],source_package='demo'),dict(raw['packages'][1],source_package='demo'),pkg('third.x86_64','0:1-1.fc44')],
+            sources=raw['sources']+[dict(source='rpm_vendor_identity',state='ok',detail='fixture'),dict(source='rpm_candidate_origin',state='ok',detail='fixture')],
+            rpm_candidate_origins=[dict(name=a['name'],target=a['fixed'],repo='updates'),dict(name=a['name'],target=a['fixed'],repo='third-party')])
+        _,_,central=device('Central Fedora',current)
+        found=call(central+'/view/vulnerabilities')['assessment']
+        assert found['central_status']=='ready' and found['review_cves']==1 and found['cve_count']==2,found
+        assert {x['cve']:x['state'] for x in found['items']}=={'CVE-2026-1234':'repository_advisory','CVE-2026-2000':'reported_needs_review'},found
+        assert next(x for x in found['items'] if x['cve']=='CVE-2026-2000')['fixed_source_version']=='1:2-1.fc44'
+        assert call(central+'/view/updates')['inventory']['rpm_candidate_origins']==[current['rpm_candidate_origins'][0]]
+        _,_,fixed=device('Already fixed',dict(current,packages=[dict(current['packages'][0],version='1:2-1.fc44')],rpm_advisories=[]))
+        assert call(fixed+'/view/vulnerabilities')['assessment']['cve_count']==0
+        _,_,wrong=device('Wrong vendor',dict(current,distro_id='almalinux',distro_version='9',rpm_advisories=[]))
+        assert call(wrong+'/view/vulnerabilities')['assessment']['central_status']=='feed_unavailable'
+        _,_,rocky=device('Rocky stale',dict(current,distro_id='rocky',distro_version='9.6',packages=[dict(current['packages'][0],version='1:1-1.el9')],rpm_advisories=[]))
+        found=call(rocky+'/view/vulnerabilities')['assessment'];assert found['status']=='stale' and found['cve_count']==1,found
+        assert call(ap+'/vulnerabilities/CVE-2026-2000/approve',body={})['created']==0
+        m=next(x for x in call(ap+'/sources')['items'] if x['id']=='rpm')
+        assert m['interval_hours']==24 and len(m['metadata']['scopes'])==2
+        print('PASS: central RPM review, exact scope and EVR, deduplication, stale snapshot, candidate repository display, no CVE approval')
         print('PASS: RPM partial CVE assessment, exact EVR and architecture, no cross-distro or untrusted fix approval')
     finally:
         p.terminate();p.wait(timeout=10)

@@ -37,6 +37,10 @@ jobs:
       - run: python3 tests/linux_expansion_smoke.py
       - run: python3 tests/debian_smoke.py
       - run: python3 tests/rpm_cve_smoke.py
+      - name: Probe live Fedora, AlmaLinux and Rocky updateinfo metadata
+        run: cargo test --lib rpm_feed::tests::live_vendor_repositories -- --ignored --nocapture
+        timeout-minutes: 6
+        continue-on-error: true
       - name: Verify central Red Hat VEX snapshot and product isolation
         run: |
           sudo apt-get install -y zstd
