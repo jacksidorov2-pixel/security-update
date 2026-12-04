@@ -147,8 +147,12 @@ cmp /tmp/isec-rpm-before /tmp/isec-rpm-rejected
 RPM_FILE=/tmp/isec-zypper-repo/isec-ci-zypper-1.10-1.noarch.rpm
 cp "$RPM_FILE" /tmp/isec-good-package.rpm
 printf 'modified fixture' >>"$RPM_FILE"
-if /isec-agent apply-native-apt --stdin-resolved-plan </tmp/isec-consented.json; then
-  echo 'Unexpected success with modified signed RPM'; exit 1
+set +e
+timeout 30s /isec-agent apply-native-apt --stdin-resolved-plan </tmp/isec-consented.json
+rc=$?
+set -e
+if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ] || [ "$rc" -ge 128 ]; then
+  echo "Modified signed RPM was not safely rejected (status $rc)"; exit 1
 fi
 mv /tmp/isec-good-package.rpm "$RPM_FILE"
 zypper --non-interactive clean isec-ci-local

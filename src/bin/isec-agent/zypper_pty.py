@@ -46,8 +46,6 @@ def run():
         except BaseException:
             os._exit(127)
     reaped = False
-    confirmed = False
-    rejected = False
     try:
         data = bytearray()
         deadline = time.monotonic() + 120
@@ -79,11 +77,10 @@ def run():
             if extra.strip() or not extra:
                 return fail("Zypper state changed before confirmation")
         os.write(fd, b"y\n")
-        confirmed = True
         # The first affirmative response is the only one ever sent.
-        # A later license, trust, dependency or conflict prompt is aborted
-        # with SIGINT (Zypper's native graceful-interrupt mechanism).
-        # Drain PTY continuously; do not kill an ordinary in-progress commit.
+        # An additional prompt is never answered, including checksum failure.
+        # Cancel while keeping the terminal open (EOF could select a default).
+        # Drain PTY continuously; ordinary commits have no cancellation timer.
         tail = b""
         while True:
             if select.select([fd], [], [], 0.5)[0]:
@@ -92,10 +89,7 @@ def run():
                     break
                 combined = tail + chunk
                 if b"<prompt " in combined or b"<prompt>" in combined:
-                    if not rejected:
-                        rejected = True
-                        print("Zypper requested additional confirmation; aborting without accepting it", file=sys.stderr, flush=True)
-                        os.kill(pid, signal.SIGINT)
+                    return fail("Zypper requested additional confirmation; aborting without accepting it")
                 tail = combined[-32:]
             child, status = os.waitpid(pid, os.WNOHANG)
             if child:
@@ -103,38 +97,37 @@ def run():
                 # All earlier output has been drained as it arrived; a
                 # process that exited cannot consume more answers.
                 code = os.waitstatus_to_exitcode(status)
-                return 1 if rejected else (code if 0 <= code <= 255 else 1)
+                return code if 0 <= code <= 255 else 1
         _, status = os.waitpid(pid, 0)
         reaped = True
         code = os.waitstatus_to_exitcode(status)
-        return 1 if rejected else (code if 0 <= code <= 255 else 1)
+        return code if 0 <= code <= 255 else 1
     finally:
         if not reaped:
-            # No transaction was authorized on this route. Closing the PTY
-            # and interrupting the child never sends a default/positive reply.
-            try:
-                os.kill(pid, signal.SIGINT)
-            except ProcessLookupError:
-                pass
-            if not confirmed:
-                end = time.monotonic() + 5
+            # Keep the PTY open with no input until the child is reaped.
+            # Some Zypper prompts wait in readline even after SIGINT;
+            # bound cancellation without ever accepting an implicit default.
+            for sig, grace in ((signal.SIGINT, 3), (signal.SIGTERM, 2)):
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    pass
+                end = time.monotonic() + grace
                 while time.monotonic() < end:
                     child, _ = os.waitpid(pid, os.WNOHANG)
                     if child:
                         reaped = True
                         break
-                    if select.select([fd], [], [], 0.2)[0]:
+                    if select.select([fd], [], [], 0.1)[0]:
                         read_pty(fd)
-                if not reaped:
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                if reaped:
+                    break
             if not reaped:
                 try:
-                    os.waitpid(pid, 0)
-                except ChildProcessError:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
                     pass
+                os.waitpid(pid, 0)
         os.close(fd)
 
 if __name__ == "__main__":
