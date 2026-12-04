@@ -21,6 +21,7 @@ struct Advisory{article:String,title:String,product:String,fixed:String,scopes:B
 struct Row{major:u32,product:String,cve:String,fixed:String,article:String}
 fn selector(s:&str)->Selector{Selector::parse(s).expect("static CSS selector")}
 fn norm(s:&str)->String{s.split_whitespace().collect::<Vec<_>>().join(" ")}
+fn compact(s:&str)->String{s.chars().filter(|c|!c.is_whitespace()).collect()}
 fn content(e:ElementRef<'_>)->String{norm(&e.text().collect::<String>())}
 fn normalized_version(v:&str)->Option<String>{
     let s=if v.contains('.') {v.to_owned()}else{format!("{v}.0")};
@@ -89,7 +90,7 @@ fn parse_article(raw:&str,a:&Advisory)->Result<BTreeSet<Row>,Error>{
     if raw.len()>MAX_PAGE{return Err("Apple advisory too large".into())}
     let doc=Html::parse_document(raw);
     let expected=format!("About the security content of {}",a.title);
-    if !doc.select(&selector("h1")).any(|e|content(e)==expected){return Err(format!("Apple article {} title mismatch",a.article).into())}
+    if !doc.select(&selector("h1")).any(|e|compact(&content(e))==compact(&expected)){return Err(format!("Apple article {} title mismatch",a.article).into())}
     let mut active=false;
     let mut saw_release=false;
     let mut rows=BTreeSet::new();
@@ -99,7 +100,7 @@ fn parse_article(raw:&str,a:&Advisory)->Result<BTreeSet<Row>,Error>{
     for e in doc.select(&selector("h2, h3, h4, p, li")){
         let text=content(e);
         match e.value().name(){
-            "h2"=>{active=text==a.title;if active{saw_release=true;scopes=a.scopes.clone()}},
+            "h2"=>{active=compact(&text)==compact(&a.title);if active{saw_release=true;scopes=a.scopes.clone()}},
             "h3"|"h4" if active=>{scopes=a.scopes.clone()},
             "p"|"li" if active=>{
                 if let Some(available)=text.strip_prefix("Available for:"){
@@ -298,5 +299,6 @@ pub fn assess(path:&Path,i:&Inventory,limit:usize)->Value{
         let raw=r#"<h1>About the security content of Safari 18.6</h1><h2>Safari 18.6</h2><h3>WebKit</h3><p>Available for: macOS Sonoma</p><p>CVE-2025-12345: Example</p><p>CVE-2025-12345: Duplicate</p><h2>Other release</h2><p>CVE-2025-99999</p>"#;
         let rows=parse_article(raw,&a).unwrap();assert_eq!(rows.len(),1);assert_eq!(rows.iter().next().unwrap().major,14);
         assert!(parse_article(&raw.replace("Safari 18.6","Safari 18.5"),&a).is_err());
+        assert_eq!(parse_article(&raw.replace("content of Safari 18.6","content of Safari18.6"),&a).unwrap(),rows);
     }
 }
