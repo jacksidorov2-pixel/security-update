@@ -83,7 +83,7 @@ with tempfile.TemporaryDirectory() as work:
             sources=[{'source':'apt','state':'ok','detail':'fixture'},{'source':'apt_updates','state':'cached','detail':'fixture'}])
         _,_,d=device('Debian',deb)
         assert call(d+'/view/updates')['eligible_updates'][0]['name']=='git:amd64'
-        assert call(d+'/view/vulnerabilities')['assessment']['status']=='unsupported'
+        assert call(d+'/view/vulnerabilities')['assessment']['status']=='feed_unavailable'
         assert call(d+'/patches/all',body={})['packages']==1
         # Exact Flatpak commits are installable only when libflatpak is ready
         # and a recent agent reported the scoped native catalog.

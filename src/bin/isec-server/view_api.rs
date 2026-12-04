@@ -1,18 +1,18 @@
 //! Lightweight tab-specific operator queries; CVE matching only on demand.
 use super::*;
-use std::{collections::VecDeque,time::{SystemTime,Instant,Duration}};
-#[derive(Clone,PartialEq,Eq)]pub(super) struct CacheKey{inventory:[u8;32],modified:SystemTime,size:u64}
+use std::{collections::VecDeque,time::{Instant,Duration}};
+#[derive(Clone,PartialEq,Eq)]pub(super) struct CacheKey{inventory:[u8;32],feed:registry::FeedStamp}
 pub(super) type AssessmentCache=Arc<Mutex<VecDeque<(CacheKey,Instant,Value)>>>;
-fn assessment_key(path:&std::path::Path,raw:&str)->Option<CacheKey>{
-    let m=std::fs::metadata(path).ok()?;Some(CacheKey{inventory:digest(raw),modified:m.modified().ok()?,size:m.len()})
+fn assessment_key(s:&App,raw:&str)->Option<CacheKey>{
+    Some(CacheKey{inventory:digest(raw),feed:registry::stamp(s)?})
 }
 async fn assess(s:&App,raw:Option<String>)->Value{
-    let key=raw.as_ref().and_then(|r|assessment_key(&s.vulnerability_cache,r));
+    let key=raw.as_ref().and_then(|r|assessment_key(s,r));
     if let Some(k)=&key{if let Ok(c)=s.assessment_cache.lock(){
         if let Some((_,_,v))=c.iter().find(|(old,at,_)|old==k&&at.elapsed()<Duration::from_secs(300)){return v.clone()}
     }}
-    let path=s.vulnerability_cache.clone();
-    let value=tokio::task::spawn_blocking(move||{let inv=raw.and_then(|r|serde_json::from_str::<Inventory>(&r).ok());vulnerability::assess(&path,inv.as_ref())}).await.unwrap_or_else(|_|json!({"status":"feed_unavailable","items":[]}));
+    let copy=s.clone();
+    let value=tokio::task::spawn_blocking(move||{let inv=raw.and_then(|r|serde_json::from_str::<Inventory>(&r).ok());vendor_assessment(&copy,inv.as_ref(),false)}).await.unwrap_or_else(|_|json!({"status":"feed_unavailable","items":[]}));
     if matches!(value.get("status").and_then(Value::as_str),Some("ok"|"stale"|"release_not_covered")){
         if let (Some(k),Ok(mut c))=(key,s.assessment_cache.lock()){
             c.retain(|(old,_,_)|old!=&k);c.push_front((k,Instant::now(),value.clone()));c.truncate(24);
@@ -29,7 +29,7 @@ pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):P
         let raw={let c=db(&s)?;inventory_raw(&c,&id)?};
         let mut assessment=assess(&s,raw).await;let path=s.risk.path.clone();
         let assessment=tokio::task::spawn_blocking(move||{risk::enrich_assessment(&path,&mut assessment);assessment}).await.map_err(|_|bad("risk enrichment unavailable"))?;
-        return Ok(Json(json!({"assessment":assessment,"feed_sync":s.feed_sync.status()})))
+        return Ok(Json(json!({"assessment":assessment,"feed_sync":assessment_sync(&s,&assessment)})))
     }
     if matches!(section.as_str(),"inventory"|"updates"){
         let raw={let c=db(&s)?;inventory_raw(&c,&id)?};

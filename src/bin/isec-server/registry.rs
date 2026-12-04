@@ -3,15 +3,17 @@ use super::*;
 use axum::extract::Query;
 use isec_update_center::patch::{self,Plan,Update,PatchSource};
 use std::{cmp::Ordering,time::SystemTime};
-#[derive(Clone,PartialEq,Eq)]struct FeedStamp{modified:SystemTime,size:u64}
-fn stamp(s:&App)->Option<FeedStamp>{let m=std::fs::metadata(&s.vulnerability_cache).ok()?;Some(FeedStamp{modified:m.modified().ok()?,size:m.len()})}
+#[derive(Clone,PartialEq,Eq)]struct FileStamp{modified:SystemTime,size:u64}
+#[derive(Clone,PartialEq,Eq)]pub(super) struct FeedStamp{canonical:Option<FileStamp>,debian:Option<FileStamp>}
+fn file_stamp(path:&std::path::Path)->Option<FileStamp>{let m=std::fs::metadata(path).ok()?;Some(FileStamp{modified:m.modified().ok()?,size:m.len()})}
+pub(super) fn stamp(s:&App)->Option<FeedStamp>{let canonical=file_stamp(&s.vulnerability_cache);let debian=file_stamp(&s.debian_cache);if canonical.is_none()&&debian.is_none(){None}else{Some(FeedStamp{canonical,debian})}}
 #[derive(Clone)]struct DeviceMeta{id:String,label:String,revision:i64,inventory_at:Option<i64>}
 fn active_devices(c:&Connection)->Result<Vec<DeviceMeta>,ApiError>{
     let mut q=c.prepare("SELECT id,label,inventory_revision,inventory_at FROM devices WHERE revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved' ORDER BY label,id")?;
     let rows=q.query_map([],|r|Ok(DeviceMeta{id:r.get(0)?,label:r.get(1)?,revision:r.get(2)?,inventory_at:r.get(3)?}))?.collect::<Result<Vec<_>,_>>()?;Ok(rows)
 }
 #[derive(Clone)]struct CatalogItem{source:String,name:String,target:String,installed:Option<String>,candidate:Option<Update>}
-struct Entry{revision:i64,status:String,os:String,os_group:String,updates:Vec<CatalogItem>,counts:Value,findings:BTreeMap<String,Vec<Value>>,fixes:BTreeMap<String,Vec<Update>>}
+struct Entry{revision:i64,status:String,vendor:String,os:String,os_group:String,updates:Vec<CatalogItem>,counts:Value,findings:BTreeMap<String,Vec<Value>>,fixes:BTreeMap<String,Vec<Update>>}
 #[derive(Clone,Default)]struct Snapshot{feed:Option<FeedStamp>,built_at:Option<i64>,entries:BTreeMap<String,Arc<Entry>>}
 #[derive(Default)]pub(super) struct RegistryState{cache:Mutex<Snapshot>,pub(super) wake:tokio::sync::Notify}
 pub(super) type Registry=Arc<RegistryState>;
@@ -25,7 +27,8 @@ fn matching<'a>(snap:&'a Snapshot,meta:&DeviceMeta,feed:&Option<FeedStamp>)->Opt
     if &snap.feed!=feed{return None}snap.entries.get(&meta.id).filter(|e|e.revision==meta.revision).map(Arc::as_ref)
 }
 fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>)->Entry{
-    let assessment=vulnerability::assess_full(&s.vulnerability_cache,inv.as_ref());
+    let assessment=vendor_assessment(s,inv.as_ref(),true);
+    let vendor=assessment["vendor"].as_str().unwrap_or("").to_owned();
     let status=assessment["status"].as_str().unwrap_or("feed_unavailable").to_owned();
     let os=inv.as_ref().map(|i|i.os_version.clone()).unwrap_or_default();
     let mut findings:BTreeMap<String,Vec<Value>>=BTreeMap::new();let mut fixes:BTreeMap<String,Vec<Update>>=BTreeMap::new();
@@ -48,7 +51,7 @@ fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>)->Entry{
         let Some(cve)=finding["cve"].as_str()else{continue};findings.entry(cve.to_owned()).or_default().push(finding.clone());
         // Only a vendor-published fix for the exact release, with a known
         // comparable binary/source version and an actually offered candidate.
-        if status!="ok"{continue}
+        if status!="ok"||vendor!="canonical"{continue}
         let (Some(fixed),Some(source_version),Some(bins))=(finding["fixed_source_version"].as_str(),finding["source_version"].as_str(),finding["binaries"].as_array())else{continue};
         for name in bins.iter().filter_map(Value::as_str){if let Some(u)=apt.get(name){
             if patch::debian_cmp(&u.installed,source_version)==Some(Ordering::Equal)&&matches!(patch::debian_cmp(&u.target,fixed),Some(Ordering::Equal|Ordering::Greater)){
@@ -57,7 +60,7 @@ fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>)->Entry{
         }}
     }}
     let counts=json!({"status":status,"total":assessment["cve_count"],"critical":assessment["critical"],"high":assessment["high"],"fetched_at":assessment["fetched_at"]});
-    Entry{revision:meta.revision,status,os,os_group,updates,counts,findings,fixes}
+    Entry{revision:meta.revision,status,vendor,os,os_group,updates,counts,findings,fixes}
 }
 fn rebuild(s:&App)->Result<(),ApiError>{
     let feed=stamp(s);let old=snapshot(s);let devices={let c=db(s)?;active_devices(&c)?};let mut entries=BTreeMap::new();
@@ -121,7 +124,7 @@ fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
         primary.then(rr).then(b.devices.cmp(&a.devices)).then(rank(&b.priority).cmp(&rank(&a.priority))).then(ai.cmp(bi))
     });
     let total=rows.len();let rows:Vec<_>=rows.into_iter().skip(f.offset).take(f.limit.clamp(1,200)).map(|(cve,x,r)|json!({"cve":cve,"priority":x.priority,"device_count":x.devices,"fixable_devices":x.fixable,"update_count":x.updates,"risk":r})).collect();
-    Ok(json!({"items":rows,"total":total,"unique_cves":all,"devices":devices.len(),"evaluated":evaluated,"affected":affected,"indexing":indexing,"stale":stale,"indexed_at":snap.built_at,"risk_summary":{"urgent":urgent,"kev":kev_count,"cvss_scored":cvss_scored,"epss_scored":epss_scored},"scope":"Ubuntu standard APT exact source versions"}))
+    Ok(json!({"items":rows,"total":total,"unique_cves":all,"devices":devices.len(),"evaluated":evaluated,"affected":affected,"indexing":indexing,"stale":stale,"indexed_at":snap.built_at,"risk_summary":{"urgent":urgent,"kev":kev_count,"cvss_scored":cvss_scored,"epss_scored":epss_scored},"scope":"Ubuntu and Debian standard APT source versions; Debian findings require review"}))
 }
 
 pub(super) async fn detail(State(s):State<App>,h:HeaderMap,Path(cve):Path<String>)->Api{
@@ -221,6 +224,7 @@ pub(super) async fn approve_os(State(s):State<App>,h:HeaderMap,Json(g):Json<OsGr
 pub(super) struct PolicyFinding{pub cve:String,pub priority:String,pub sources:Vec<String>,pub fixes:Vec<Update>}
 pub(super) struct PolicyDevice{pub id:String,pub revision:i64,pub status:String,pub feed_key:Option<String>,pub findings:Vec<PolicyFinding>}
 fn policy_stamp_key(f:&FeedStamp)->Option<String>{
+    let f=f.canonical.as_ref()?;
     let t=f.modified.duration_since(std::time::UNIX_EPOCH).ok()?;
     Some(format!("{}:{}:{}",t.as_secs(),t.subsec_nanos(),f.size))
 }
@@ -232,8 +236,8 @@ pub(super) fn policy_devices(s:&App,ids:&BTreeSet<String>)->Result<Vec<PolicyDev
         let mut row=PolicyDevice{id:m.id.clone(),revision:m.revision,status:"indexing".into(),feed_key:feed_key.clone(),findings:vec![]};
         if !fresh(&m){row.status=if m.inventory_at.is_none(){"no_inventory"}else{"old_inventory"}.into();}
         else if let Some(e)=matching(&snap,&m,&feed){
-            row.status=e.status.clone();
-            if e.status=="ok"&&e.counts["fetched_at"].as_i64().is_some_and(|t|now().saturating_sub(t)<=48*3600)&&feed_key.is_some(){
+            row.status=if e.vendor=="debian"{"unsupported".into()}else{e.status.clone()};
+            if e.vendor=="canonical"&&e.status=="ok"&&e.counts["fetched_at"].as_i64().is_some_and(|t|now().saturating_sub(t)<=48*3600)&&feed_key.is_some(){
                 row.findings=e.findings.iter().map(|(cve,items)|PolicyFinding{cve:cve.clone(),priority:{let p=strongest(items);if matches!(p.as_str(),"critical"|"high"|"medium"|"low"){p}else{"unknown".into()}},sources:items.iter().filter_map(|v|v["source_package"].as_str().map(str::to_owned)).collect(),fixes:e.fixes.get(cve).cloned().unwrap_or_default()}).collect();
             }else if row.status=="ok"{row.status="stale".into();}
         }

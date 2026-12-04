@@ -2,6 +2,7 @@
 pub mod inventory;
 pub mod patch;
 pub mod vulnerability;
+pub mod debian;
 pub mod release;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
