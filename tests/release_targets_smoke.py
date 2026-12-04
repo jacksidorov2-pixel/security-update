@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Real server, four independent manifests, native SSHSIG verification, assignment gates."""
-import base64, hashlib, json, os, socket, struct, subprocess, tempfile, time, urllib.error, urllib.request
+import base64, hashlib, json, os, socket, sqlite3, struct, subprocess, tempfile, time, urllib.error, urllib.request, uuid
 from pathlib import Path
 server=Path('target/debug/isec-server').resolve()
 version=subprocess.check_output([server,'--version'],text=True).strip()
@@ -70,6 +70,17 @@ with tempfile.TemporaryDirectory() as work:
                 call(agent+'/releases/managed-poll',reg['token'],dict(hb,version='0.8.0'),status=400)
             assert call(agent+'/releases/managed-poll',reg['token'],hb) is None
             cat=call(dev+'/view/agent')['release_catalog'];assert cat['manifest']==m and cat['eligible'],cat
+            # Linux reboot notices are historical, while staged Apple transactions
+            # must be verified/closed before replacing their reporting agent.
+            pending=str(uuid.uuid4());now=int(time.time())
+            with sqlite3.connect(root/'test.db') as db:
+                db.execute("INSERT INTO patch_assignments(id,device_id,plan,status,created_at,updated_at,next_reminder) VALUES(?,?,?,'reboot_required',?,?,?)",(pending,reg['device_id'],'{"updates":[]}',now,now,now))
+            cat=call(dev+'/view/agent')['release_catalog']
+            if platform=='macos':
+                assert not cat['eligible'] and cat['reason']=='patch_active',cat
+                call(dev+'/releases',body={'sha256':m['sha256']},status=409)
+                call(dev+'/patches/'+pending+'/cancel',body={})
+            else:assert cat['eligible'],cat
             wrong=next(value[0] for target,value in manifests.items() if target!=(platform,arch))
             call(dev+'/releases',body={'sha256':wrong['sha256']},status=409)
             job=call(dev+'/releases',body={'sha256':m['sha256']})['id']
