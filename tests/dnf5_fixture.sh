@@ -86,13 +86,33 @@ test "$(rpm -q --qf '%{VERSION}' isec-ci-fixture)" = 1.0
 useradd -m isec-fixture-user
 # Exercise the exact same native parser and inventory code as deployed.
 runuser -u isec-fixture-user -- "$DNF" -q --repo="$REPO" makecache
+# Independently capture what the actual DNF version reports. Some native
+# versions return unknown severity in the CVE-list mode even when updateinfo
+# has a severity tag. Do not invent a high priority in that case.
+if [ "$MODE" = dnf5 ]; then
+  runuser -u isec-fixture-user -- "$DNF" -q --repo="$REPO" advisory list --available --security --with-cve --json >/tmp/isec-native-advisories
+else
+  runuser -u isec-fixture-user -- "$DNF" -q --repo="$REPO" updateinfo list --available --security --with-cve >/tmp/isec-native-advisories
+fi
+cat /tmp/isec-native-advisories
 runuser -u isec-fixture-user -- /isec-agent inventory-json >/tmp/isec-inventory.json
-python3 - "$REPO" <<'PYCODE'
+python3 - "$REPO" "$MODE" <<'PYCODE'
 import json,sys
 data=json.load(open('/tmp/isec-inventory.json'))
+raw=open('/tmp/isec-native-advisories').read()
+if sys.argv[2]=='dnf5':
+    rows=json.loads(raw)
+    assert len(rows)==1 and rows[0]['advisory_type']=='security',rows
+    assert rows[0]['references'][0]['reference_id']=='CVE-2026-1234',rows
+    severity=rows[0]['advisory_severity']
+else:
+    rows=[line.split() for line in raw.splitlines() if line.strip()]
+    assert len(rows)==1 and rows[0][0]=='CVE-2026-1234' and rows[0][1].endswith('/Sec.'),rows
+    severity=rows[0][1].removesuffix('/Sec.')
+expected={'critical':'critical','important':'high','high':'high','moderate':'medium','medium':'medium','low':'low'}.get(severity.strip().lower(),'unknown')
 assert any(s['source']=='rpm_advisories' and s['state']=='ok' for s in data['sources']),data['sources']
-assert data['rpm_advisories']==[dict(cve='CVE-2026-1234',name='isec-ci-fixture.noarch',fixed='0:2.0-1',severity='high',repo=sys.argv[1])],data.get('rpm_advisories')
-print('PASS: native DNF security advisory discovered from actual updateinfo.xml')
+assert data['rpm_advisories']==[dict(cve='CVE-2026-1234',name='isec-ci-fixture.noarch',fixed='0:2.0-1',severity=expected,repo=sys.argv[1])],data.get('rpm_advisories')
+print('PASS: native DNF security advisory discovered from actual updateinfo.xml; severity:',repr(severity),'->',expected)
 PYCODE
 original='{"updates":[{"source":"rpm","name":"isec-ci-fixture.noarch","installed":"0:1.0-1","target":"0:2.0-1"}]}'
 # Resolve as a real unprivileged user, which must not change installed RPMs.

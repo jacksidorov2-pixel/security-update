@@ -54,7 +54,7 @@ pub fn rpm_repos(i:&Inventory)->Vec<String>{
         _=>vec![]
     }
 }
-fn priority(s:&str)->&'static str{match s.to_ascii_lowercase().as_str(){"critical"=>"critical","important"|"high"=>"high","moderate"|"medium"=>"medium","low"=>"low",_=>"unknown"}}
+fn priority(s:&str)->&'static str{match s.trim().to_ascii_lowercase().as_str(){"critical"=>"critical","important"|"high"=>"high","moderate"|"medium"=>"medium","low"=>"low",_=>"unknown"}}
 fn row(cve_id:&str,sev:&str,nevra:&str,repo:&str)->Option<RpmAdvisory>{
     let (name,fixed)=patch::parse_nevra(nevra)?;
     let v=RpmAdvisory{cve:cve_id.into(),name,fixed,severity:priority(sev).into(),repo:repo.into()};
@@ -66,7 +66,9 @@ pub fn parse_dnf4(raw:&str,repo:&str)->Option<Vec<RpmAdvisory>>{
     for line in raw.lines().filter(|l|!l.trim().is_empty()){
         let f:Vec<_>=line.split_whitespace().collect();
         if f.len()!=3||!f[0].starts_with("CVE-"){return None}
-        let sev=f[1].strip_suffix("/Sec.")?;
+        // DNF4 filters may be combined with OR semantics; an explicitly
+        // non-security advisory is not an error and must not hide valid rows.
+        let sev=match f[1].strip_suffix("/Sec."){Some(s)=>s,None if matches!(f[1],"bugfix"|"enhancement"|"newpackage"|"unknown")=>continue,None=>return None};
         out.insert(row(f[0],sev,f[2],repo)?);
         if out.len()>MAX_ADVISORIES{return None}
     }
@@ -123,7 +125,7 @@ pub fn rpm_assess(i:&Inventory,limit:usize)->Value{
     #[test]fn native_parser(){
         let a=parse_dnf4("CVE-2026-1234 Important/Sec. demo-1:2.0-1.el9.x86_64\n","rhel-9-for-x86_64-baseos-rpms").unwrap();
         assert_eq!(a[0].fixed,"1:2.0-1.el9");assert_eq!(a[0].severity,"high");
-        assert!(parse_dnf4("CVE-2026-1234 bugfix demo-2.0-1.x86_64","updates").is_none());
+        assert!(parse_dnf4("CVE-2026-1234 bugfix demo-2.0-1.x86_64","updates").unwrap().is_empty());
         let raw=r#"[{"advisory_name":"FEDORA-2026-abcdef","advisory_type":"security","advisory_severity":"Moderate","nevra":"demo-0:2-1.fc44.noarch","references":[{"reference_id":"CVE-2026-1234","reference_type":"cve"}]}]"#;
         assert_eq!(parse_dnf5(raw,"updates","fedora").unwrap()[0].name,"demo.noarch");
         assert!(parse_dnf5(raw,"updates","rhel").unwrap().is_empty());

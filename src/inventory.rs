@@ -89,11 +89,13 @@ async fn rpm_advisories(i:&mut Inventory,dnf:&str,dnf5:bool){
     let mut rows=BTreeSet::new();
     for repo in selected{
         let opt=format!("--repo={repo}");
-        let skip=format!("--setopt={repo}.skip_if_unavailable=False");
-        let mut args=vec!["-q","--cacheonly",opt.as_str(),skip.as_str()];
+        let skip=format!("--setopt={repo}.skip_if_unavailable=false");
+        // Let DNF load missing updateinfo as needed; repoquery need not
+        // have cached that metadata. DNF still honors cache expiration.
+        let mut args=vec!["-q",opt.as_str(),skip.as_str()];
         if dnf5{args.extend(["advisory","list","--available","--security","--with-cve","--json"])}
         else{args.extend(["updateinfo","list","--available","--security","--with-cve"])}
-        let result=run(dnf,&args,45).await;
+        let result=run(dnf,&args,60).await;
         let parsed=match result{
             Ok((0,t))=>if dnf5{ve::parse_dnf5(&t,repo,i.distro_id.as_deref().unwrap_or(""))}else{ve::parse_dnf4(&t,repo)},
             _=>None
