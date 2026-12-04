@@ -1,5 +1,5 @@
 use axum::{Router, Json, extract::{State,Path,DefaultBodyLimit}, http::{HeaderMap,StatusCode,header,HeaderValue,Request}, middleware::{self,Next}, response::{IntoResponse,Response,Html}, routing::{get,post}};
-use isec_update_center::{Inventory,Platform,JobKind,NewJob,Lease,JobResult,Outcome,now,valid_text,valid_inventory,EnrollmentRequest,vulnerability,debian,rhel_vex,rpm_feed,release};
+use isec_update_center::{Inventory,Platform,JobKind,NewJob,Lease,JobResult,Outcome,now,valid_text,valid_inventory,EnrollmentRequest,vulnerability,debian,rhel_vex,rpm_feed,vendor_evidence,release};
 use rusqlite::{Connection,params,OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json,Value};
@@ -23,7 +23,7 @@ fn vendor_assessment(s:&App,i:Option<&Inventory>,full:bool)->Value{
     }
     if let Some(i)=i.filter(|i|rhel_vex::major(i).is_some()){return rhel_vex::assess(&s.rhel_cache,i,if full{usize::MAX}else{2000})}
     if let Some(i)=i.filter(|i|i.platform==Platform::Linux&&matches!(i.distro_id.as_deref(),Some("fedora"|"rhel"|"rocky"|"almalinux"))){
-        return if rpm_feed::scope(i).is_some(){rpm_feed::assess(&s.rpm_cache,i,if full{usize::MAX}else{2000})}else{isec_update_center::vendor_evidence::rpm_assess(i,if full{usize::MAX}else{2000})}
+        return if rpm_feed::scope(i).is_some(){rpm_feed::assess(&s.rpm_cache,i,if full{usize::MAX}else{2000})}else{vendor_evidence::rpm_assess(i,if full{usize::MAX}else{2000})}
     }
     let mut a=if full{vulnerability::assess_full(&s.vulnerability_cache,i)}else{vulnerability::assess(&s.vulnerability_cache,i)};
     if i.is_some_and(|i|i.platform==Platform::Linux&&i.distro_id.as_deref()==Some("ubuntu")){
