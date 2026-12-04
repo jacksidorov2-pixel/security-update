@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory() as work:
             {'source':'flatpak_user','name':'flathub:app/org.example.App/x86_64/stable','target':'b'*64}],
           'sources':[{'source':n,'state':state,'detail':'fixture'} for n,state in [('rpm','ok'),('rpm_updates','ok'),('flatpak_user','ok'),('flatpak_user_updates','cached')]],'reboot_required':None}
         reg,agent,dev=device('Fedora native',rpm)
-        assert call(dev+'/view/vulnerabilities')['assessment']['status']=='unsupported'
+        assert call(dev+'/view/vulnerabilities')['assessment']['status']=='agent_upgrade_required'
         plan=call(dev+'/view/updates')['eligible_updates']
         assert len(plan)==1 and plan[0]['name']=='demo.x86_64' and plan[0]['source']=='rpm',plan
         r=call(dev+'/patches/all',body={});assert r['packages']==1

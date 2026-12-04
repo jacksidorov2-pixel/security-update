@@ -13,7 +13,7 @@ async fn assess(s:&App,raw:Option<String>)->Value{
     }}
     let copy=s.clone();
     let value=tokio::task::spawn_blocking(move||{let inv=raw.and_then(|r|serde_json::from_str::<Inventory>(&r).ok());vendor_assessment(&copy,inv.as_ref(),false)}).await.unwrap_or_else(|_|json!({"status":"feed_unavailable","items":[]}));
-    if matches!(value.get("status").and_then(Value::as_str),Some("ok"|"stale"|"release_not_covered")){
+    if matches!(value.get("status").and_then(Value::as_str),Some("ok"|"stale"|"partial"|"release_not_covered")){
         if let (Some(k),Ok(mut c))=(key,s.assessment_cache.lock()){
             c.retain(|(old,_,_)|old!=&k);c.push_front((k,Instant::now(),value.clone()));c.truncate(24);
         }
@@ -36,7 +36,7 @@ pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):P
         let value=tokio::task::spawn_blocking(move||{
             let mut inv=raw.and_then(|r|serde_json::from_str::<Inventory>(&r).ok());
             let eligible=if section=="updates"{inv.as_ref().map(|i|isec_update_center::patch::available_plan(i).updates).unwrap_or_default()}else{vec![]};
-            if let Some(i)=inv.as_mut(){if section=="inventory"{i.available.clear()}else{
+            if let Some(i)=inv.as_mut(){i.apt_evidence.clear();i.rpm_advisories.clear();if section=="inventory"{i.available.clear()}else{
                 let names: BTreeSet<_>=i.available.iter().map(|p|(&p.source,&p.name)).collect();
                 i.packages.retain(|p|names.contains(&(&p.source,&p.name)));
             }}

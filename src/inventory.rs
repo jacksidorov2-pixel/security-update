@@ -75,6 +75,49 @@ pub async fn dnf4_python()->Option<String>{
         if Path::new(p).is_file()&&matches!(run(p,&["-I","-c","import dnf.cli.cli, dnf.transaction; assert hasattr(dnf.transaction, 'PKG_UPGRADED')"],10).await,Ok((0,_))){return Some(p.to_owned())}
     }None
 }
+async fn rpm_advisories(i:&mut Inventory,dnf:&str,dnf5:bool){
+    use crate::vendor_evidence as ve;
+    let allowed=ve::rpm_repos(i);if allowed.is_empty(){return}
+    // Never enable a disabled repository. Enumerate the actual enabled
+    // repositories first, then restrict each read-only query to one of them.
+    let enabled=match run(dnf,&["-q","repolist","--enabled"],25).await{
+        Ok((0,t))=>t.lines().filter_map(|l|l.split_whitespace().next().map(str::to_owned)).collect::<BTreeSet<_>>(),
+        _=>{status(i,"rpm_advisories","unavailable","Cannot enumerate enabled DNF repositories");return}
+    };
+    let selected:Vec<_>=allowed.iter().filter(|r|enabled.contains(*r)).collect();
+    if selected.is_empty(){status(i,"rpm_advisories","unavailable","No supported enabled vendor repository");return}
+    let mut rows=BTreeSet::new();
+    for repo in selected{
+        let opt=format!("--repo={repo}");
+        let skip=format!("--setopt={repo}.skip_if_unavailable=False");
+        let mut args=vec!["-q","--cacheonly",opt.as_str(),skip.as_str()];
+        if dnf5{args.extend(["advisory","list","--available","--security","--with-cve","--json"])}
+        else{args.extend(["updateinfo","list","--available","--security","--with-cve"])}
+        let result=run(dnf,&args,45).await;
+        let parsed=match result{
+            Ok((0,t))=>if dnf5{ve::parse_dnf5(&t,repo,i.distro_id.as_deref().unwrap_or(""))}else{ve::parse_dnf4(&t,repo)},
+            _=>None
+        };
+        let Some(parsed)=parsed else{status(i,"rpm_advisories","unavailable","Vendor advisory query failed or unsupported format");return};
+        rows.extend(parsed);if rows.len()>ve::MAX_ADVISORIES{status(i,"rpm_advisories","unavailable","Advisory limit exceeded");return}
+    }
+    i.rpm_advisories=rows.into_iter().collect();i.rpm_advisory_at=Some(crate::now());
+    status(i,"rpm_advisories","ok","Advisories from locally enabled Fedora/RHEL repository IDs; partial coverage");
+}
+async fn apt_evidence(i:&mut Inventory){
+    use crate::vendor_evidence as ve;
+    let Some(suite)=ve::debian_suite(i)else{return};
+    match run("/usr/bin/python3",&["-I","-c",include_str!("adapters/apt_origin.py"),suite],30).await{
+        Ok((0,t))=>match serde_json::from_str::<Vec<ve::AptEvidence>>(&t){
+            Ok(rows) if rows.len()<=MAX_PACKAGES&&rows.iter().all(ve::valid_apt)=>{
+                let candidates:BTreeSet<_>=i.available.iter().filter(|x|x.source=="apt").map(|x|(x.name.as_str(),x.target.as_str())).collect();
+                i.apt_evidence=rows.into_iter().filter(|e|candidates.contains(&(e.name.as_str(),e.target.as_str()))).collect();
+                status(i,"apt_origin","ok","Candidate source versions and Debian origin from local APT trust");
+            },_=>status(i,"apt_origin","unavailable","Invalid APT candidate evidence")
+        },
+        _=>status(i,"apt_origin","unavailable","python3-apt unavailable or query failed")
+    }
+}
 pub async fn collect_rpm(i:&mut Inventory){
     let Some(rpm)=find(&["/usr/bin/rpm","/bin/rpm"])else{return};
     match run(&rpm,&["-qa","--qf",RPM_FORMAT],45).await{
@@ -94,6 +137,7 @@ pub async fn collect_rpm(i:&mut Inventory){
             Ok((0,t))=>match rpm_rows(&t){Some(rows)=>{for(n,v)in rows{candidate(i,"rpm",&n,&v)}status(i,"rpm_updates",state,if dnf5.is_some(){"DNF5 exact candidate NEVRA"}else{if dnf4{"DNF4 exact candidate NEVRA"}else{"DNF4 exact candidates; API unavailable"}})},None=>status(i,"rpm_updates","unavailable","Unrecognized repoquery output")},
             _=>status(i,"rpm_updates","unavailable","DNF repository query failed")
         }
+        rpm_advisories(i,&dnf,dnf5.is_some()).await;
     }else if find(&["/usr/bin/zypper"]).is_some(){
         status(i,"rpm_updates","not_supported","Zypper RPM inventory; exact native transactions not implemented");
     }
@@ -165,6 +209,7 @@ async fn linux(i:&mut Inventory){
             }
         }
         i.native_apt=crate::patch::apt_distro(i.distro_id.as_deref())&&i.sources.iter().any(|s|s.source=="apt"&&s.state=="ok")&&i.sources.iter().any(|s|s.source=="apt_updates"&&s.state=="cached");
+        if i.native_apt{apt_evidence(i).await;}
     } else if find(&["/usr/bin/rpm","/bin/rpm"]).is_some(){
         collect_rpm(i).await;
     }else if let Some(p)=find(&["/usr/bin/pacman","/bin/pacman"]){match run(&p,&["-Q"],30).await{Ok((0,t))=>{for(n,v)in two_cols(&t){add(i,"pacman",n,v)}status(i,"pacman","ok","Installed package inventory")},_=>status(i,"pacman","unavailable","pacman query failed")};status(i,"pacman_updates","not_supported","No repository refresh in the read-only agent")}
@@ -189,7 +234,7 @@ pub async fn identity()->Inventory{
     let release=std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let distro_id=(platform==Platform::Linux).then(||os_release(&release,"ID")).filter(|v|!v.is_empty());
     let distro_version=(platform==Platform::Linux).then(||os_release(&release,"VERSION_ID")).filter(|v|!v.is_empty());
-    Inventory{protocol:PROTOCOL,agent_version:AGENT_VERSION.into(),platform,hostname,os_version,arch:std::env::consts::ARCH.into(),packages:vec![],available:vec![],sources:vec![],reboot_required:None,distro_id,distro_version,native_apt:false,native_snap:false,native_rpm:false,agent_release_key:crate::release::pinned_key().ok()}
+    Inventory{protocol:PROTOCOL,agent_version:AGENT_VERSION.into(),platform,hostname,os_version,arch:std::env::consts::ARCH.into(),packages:vec![],available:vec![],sources:vec![],reboot_required:None,distro_id,distro_version,native_apt:false,native_snap:false,native_rpm:false,agent_release_key:crate::release::pinned_key().ok(),apt_evidence:vec![],rpm_advisories:vec![],rpm_advisory_at:None}
 }
 pub async fn collect()->Inventory{
     let mut i=identity().await;

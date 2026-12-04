@@ -51,10 +51,29 @@ fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>)->Entry{
         let Some(cve)=finding["cve"].as_str()else{continue};findings.entry(cve.to_owned()).or_default().push(finding.clone());
         // Only a vendor-published fix for the exact release, with a known
         // comparable binary/source version and an actually offered candidate.
-        if status!="ok"||vendor!="canonical"{continue}
+        if status!="ok"||!matches!(vendor.as_str(),"canonical"|"debian"){continue}
         let (Some(fixed),Some(source_version),Some(bins))=(finding["fixed_source_version"].as_str(),finding["source_version"].as_str(),finding["binaries"].as_array())else{continue};
         for name in bins.iter().filter_map(Value::as_str){if let Some(u)=apt.get(name){
-            if patch::debian_cmp(&u.installed,source_version)==Some(Ordering::Equal)&&matches!(patch::debian_cmp(&u.target,fixed),Some(Ordering::Equal|Ordering::Greater)){
+            let proven=if vendor=="canonical"{
+                patch::debian_cmp(&u.installed,source_version)==Some(Ordering::Equal)&&matches!(patch::debian_cmp(&u.target,fixed),Some(Ordering::Equal|Ordering::Greater))
+            }else{
+                inv.as_ref().is_some_and(|i|crate::vendor_evidence::debian_suite(i).is_some_and(|suite|{
+                    // Candidate must come exclusively from the locally trusted
+                    // Debian suite, have the same source name, and a source
+                    // version at or above the vendor fix. No policy auto-run.
+                    crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,7,4))
+                    && finding["state"]=="affected_version"
+                    && i.sources.iter().any(|s|s.source=="apt_origin"&&s.state=="ok")
+                    && {
+                        let mut evidence=i.apt_evidence.iter().filter(|e|e.name==u.name&&e.installed==u.installed&&e.target==u.target);
+                        evidence.next().is_some_and(|e|crate::vendor_evidence::valid_apt(e)
+                            &&crate::vendor_evidence::suite_matches(suite,&e.suite)&&finding["source_package"].as_str()==Some(e.source_package.as_str())
+                            &&matches!(patch::debian_cmp(&e.source_version,fixed),Some(Ordering::Equal|Ordering::Greater)))
+                            && evidence.next().is_none()
+                    }
+                }))
+            };
+            if proven{
                 let list=fixes.entry(cve.to_owned()).or_default();if !list.iter().any(|v|v.name==u.name){list.push((**u).clone());}
             }
         }}
@@ -80,7 +99,7 @@ pub(super) async fn maintain(s:App){loop{
     let copy=s.clone();let result=tokio::task::spawn_blocking(move||rebuild(&copy)).await;if !matches!(result,Ok(Ok(()))){eprintln!("fleet CVE index rebuild failed")}
     tokio::select!{_=tokio::time::sleep(std::time::Duration::from_secs(15))=>{},_=s.registry.wake.notified()=>{}}
 }}
-fn assessed(e:&Entry)->bool{matches!(e.status.as_str(),"ok"|"stale")}
+fn assessed(e:&Entry)->bool{matches!(e.status.as_str(),"ok"|"stale"|"partial")}
 fn meta_from_row(r:&Value)->Option<DeviceMeta>{Some(DeviceMeta{id:r["id"].as_str()?.to_owned(),label:r["label"].as_str()?.to_owned(),revision:r["inventory_revision"].as_i64()?,inventory_at:r["inventory_at"].as_i64()})}
 pub(super) fn decorate(s:&App,rows:&mut[Value])->Value{
     let snap=snapshot(s);let feed=stamp(s);let mut unique=BTreeSet::new();let(mut evaluated,mut affected,mut total)=(0,0,0);
@@ -124,7 +143,7 @@ fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
         primary.then(rr).then(b.devices.cmp(&a.devices)).then(rank(&b.priority).cmp(&rank(&a.priority))).then(ai.cmp(bi))
     });
     let total=rows.len();let rows:Vec<_>=rows.into_iter().skip(f.offset).take(f.limit.clamp(1,200)).map(|(cve,x,r)|json!({"cve":cve,"priority":x.priority,"device_count":x.devices,"fixable_devices":x.fixable,"update_count":x.updates,"risk":r})).collect();
-    Ok(json!({"items":rows,"total":total,"unique_cves":all,"devices":devices.len(),"evaluated":evaluated,"affected":affected,"indexing":indexing,"stale":stale,"indexed_at":snap.built_at,"risk_summary":{"urgent":urgent,"kev":kev_count,"cvss_scored":cvss_scored,"epss_scored":epss_scored},"scope":"Ubuntu and Debian standard APT source versions; Debian findings require review"}))
+    Ok(json!({"items":rows,"total":total,"unique_cves":all,"devices":devices.len(),"evaluated":evaluated,"affected":affected,"indexing":indexing,"stale":stale,"indexed_at":snap.built_at,"risk_summary":{"urgent":urgent,"kev":kev_count,"cvss_scored":cvss_scored,"epss_scored":epss_scored},"scope":"Ubuntu/Debian APT and Fedora/RHEL available security advisories (partial RPM coverage)"}))
 }
 
 pub(super) async fn detail(State(s):State<App>,h:HeaderMap,Path(cve):Path<String>)->Api{
@@ -236,7 +255,7 @@ pub(super) fn policy_devices(s:&App,ids:&BTreeSet<String>)->Result<Vec<PolicyDev
         let mut row=PolicyDevice{id:m.id.clone(),revision:m.revision,status:"indexing".into(),feed_key:feed_key.clone(),findings:vec![]};
         if !fresh(&m){row.status=if m.inventory_at.is_none(){"no_inventory"}else{"old_inventory"}.into();}
         else if let Some(e)=matching(&snap,&m,&feed){
-            row.status=if e.vendor=="debian"{"unsupported".into()}else{e.status.clone()};
+            row.status=if e.vendor=="debian"||e.vendor=="fedora"||e.vendor=="rhel"{"unsupported".into()}else{e.status.clone()};
             if e.vendor=="canonical"&&e.status=="ok"&&e.counts["fetched_at"].as_i64().is_some_and(|t|now().saturating_sub(t)<=48*3600)&&feed_key.is_some(){
                 row.findings=e.findings.iter().map(|(cve,items)|PolicyFinding{cve:cve.clone(),priority:{let p=strongest(items);if matches!(p.as_str(),"critical"|"high"|"medium"|"low"){p}else{"unknown".into()}},sources:items.iter().filter_map(|v|v["source_package"].as_str().map(str::to_owned)).collect(),fixes:e.fixes.get(cve).cloned().unwrap_or_default()}).collect();
             }else if row.status=="ok"{row.status="stale".into();}

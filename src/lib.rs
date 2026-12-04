@@ -3,6 +3,7 @@ pub mod inventory;
 pub mod patch;
 pub mod vulnerability;
 pub mod debian;
+pub mod vendor_evidence;
 pub mod release;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,6 +35,9 @@ pub struct Inventory {
     #[serde(default)] pub native_snap: bool,
     #[serde(default)] pub native_rpm: bool,
     #[serde(default)] pub agent_release_key: Option<String>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")] pub apt_evidence: Vec<vendor_evidence::AptEvidence>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")] pub rpm_advisories: Vec<vendor_evidence::RpmAdvisory>,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub rpm_advisory_at: Option<i64>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="snake_case")]
@@ -75,7 +79,7 @@ fn default_inventory_interval()->u64{3600}
 /// Reject control characters and bound all user/agent-provided text.
 pub fn valid_text(s:&str, max:usize)->bool { !s.is_empty() && s.len()<=max && !s.chars().any(char::is_control) }
 pub fn valid_inventory(i:&Inventory)->bool {
-    i.protocol==PROTOCOL && valid_text(&i.hostname,253) && valid_text(&i.os_version,200) && valid_text(&i.arch,32) && valid_text(&i.agent_version,40)
+    i.protocol==PROTOCOL && vendor_evidence::valid(i) && valid_text(&i.hostname,253) && valid_text(&i.os_version,200) && valid_text(&i.arch,32) && valid_text(&i.agent_version,40)
         && i.distro_id.as_ref().is_none_or(|s|valid_text(s,40)) && i.distro_version.as_ref().is_none_or(|s|valid_text(s,40))
         && i.agent_release_key.as_ref().is_none_or(|key|release::valid_public_key(key))
         && i.packages.len()<=MAX_PACKAGES && i.available.len()<=MAX_PACKAGES && i.sources.len()<=40

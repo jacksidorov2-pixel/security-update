@@ -26,12 +26,17 @@ jobs:
       - run: rustup default stable
       - run: cargo test --all-targets
       - run: python3 tests/apt_fixture.py
+      - name: Verify APT candidate origin and source version using a signed isolated repository
+        run: |
+          sudo apt-get install -y python3-apt
+          /usr/bin/python3 tests/apt_origin_fixture.py
       - run: cargo build --bins
       - run: python3 tests/smoke.py
       - run: python3 tests/policy_smoke.py
       - run: python3 tests/risk_smoke.py
       - run: python3 tests/linux_expansion_smoke.py
       - run: python3 tests/debian_smoke.py
+      - run: python3 tests/rpm_cve_smoke.py
       - name: Verify live Debian Security Tracker
         run: python3 tests/debian_live_smoke.py
         timeout-minutes: 12

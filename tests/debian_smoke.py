@@ -82,6 +82,31 @@ with tempfile.TemporaryDirectory() as work:
         cve=call(ap+'/vulnerabilities/CVE-2026-10001')
         assert cve['devices'][0]['findings'][0]['vendor']=='debian'
         assert call(ap+'/vulnerabilities/CVE-2026-10001/approve',body={})['created']==0
+        # 0.7.4: qualifying source version, local repository scope and exact
+        # candidate are required; old agents and ambiguous/foreign rows remain
+        # visible but must never become CVE-approval targets.
+        evidence=dict(name='openssl:amd64',installed='1:3.0-1+deb12u1',target='1:3.0-1+deb12u2',
+                      source_package='openssl',source_version='1:3.0-1+deb12u2',suite='bookworm-security')
+        modern=dict(original,agent_version='0.7.4',sources=original['sources']+[dict(source='apt_origin',state='ok',detail='fixture')])
+        goodreg,goodroute,gooddev=device('Verified Debian',dict(modern,apt_evidence=[evidence]))
+        for label,rows in [
+            ('wrong suite',[dict(evidence,suite='trixie')]),
+            ('wrong source',[dict(evidence,source_package='other')]),
+            ('unfixed source',[dict(evidence,source_version='1:3.0-1+deb12u1')]),
+            ('wrong candidate',[dict(evidence,target='1:3.0-1+deb12u3')]),
+            ('ambiguous',[evidence,evidence]),
+        ]:
+            device(label,dict(modern,apt_evidence=rows))
+        for _ in range(80):
+            cve=call(ap+'/vulnerabilities/CVE-2026-10001')
+            if cve['device_count']==7:break
+            time.sleep(.25)
+        else:raise AssertionError(cve)
+        assert cve['fixable_devices']==1,cve
+        assert call(ap+'/vulnerabilities/CVE-2026-10001/approve',body={})['created']==1
+        pending=call(goodroute+'/patches/pending',goodreg['token'])
+        assert pending['plan']['updates'][0]['target']==evidence['target']
+        assert call(ap+'/vulnerabilities/CVE-2026-10002/approve',body={})['created']==0
         # The operator can still explicitly approve a normal exact version.
         assert call(d+'/patches/all',body={})['packages']==1
         for label,inv,status,ids in [

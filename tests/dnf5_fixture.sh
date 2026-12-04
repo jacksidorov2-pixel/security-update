@@ -4,8 +4,8 @@ set -euo pipefail
 test -f /.dockerenv
 MODE="${1:-dnf5}"
 case "$MODE" in
-  dnf5) DNF=/usr/bin/dnf5 ;;
-  dnf4) DNF=/usr/bin/dnf ;;
+  dnf5) DNF=/usr/bin/dnf5; REPO=updates; ADVISORY=FEDORA-2026-isecfixture ;;
+  dnf4) DNF=/usr/bin/dnf; REPO=rhel-9-for-x86_64-baseos-rpms; ADVISORY=RHSA-2026:1234 ;;
   *) exit 2 ;;
 esac
 test -x "$DNF"
@@ -51,12 +51,28 @@ build_rpm isec-ci-fixture 2.0 $'Requires: isec-ci-common >= 2.0\nRequires: isec-
 rpm -i "$TOP/RPMS/noarch/isec-ci-fixture-1.0-1.noarch.rpm" "$TOP/RPMS/noarch/isec-ci-common-1.0-1.noarch.rpm" "$TOP/RPMS/noarch/isec-ci-unrelated-1.0-1.noarch.rpm"
 cp "$TOP/RPMS/noarch/"*-2.0-1.noarch.rpm "$TOP/RPMS/noarch/isec-ci-newdep-1.0-1.noarch.rpm" /tmp/isec-repo/
 createrepo_c /tmp/isec-repo
+# Actual native updateinfo metadata in a disposable signed package repository.
+# Fixture repo IDs match the relevant supported layout only in this container.
+cat >/tmp/updateinfo.xml <<XML
+<updates><update from="ci@example.invalid" status="stable" type="security" version="1">
+<id>$ADVISORY</id><title>ISEC disposable security advisory</title><severity>Important</severity><release>ISEC CI</release><issued date="2026-11-01 10:00:00"/>
+<description>Test of native advisory discovery</description>
+<references><reference href="https://example.invalid/CVE-2026-1234" id="CVE-2026-1234" title="Fixture" type="cve"/></references>
+<pkglist><collection short="ci"><name>ISEC CI</name><package name="isec-ci-fixture" epoch="0" version="2.0" release="1" arch="noarch" src="isec-ci-fixture-2.0-1.src.rpm"><filename>isec-ci-fixture-2.0-1.noarch.rpm</filename></package></collection></pkglist></update></updates>
+XML
+modifyrepo_c --mdtype=updateinfo /tmp/updateinfo.xml /tmp/isec-repo/repodata
+if [ "$MODE" = dnf4 ]; then
+  # Only the disposable container: emulate the RHEL repo naming/identity
+  # used by DNF4, without claiming external Red Hat service verification.
+  rm -f /etc/os-release
+  printf 'ID=rhel\nVERSION_ID="9"\nPRETTY_NAME="RHEL fixture"\n' >/etc/os-release
+fi
 mkdir -p /tmp/old-repos
 mv /etc/yum.repos.d/*.repo /tmp/old-repos/ 2>/dev/null || true
 # Rocky/DNF4 may use additional repositories from a vendor plugin. Limit the
 # disposable container's repository configuration to the signed test fixture.
 cat >/etc/yum.repos.d/isec-ci.repo <<REPO
-[isec-ci]
+[$REPO]
 name=ISEC local signed test
 baseurl=file:///tmp/isec-repo
 enabled=1
@@ -68,6 +84,16 @@ REPO
 "$DNF" -q repoquery --upgrades --latest-limit=1 --queryformat '%{name}.%{arch}|%{epoch}:%{version}-%{release}\n'
 test "$(rpm -q --qf '%{VERSION}' isec-ci-fixture)" = 1.0
 useradd -m isec-fixture-user
+# Exercise the exact same native parser and inventory code as deployed.
+runuser -u isec-fixture-user -- "$DNF" -q --repo="$REPO" makecache
+runuser -u isec-fixture-user -- /isec-agent inventory-json >/tmp/isec-inventory.json
+python3 - "$REPO" <<'PYCODE'
+import json,sys
+data=json.load(open('/tmp/isec-inventory.json'))
+assert any(s['source']=='rpm_advisories' and s['state']=='ok' for s in data['sources']),data['sources']
+assert data['rpm_advisories']==[dict(cve='CVE-2026-1234',name='isec-ci-fixture.noarch',fixed='0:2.0-1',severity='high',repo=sys.argv[1])],data.get('rpm_advisories')
+print('PASS: native DNF security advisory discovered from actual updateinfo.xml')
+PYCODE
 original='{"updates":[{"source":"rpm","name":"isec-ci-fixture.noarch","installed":"0:1.0-1","target":"0:2.0-1"}]}'
 # Resolve as a real unprivileged user, which must not change installed RPMs.
 printf '%s' "$original" | runuser -u isec-fixture-user -- /isec-agent plan-native-rpm --stdin-plan >/tmp/resolved.json

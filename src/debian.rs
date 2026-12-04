@@ -125,7 +125,7 @@ pub async fn maintain(path:PathBuf,state:SyncState){
         state.wait().await;
     }
 }
-const SCOPE:&str="Debian standard APT source versions; backports and third-party package provenance require review; no automatic CVE approval";
+const SCOPE:&str="Debian standard APT source versions; backports and third-party package provenance require review; manual CVE approval only for qualifying APT evidence; policies remain Ubuntu-only";
 pub fn assess(path:&Path,i:&Inventory,limit:usize)->Value{
     let result=(||->Result<Value,Error>{
         let Some(suite)=suite(i)else{return Ok(json!({"status":"release_not_covered","items":[]}))};
