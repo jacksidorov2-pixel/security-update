@@ -3,13 +3,16 @@
 //! an approval authority. Exact native DNF advisories remain independent.
 use crate::{Inventory,now,patch,vendor_evidence,vulnerability::{Error,SyncState}};
 use rusqlite::{Connection,OpenFlags,params};
+use serde::Deserialize;
 use serde_json::{Value,json};
 use sha2::{Digest,Sha256};
-use std::{collections::{BTreeMap,BTreeSet},io::{Read,Write},path::{Path,PathBuf},time::Duration};
+use std::{collections::{BTreeMap,BTreeSet},io::{BufReader,Read,Write},path::{Path,PathBuf},time::Duration};
 pub const BASE:&str="https://security.access.redhat.com/data/csaf/v2/vex/";
 const MAX_DOWNLOAD:u64=1024*1024*1024;
 const MAX_DECOMPRESSED:u64=64*1024*1024*1024;
-const MAX_RECORD:u64=32*1024*1024;
+// The 2026-11-29 verified vendor snapshot contains documents up to 166,269,141 bytes.
+// Keep a bounded record limit, and stream only the schema fields used below.
+const MAX_RECORD:u64=256*1024*1024;
 const MAX_ROWS:usize=5_000_000;
 const STALE:i64=10*86400;
 const MAX_DOCS:usize=150_000;
@@ -32,57 +35,108 @@ fn base_product(cpe:&str)->Option<&'static str>{
 }
 fn priority(s:&str)->&'static str{match s.trim().to_ascii_lowercase().as_str(){"critical"=>"critical","important"=>"high","moderate"=>"medium","low"=>"low",_=>"unknown"}}
 #[derive(Debug,Clone,PartialEq,Eq,PartialOrd,Ord)]struct Row{major:String,component:String,arch:String,cve:String,priority:String,state:String}
-fn array(v:&Value)->&[Value]{v.as_array().map(Vec::as_slice).unwrap_or(&[])}
+// Deserialize just the fields used for RHEL review. Unknown CSAF fields
+// (including large descriptions, fixes, references and product metadata) are
+// consumed without building a serde_json::Value DOM or an entire raw buffer.
+#[derive(Deserialize)]
+struct VexDocument{
+    document:Document,
+    #[serde(default)] product_tree:ProductTree,
+    #[serde(default)] vulnerabilities:Vec<Vulnerability>,
+}
+#[derive(Default,Deserialize)]
+#[serde(default)]
+struct Document{category:String,csaf_version:String,publisher:Publisher,tracking:Tracking,aggregate_severity:Severity}
+#[derive(Default,Deserialize)]
+#[serde(default)]
+struct Publisher{name:String,namespace:String}
+#[derive(Default,Deserialize)]
+#[serde(default)]
+struct Tracking{id:String}
+#[derive(Default,Deserialize)]
+#[serde(default)]
+struct Severity{text:String}
+#[derive(Default,Deserialize)]
+#[serde(default)]
+struct ProductTree{branches:Vec<Branch>,relationships:Vec<Relationship>}
+#[derive(Default,Deserialize)]
+#[serde(default)]
+struct Branch{category:String,product:Option<Product>,branches:Vec<Branch>}
+#[derive(Default,Deserialize)]
+#[serde(default)]
+struct Product{product_id:String,product_identification_helper:Identification}
+#[derive(Default,Deserialize)]
+#[serde(default)]
+struct Identification{cpe:Option<String>,purl:Option<String>}
+#[derive(Default,Deserialize)]
+#[serde(default)]
+struct Relationship{category:String,product_reference:String,relates_to_product_reference:String,full_product_name:ProductId}
+#[derive(Default,Deserialize)]
+#[serde(default)]
+struct ProductId{product_id:String}
+#[derive(Default,Deserialize)]
+#[serde(default)]
+struct Vulnerability{cve:String,product_status:ProductStatus}
+#[derive(Default,Deserialize)]
+#[serde(default)]
+struct ProductStatus{known_affected:Vec<String>,under_investigation:Vec<String>,fixed:Vec<String>,known_not_affected:Vec<String>}
+
 // Only unversioned Red Hat RPM PURLs from the product tree are accepted.
-// A source RPM name is not assumed to be a binary name. A binary RPM PURL
-// permits a narrower match. Any qualifier other than architecture is excluded.
-fn component(p:&Value)->Option<(String,String)>{
-    let purl=p["product_identification_helper"]["purl"].as_str()?.strip_prefix("pkg:rpm/redhat/")?;
+// A source RPM name is not assumed to be a binary name. Any qualifier other
+// than architecture is excluded.
+fn component(p:&Product)->Option<(&str,&str)>{
+    let purl=p.product_identification_helper.purl.as_deref()?.strip_prefix("pkg:rpm/redhat/")?;
     let (name,arch)=purl.split_once("?arch=")?;
     if !component_name(name)||!matches!(arch,"src"|"noarch"|"x86_64"|"aarch64"|"ppc64le"|"s390x"|"i686"){return None}
-    Some((name.into(),arch.into()))
+    Some((name,arch))
 }
-fn branches(nodes:&[Value],products:&mut BTreeMap<String,String>,components:&mut BTreeMap<String,(String,String)>,depth:u8)->Result<(),Error>{
+fn branches<'a>(nodes:&'a [Branch],products:&mut BTreeMap<&'a str,&'static str>,components:&mut BTreeMap<&'a str,(&'a str,&'a str)>,depth:u8)->Result<(),Error>{
     if depth>20{return Err("VEX branch depth exceeded".into())}
     for node in nodes{
-        let p=&node["product"];
-        if let Some(id)=p["product_id"].as_str(){
-            if node["category"]=="product_name"{
-                if let Some(v)=p["product_identification_helper"]["cpe"].as_str().and_then(base_product){products.insert(id.into(),v.into());}
-            }else if node["category"]=="product_version"{
-                if let Some(v)=component(p){components.insert(id.into(),v);}
+        if let Some(p)=&node.product{
+            let id=p.product_id.as_str();
+            if !id.is_empty(){
+                if node.category=="product_name"{
+                    if let Some(v)=p.product_identification_helper.cpe.as_deref().and_then(base_product){products.insert(id,v);}
+                }else if node.category=="product_version"{
+                    if let Some(v)=component(p){components.insert(id,v);}
+                }
             }
         }
-        branches(array(&node["branches"]),products,components,depth+1)?;
+        branches(&node.branches,products,components,depth+1)?;
     }Ok(())
 }
-fn parse(raw:&[u8])->Result<Vec<Row>,Error>{
-    let doc:Value=serde_json::from_slice(raw)?;let d=&doc["document"];
-    if d["category"]!="csaf_vex"||d["csaf_version"]!="2.0"||d["publisher"]["name"]!="Red Hat Product Security"||d["publisher"]["namespace"]!="https://www.redhat.com"{return Err("unexpected Red Hat VEX document schema/publisher".into())}
-    let id=d["tracking"]["id"].as_str().filter(|id|vendor_evidence::cve(id)).ok_or("invalid VEX CVE ID")?;
-    let sev=priority(d["aggregate_severity"]["text"].as_str().unwrap_or(""));
+fn parse<R:Read>(raw:R,expected:&str)->Result<Vec<Row>,Error>{
+    let doc:VexDocument=serde_json::from_reader(BufReader::with_capacity(64*1024,raw))?;
+    let d=&doc.document;
+    if d.category!="csaf_vex"||d.csaf_version!="2.0"||d.publisher.name!="Red Hat Product Security"||d.publisher.namespace!="https://www.redhat.com"{return Err("unexpected Red Hat VEX document schema/publisher".into())}
+    let id=d.tracking.id.as_str();
+    if !vendor_evidence::cve(id){return Err("invalid VEX CVE ID".into())}
+    // Check the tracking ID even if the document has zero relevant RHEL rows.
+    if id!=expected{return Err("VEX filename/CVE mismatch".into())}
+    let sev=priority(&d.aggregate_severity.text);
     let mut products=BTreeMap::new();let mut components=BTreeMap::new();
-    branches(array(&doc["product_tree"]["branches"]),&mut products,&mut components,0)?;
+    branches(&doc.product_tree.branches,&mut products,&mut components,0)?;
     let mut relations=BTreeMap::new();
-    for r in array(&doc["product_tree"]["relationships"]){
-        if r["category"]!="default_component_of"{continue}
-        let (Some(pid),Some(parent),Some(child))=(r["full_product_name"]["product_id"].as_str(),r["relates_to_product_reference"].as_str(),r["product_reference"].as_str())else{continue};
-        if let (Some(major),Some((name,arch)))=(products.get(parent),components.get(child)){
-            relations.insert(pid,(major,name,arch));
+    for r in &doc.product_tree.relationships{
+        if r.category!="default_component_of"||r.full_product_name.product_id.is_empty(){continue}
+        if let (Some(major),Some((name,arch)))=(products.get(r.relates_to_product_reference.as_str()).copied(),components.get(r.product_reference.as_str()).copied()){
+            relations.insert(r.full_product_name.product_id.as_str(),(major,name,arch));
         }
     }
     let mut out=BTreeSet::new();
-    for v in array(&doc["vulnerabilities"]){
-        if v["cve"].as_str()!=Some(id){continue}
-        let ps=&v["product_status"];
-        // If a related product is explicitly fixed/not affected, never produce
-        // a potential finding for the same product/component/architecture.
-        let excluded:BTreeSet<_>=["fixed","known_not_affected"].iter().flat_map(|key|array(&ps[*key])).filter_map(Value::as_str).filter_map(|p|relations.get(p).copied()).collect();
-        for (key,state) in [("known_affected","reported_needs_review"),("under_investigation","vendor_investigating")]{
-            for idref in array(&ps[key]).iter().filter_map(Value::as_str){
-                let Some(&(major,name,arch))=relations.get(idref)else{continue};
+    for v in &doc.vulnerabilities{
+        if v.cve!=id{continue}
+        let ps=&v.product_status;
+        // An explicitly fixed/not-affected related product excludes a finding
+        // for the same product/component/architecture.
+        let excluded:BTreeSet<_>=ps.fixed.iter().chain(&ps.known_not_affected).filter_map(|p|relations.get(p.as_str()).copied()).collect();
+        for (refs,state) in [(&ps.known_affected,"reported_needs_review"),(&ps.under_investigation,"vendor_investigating")]{
+            for idref in refs{
+                let Some(&(major,name,arch))=relations.get(idref.as_str())else{continue};
                 if excluded.contains(&(major,name,arch)){continue}
-                out.insert(Row{major:major.clone(),component:name.clone(),arch:arch.clone(),cve:id.into(),priority:sev.into(),state:state.into()});
+                out.insert(Row{major:major.into(),component:name.into(),arch:arch.into(),cve:id.into(),priority:sev.into(),state:state.into()});
+                if out.len()>MAX_ROWS{return Err("VEX document row limit exceeded".into())}
             }
         }
     }
@@ -100,10 +154,11 @@ fn import<R:Read>(reader:R,path:&Path,snapshot:&str)->Result<usize,Error>{
     for e in archive.entries()?{let mut e=e?;if !e.header().entry_type().is_file(){continue}
         let path=e.path()?;let Some(name)=path.file_name().and_then(|v|v.to_str()).map(str::to_owned)else{continue};
         let lower=name.to_ascii_lowercase();let Some(cve)=lower.strip_suffix(".json").filter(|v|v.starts_with("cve-")).map(str::to_ascii_uppercase)else{continue};
-        if !vendor_evidence::cve(&cve)||!ids.insert(cve.clone())||e.size()>MAX_RECORD{return Err("invalid/duplicate/oversized VEX archive record".into())}
+        if !vendor_evidence::cve(&cve){return Err(format!("invalid VEX archive filename: {}",name.escape_debug().take(120).collect::<String>()).into())}
+        if !ids.insert(cve.clone()){return Err(format!("duplicate VEX archive record: {cve}").into())}
+        if e.size()>MAX_RECORD{return Err(format!("oversized VEX archive record: {cve}, {} bytes (limit {MAX_RECORD})",e.size()).into())}
         docs+=1;if docs>MAX_DOCS{return Err("VEX document count limit exceeded".into())}
-        let mut raw=Vec::new();e.read_to_end(&mut raw)?;for row in parse(&raw)?{
-            if row.cve!=cve{return Err("VEX filename/CVE mismatch".into())}
+        for row in parse(&mut e,&cve).map_err(|e|format!("VEX document {cve}: {e}"))?{
             n+=q.execute(params![row.major,row.component,row.arch,row.cve,row.priority,row.state])?;
             if n>MAX_ROWS{return Err("VEX row limit exceeded".into())}
         }

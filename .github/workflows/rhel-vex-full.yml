@@ -1,0 +1,26 @@
+name: Full official Red Hat VEX import
+on:
+  pull_request:
+    paths:
+      - 'src/rhel_vex.rs'
+      - 'tests/rhel_vex_full_live.py'
+      - '.github/workflows/rhel-vex-full.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: vex-full-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  full-import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup default stable
+      - run: cargo build --release --bin isec-server
+      - name: Verify the complete checksum-validated weekly archive and every document
+        run: |
+          sudo apt-get install -y zstd
+          python3 tests/rhel_vex_full_live.py
+        timeout-minutes: 15

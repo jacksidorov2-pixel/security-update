@@ -2,6 +2,7 @@
 use crate::{Available, Inventory, Package, Platform, SourceStatus, AGENT_VERSION, MAX_PACKAGES, PROTOCOL, valid_text};
 use std::{path::Path, time::Duration, collections::BTreeSet};
 use tokio::{process::Command, time::timeout};
+mod zypper;
 
 fn find(paths:&[&str])->Option<String>{paths.iter().find(|p|Path::new(p).is_file()).map(|p|p.to_string())}
 async fn run(path:&str,args:&[&str], seconds:u64)->Result<(i32,String),String>{
@@ -193,6 +194,25 @@ pub async fn collect_rpm(i:&mut Inventory){
         Ok((0,t))=>match rpm_rows(&t){Some(rows) if !rows.is_empty()=>{for(n,v)in rows{add(i,"rpm",&n,&v)}status(i,"rpm","ok","Installed RPM NEVRA")},_=>status(i,"rpm","unavailable","Incomplete RPM inventory")},
         _=>status(i,"rpm","unavailable","rpm query failed")
     }
+    // SUSE uses libzypp even if a DNF executable is also installed.
+    if zypper::distro(i.distro_id.as_deref()) {
+        i.native_rpm=false;
+        if i.packages.len()>=MAX_PACKAGES||!i.sources.iter().any(|s|s.source=="rpm"&&s.state=="ok") {
+            status(i,"rpm_updates","unavailable","Zypper requires complete installed RPM inventory");
+            return;
+        }
+        let Some(p)=find(&["/usr/bin/zypper","/bin/zypper"])else{
+            status(i,"rpm_updates","unavailable","Zypper executable unavailable");return;
+        };
+        match run(&p,&["--non-interactive","--no-refresh","--xmlout","list-updates","--type","package"],90).await{
+            Ok((0,raw))=>match zypper::parse(&raw,&i.packages){
+                Some(rows)=>{for(n,v)in rows{candidate(i,"rpm",&n,&v)}status(i,"rpm_updates","cached","Zypper cached exact package candidates; read-only, no native installation or dist-upgrade")},
+                None=>status(i,"rpm_updates","unavailable","Zypper XML incomplete, unrecognized or repository warning"),
+            },
+            _=>status(i,"rpm_updates","unavailable","Zypper cached query failed or timed out"),
+        }
+        return;
+    }
     collect_rpm_identity(i,&rpm).await;
     let dnf5=find(&["/usr/bin/dnf5"]);
     let dnf4=if dnf5.is_none(){dnf4_python().await.is_some()}else{false};
@@ -209,7 +229,7 @@ pub async fn collect_rpm(i:&mut Inventory){
         }
         rpm_advisories(i,&dnf,dnf5.is_some()).await;
     }else if find(&["/usr/bin/zypper"]).is_some(){
-        status(i,"rpm_updates","not_supported","Zypper RPM inventory; exact native transactions not implemented");
+        status(i,"rpm_updates","not_supported","Zypper catalog is restricted to SUSE/openSUSE distributions");
     }
     i.native_rpm=(dnf5.is_some()||dnf4)&&crate::patch::rpm_distro(i.distro_id.as_deref())&&i.sources.iter().any(|s|s.source=="rpm"&&s.state=="ok")&&i.sources.iter().any(|s|s.source=="rpm_updates"&&matches!(s.state.as_str(),"ok"|"cached"));
 }
@@ -254,7 +274,7 @@ pub async fn collect_flatpak(i:&mut Inventory){
     }
 }
 async fn linux(i:&mut Inventory){
-    if let Some(p)=find(&["/usr/bin/dpkg-query","/bin/dpkg-query"]).filter(|_|!crate::patch::rpm_distro(i.distro_id.as_deref())&&!i.distro_id.as_deref().is_some_and(|id|id.starts_with("opensuse"))){
+    if let Some(p)=find(&["/usr/bin/dpkg-query","/bin/dpkg-query"]).filter(|_|!crate::patch::rpm_distro(i.distro_id.as_deref())&&!zypper::distro(i.distro_id.as_deref())){
         match run(&p,&["-W","-f=${Package}:${Architecture}\\t${Version}\\t${db:Status-Status}\\t${source:Package}\\t${source:Version}\\n"],30).await {
             Ok((0,t))=>{
                 let rows=dpkg_rows(&t);

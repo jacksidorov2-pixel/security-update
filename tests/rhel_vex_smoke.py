@@ -9,8 +9,9 @@ def record(cve,component='demo',arch='src',state='known_affected',major='9',cpe=
 def archive(work,records):
     p=Path(work)/'fixture.tar';z=Path(work)/'fixture.tar.zst'
     with tarfile.open(p,'w') as t:
-        for r in records:
-            raw=json.dumps(r).encode();i=tarfile.TarInfo(r['document']['tracking']['id'].lower()+'.json');i.size=len(raw);t.addfile(i,io.BytesIO(raw))
+        for item in records:
+            name,r=item if isinstance(item,tuple) else (item['document']['tracking']['id'].lower()+'.json',item)
+            raw=json.dumps(r).encode();i=tarfile.TarInfo(name);i.size=len(raw);t.addfile(i,io.BytesIO(raw))
     subprocess.run(['zstd','-q','-f',str(p),'-o',str(z)],check=True);return z
 with tempfile.TemporaryDirectory() as work:
     db=Path(work)/'isec.db';env=dict(os.environ,ISEC_DB=str(db),ISEC_VULN_SYNC='0',ISEC_RISK_SYNC='0',ISEC_ADMIN_TOKEN=admin)
@@ -18,8 +19,28 @@ with tempfile.TemporaryDirectory() as work:
     date=datetime.datetime.now(datetime.timezone.utc).date();name=f'csaf_vex_{date}.tar.zst'
     cmd=[binary,'import-rhel-vex',str(feed),name];subprocess.run(cmd,env=env,check=True)
     cache=Path(str(db)+'.rhel-vex.sqlite');before=cache.read_bytes()
-    bad=archive(work,[record('CVE-2026-10001'),record('CVE-2026-10001')]);assert subprocess.run(cmd,env=env).returncode!=0
-    assert cache.read_bytes()==before
+    # Reproduce the reported archive failure with a valid document beyond
+    # the previous 32 MiB cap; large unused metadata must not become a DOM.
+    large_dir=Path(work)/'large';large_dir.mkdir()
+    large_env=dict(env,ISEC_DB=str(large_dir/'large.db'))
+    large=record('CVE-2026-10010')
+    large['document']['notes']=[{'category':'description','text':'x'*(33*1024*1024)}]
+    giant=archive(large_dir,[large]);del large
+    subprocess.run([binary,'import-rhel-vex',str(giant),name],env=large_env,check=True)
+    with sqlite3.connect(str(large_dir/'large.db')+'.rhel-vex.sqlite') as c:
+        assert c.execute('SELECT rows,documents FROM metadata').fetchone()==(1,1)
+    # Strict rejection of duplicates and filename/tracking mismatch, even
+    # when the document would produce zero relevant RHEL findings.
+    for records,expected in [
+        ([record('CVE-2026-10001'),record('CVE-2026-10001')],'duplicate VEX archive record: CVE-2026-10001'),
+        ([('cve-2026-10011.json',record('CVE-2026-10012',state='known_not_affected'))],'VEX filename/CVE mismatch'),
+        ([('cve-invalid.json',record('CVE-2026-10001'))],'invalid VEX archive filename'),
+    ]:
+        archive(work,records)
+        result=subprocess.run(cmd,env=env,capture_output=True,text=True)
+        assert result.returncode!=0 and expected in result.stderr+result.stdout,result
+        assert cache.read_bytes()==before
+
     with sqlite3.connect(cache) as c:
         assert c.execute('SELECT rows,documents FROM metadata').fetchone()==(6,9)
     with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
