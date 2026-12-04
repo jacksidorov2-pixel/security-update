@@ -23,6 +23,61 @@ pub fn valid_origin(e:&RpmCandidateOrigin)->bool{
         &&valid_text(&e.repo,100)&&e.repo.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b))
 }
 
+/// Repository ID and source/vendor identity enforced for a CVE-approved
+/// exact RPM. This is local package metadata, not vendor-key attestation.
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq,PartialOrd,Ord)]
+#[serde(deny_unknown_fields)]
+pub struct RpmPin{pub repo:String,pub source_package:String,pub vendor:String}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq,PartialOrd,Ord)]
+#[serde(deny_unknown_fields)]
+pub struct RpmCandidateEvidence{pub name:String,pub target:String,pub pin:RpmPin}
+pub fn rpm_source_name(s:&str)->Option<String>{
+    let (nv,_)=s.strip_suffix(".src.rpm")?.rsplit_once('-')?;
+    let (n,_)=nv.rsplit_once('-')?;
+    patch::rpm_name(&format!("{n}.noarch")).then(||n.to_owned())
+}
+pub fn valid_pin(p:&RpmPin)->bool{
+    valid_text(&p.repo,100)&&p.repo.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b))
+        &&patch::rpm_name(&format!("{}.noarch",p.source_package))&&valid_text(&p.vendor,100)
+}
+pub fn valid_evidence(e:&RpmCandidateEvidence)->bool{
+    patch::rpm_name(&e.name)&&patch::normalize_evr(&e.target).as_ref()==Some(&e.target)&&valid_pin(&e.pin)
+}
+pub fn pin_scope(i:&Inventory,p:&RpmPin,evr:&str)->bool{
+    let id=i.distro_id.as_deref().unwrap_or("");
+    let major=i.distro_version.as_deref().unwrap_or("").split('.').next().unwrap_or("");
+    rpm_repos(i).contains(&p.repo)&&if id=="rhel"{
+        p.vendor=="Red Hat, Inc."&&crate::rhel_vex::ordinary_release(evr,major)
+    }else{
+        crate::rpm_feed::vendor_tag(id,&p.vendor)&&crate::rpm_feed::ordinary_release(evr,id,major)
+    }
+}
+/// Require exact local candidate and installed source metadata, fresh native
+/// advisories and a successful (not cache-fallback) package update query.
+pub fn pin_matches(i:&Inventory,u:&patch::Update)->bool{
+    let Some(p)=u.rpm_pin.as_ref()else{return false};
+    if u.source!=patch::PatchSource::Rpm||!valid_pin(p)
+        ||!crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,7,8))
+        ||!pin_scope(i,p,&u.target)||!pin_scope(i,p,&u.installed)
+        ||!i.rpm_advisory_at.is_some_and(|t|t<=now()+300&&now().saturating_sub(t)<=86400)
+        ||!["rpm_updates","rpm_advisories","rpm_vendor_identity","rpm_candidate_evidence"].iter().all(|name|i.sources.iter().any(|s|s.source==*name&&s.state=="ok")){return false}
+    let mut installed=i.packages.iter().filter(|x|x.source=="rpm"&&x.name==u.name);
+    if !installed.next().is_some_and(|x|x.version==u.installed&&x.source_package.as_ref()==Some(&p.source_package))||installed.next().is_some(){return false}
+    let mut candidates=i.rpm_candidate_evidence.iter().filter(|e|e.name==u.name&&e.target==u.target&&e.pin.repo==p.repo);
+    candidates.next().is_some_and(|e|valid_evidence(e)&&e.pin==*p)&&candidates.next().is_none()
+}
+/// Manual CVE approval only for explicit native CVE advisory (not VEX or
+/// central review suggestions). Keep the exact repository through consent.
+pub fn rpm_fix(i:&Inventory,u:&patch::Update,f:&Value)->Option<patch::Update>{
+    if f["state"]!="repository_advisory"||f["source_version"].as_str()!=Some(u.installed.as_str()){return None}
+    let repo=f["repository"].as_str()?;let fixed=f["fixed_source_version"].as_str()?;
+    if !matches!(patch::rpm_cmp(&u.target,fixed),Some(Ordering::Equal|Ordering::Greater)){return None}
+    if !i.rpm_advisories.iter().any(|a|valid_rpm(a)&&a.name==u.name&&a.repo==repo&&Some(a.cve.as_str())==f["cve"].as_str()&&a.fixed==fixed){return None}
+    let e=i.rpm_candidate_evidence.iter().find(|e|e.name==u.name&&e.target==u.target&&e.pin.repo==repo)?;
+    let mut pinned=u.clone();pinned.rpm_pin=Some(e.pin.clone());
+    pin_matches(i,&pinned).then_some(pinned)
+}
+
 pub fn debian_suite(i:&Inventory)->Option<&'static str>{
     if i.platform!=Platform::Linux||i.distro_id.as_deref()!=Some("debian"){return None}
     match i.distro_version.as_deref(){Some("11")=>Some("bullseye"),Some("12")=>Some("bookworm"),Some("13")=>Some("trixie"),_=>None}
@@ -50,6 +105,7 @@ pub fn valid(i:&Inventory)->bool{
     i.apt_evidence.len()<=MAX_PACKAGES&&i.apt_evidence.iter().all(valid_apt)
         &&i.rpm_advisories.len()<=MAX_ADVISORIES&&i.rpm_advisories.iter().all(valid_rpm)
         &&i.rpm_candidate_origins.len()<=MAX_PACKAGES&&i.rpm_candidate_origins.iter().all(valid_origin)
+        &&i.rpm_candidate_evidence.len()<=MAX_PACKAGES&&i.rpm_candidate_evidence.iter().all(valid_evidence)
         &&i.rpm_advisory_at.is_none_or(|t|t>0&&t<=now()+300)
 }
 pub fn rpm_repos(i:&Inventory)->Vec<String>{

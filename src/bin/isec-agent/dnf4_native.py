@@ -27,8 +27,27 @@ def actions(base):
     for item in base.transaction:
         if item.action not in allowed:
             raise RuntimeError('DNF4 contains an unsupported RPM action: %s' % item.action)
-        rows.append({'action': allowed[item.action], 'nevra': nevra(item.pkg)})
+        row = {'action': allowed[item.action], 'nevra': nevra(item.pkg)}
+        if row['action'] != 'Replaced':
+            row['repo_id'] = item.pkg.reponame
+            row['source_rpm'] = getattr(item.pkg, 'sourcerpm', None)
+            row['vendor'] = getattr(item.pkg, 'vendor', None)
+        rows.append(row)
     return rows
+
+def verify_pins(plan, rows):
+    for update in plan['updates']:
+        pin = update.get('rpm_pin')
+        if not pin:
+            continue
+        matching = [r for r in rows if r['action'] == 'Upgrade' and r['nevra'] == spec(update, 'target')]
+        if len(matching) != 1:
+            raise RuntimeError('Pinned RPM missing from resolved DNF4 transaction')
+        row = matching[0]
+        src = row.get('source_rpm') or ''
+        source = src[:-8].rsplit('-', 2)[0] if src.endswith('.src.rpm') and src.count('-') >= 2 else ''
+        if row.get('repo_id') != pin['repo'] or source != pin['source_package'] or row.get('vendor') != pin['vendor']:
+            raise RuntimeError('Pinned RPM repository or source metadata changed: %s' % update['name'])
 
 def expected_actions(plan):
     result = []
@@ -81,6 +100,7 @@ def main():
                 raise RuntimeError('DNF4 resolved an empty transaction')
             cli.command.run_resolved()
             rows = actions(base)
+            verify_pins(original, rows)
             if applying:
                 actual = sorted((r['action'], r['nevra']) for r in rows)
                 if actual != expected_actions(effective):

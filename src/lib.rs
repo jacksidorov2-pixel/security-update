@@ -41,6 +41,7 @@ pub struct Inventory {
     #[serde(default,skip_serializing_if="Vec::is_empty")] pub rpm_advisories: Vec<vendor_evidence::RpmAdvisory>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub rpm_advisory_at: Option<i64>,
     #[serde(default,skip_serializing_if="Vec::is_empty")] pub rpm_candidate_origins: Vec<vendor_evidence::RpmCandidateOrigin>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")] pub rpm_candidate_evidence: Vec<vendor_evidence::RpmCandidateEvidence>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="snake_case")]

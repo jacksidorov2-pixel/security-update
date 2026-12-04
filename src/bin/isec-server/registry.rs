@@ -47,10 +47,23 @@ fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>)->Entry{
         }
     }
     let apt:BTreeMap<_,_>=candidates.updates.iter().filter(|u|u.source==PatchSource::Apt).map(|u|(u.name.as_str(),u)).collect();
+    let rpm:BTreeMap<_,_>=candidates.updates.iter().filter(|u|u.source==PatchSource::Rpm).map(|u|(u.name.as_str(),u)).collect();
     if let Some(items)=assessment["items"].as_array(){for finding in items{
         let Some(cve)=finding["cve"].as_str()else{continue};findings.entry(cve.to_owned()).or_default().push(finding.clone());
         // Only a vendor-published fix for the exact release, with a known
         // comparable binary/source version and an actually offered candidate.
+        if status=="partial"&&matches!(vendor.as_str(),"fedora"|"rhel"|"rocky"|"almalinux"){
+            if let (Some(i),Some(bins))=(inv.as_ref(),finding["binaries"].as_array()){
+                for name in bins.iter().filter_map(Value::as_str){
+                    if let Some(u)=rpm.get(name){
+                        if let Some(pinned)=crate::vendor_evidence::rpm_fix(i,u,finding){
+                            let list=fixes.entry(cve.to_owned()).or_default();
+                            if !list.iter().any(|v|v.name==u.name&&v.source==u.source){list.push(pinned);}
+                        }
+                    }
+                }
+            }
+        }
         if status!="ok"||!matches!(vendor.as_str(),"canonical"|"debian"){continue}
         let (Some(fixed),Some(source_version),Some(bins))=(finding["fixed_source_version"].as_str(),finding["source_version"].as_str(),finding["binaries"].as_array())else{continue};
         for name in bins.iter().filter_map(Value::as_str){if let Some(u)=apt.get(name){
@@ -162,7 +175,12 @@ fn bulk_summary(rows:Vec<Value>)->Value{let count=|status:&str|rows.iter().filte
 fn bulk_cves(s:&App,cve:Option<&str>)->Result<Value,ApiError>{
     let(snap,feed,devices)=current(s)?;let mut rows=Vec::new();let mut unassessed=0;
     for m in &devices{let Some(e)=matching(&snap,m,&feed)else{unassessed+=1;continue};if e.status!="ok"{unassessed+=1;}if e.findings.is_empty()||cve.is_some_and(|id|!e.findings.contains_key(id)){continue}
-        let mut updates=BTreeMap::new();for(id,list)in &e.fixes{if cve.is_some_and(|v|v!=id){continue}for u in list{updates.insert((u.source,u.name.clone()),u.clone());}}
+        let mut updates=BTreeMap::new();let mut conflicts=BTreeSet::new();
+        for(id,list)in &e.fixes{if cve.is_some_and(|v|v!=id){continue}for u in list{
+            let key=(u.source,u.name.clone());if updates.get(&key).is_some_and(|old|old!=u){conflicts.insert(key.clone());}
+            updates.insert(key,u.clone());
+        }}
+        for key in conflicts{updates.remove(&key);}
         if updates.is_empty(){rows.push(json!({"device_id":m.id,"label":m.label,"result":{"status":"skipped","reason":"no proven available fixed version for this inventory and current feed"}}));continue}
         if stamp(s)!=feed{rows.push(json!({"device_id":m.id,"label":m.label,"result":{"status":"skipped","reason":"vulnerability feed changed; refresh registry"}}));continue}
         rows.push(outcome(s,m,Some(Plan{updates:updates.into_values().collect()}),Some(m.revision)));

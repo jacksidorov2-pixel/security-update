@@ -36,7 +36,7 @@ pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):P
         let value=tokio::task::spawn_blocking(move||{
             let mut inv=raw.and_then(|r|serde_json::from_str::<Inventory>(&r).ok());
             let eligible=if section=="updates"{inv.as_ref().map(|i|isec_update_center::patch::available_plan(i).updates).unwrap_or_default()}else{vec![]};
-            if let Some(i)=inv.as_mut(){i.apt_evidence.clear();i.rpm_advisories.clear();if section=="inventory"{i.available.clear();i.rpm_candidate_origins.clear()}else{
+            if let Some(i)=inv.as_mut(){i.apt_evidence.clear();i.rpm_advisories.clear();i.rpm_candidate_evidence.clear();if section=="inventory"{i.available.clear();i.rpm_candidate_origins.clear()}else{
                 let allowed=isec_update_center::vendor_evidence::rpm_repos(i);
                 let offered:BTreeSet<_>=i.available.iter().filter(|p|p.source=="rpm").map(|p|(p.name.as_str(),p.target.as_str())).collect();
                 i.rpm_candidate_origins.retain(|e|allowed.contains(&e.repo)&&offered.contains(&(e.name.as_str(),e.target.as_str())));

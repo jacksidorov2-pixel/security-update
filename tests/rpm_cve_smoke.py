@@ -98,6 +98,41 @@ with tempfile.TemporaryDirectory() as work:
         else:raise AssertionError(rows)
         assert call(ap+'/vulnerabilities/CVE-2026-2000')['review_devices']==1
         assert call(ap+'/vulnerabilities/CVE-2026-2000/approve',body={})['created']==0
+        # Native advisory + trusted local candidate source, ordinary
+        # distro EVR and exact repository pin now enable manual CVE approval.
+        pin=dict(repo='updates',source_package='demo',vendor='Fedora Project')
+        evidence=dict(name=a['name'],target=a['fixed'],pin=pin)
+        pinned=dict(current,agent_version='0.7.8',sources=current['sources']+[dict(source='rpm_candidate_evidence',state='ok',detail='fixture')],rpm_candidate_evidence=[evidence])
+        good,route,good_url=device('Pinned Fedora',pinned)
+        # Existing ordinary approval may be strengthened; consent must use the
+        # new pin. A later unpinned approval cannot remove the restriction.
+        assert call(good_url+'/patches/all',body={})['packages']==1
+        for label,inv in [
+            ('Wrong repo',dict(pinned,rpm_candidate_evidence=[dict(evidence,pin=dict(pin,repo='misc'))])),
+            ('Wrong source',dict(pinned,rpm_candidate_evidence=[dict(evidence,pin=dict(pin,source_package='unrelated'))])),
+            ('Wrong vendor',dict(pinned,rpm_candidate_evidence=[dict(evidence,pin=dict(pin,vendor='Other vendor'))])),
+            ('Old agent',dict(pinned,agent_version='0.7.7')),
+            ('Stale pin',dict(pinned,rpm_advisory_at=int(time.time())-86401)),
+            ('Cached candidate',dict(pinned,sources=[dict(x,state='cached') if x['source']=='rpm_updates' else x for x in pinned['sources']])),
+            ('Ambiguous same repo',dict(pinned,rpm_candidate_evidence=[evidence,dict(evidence,pin=dict(pin,source_package='alternate'))])),
+        ]:device(label,inv)
+        for _ in range(120):
+            detail=call(ap+'/vulnerabilities/'+a['cve'])
+            if len(detail['devices'])>=11 and detail['fixable_devices']==1:break
+            time.sleep(.25)
+        else:raise AssertionError(detail)
+        assert [x['device_id'] for x in detail['devices'] if x['updates']]==[good['device_id']],detail
+        assert detail['fixable_devices']==1
+        assert next(x for x in detail['devices'] if x['updates'])['updates'][0]['rpm_pin']==pin
+        result=call(ap+'/vulnerabilities/'+a['cve']+'/approve',body={})
+        assert result['extended']==1 and result['created']==0,result
+        assert call(good_url+'/patches/all',body={})['status']=='already_approved'
+        # Examine the stored plan instead of relying on the UI.
+        with sqlite3.connect(env['ISEC_DB']) as db:
+            row=db.execute("SELECT plan FROM patch_assignments WHERE device_id=? AND status='awaiting_user'",(good['device_id'],)).fetchone()
+            assert json.loads(row[0])['updates'][0]['rpm_pin']==pin
+        assert call(ap+'/vulnerabilities/CVE-2026-2000/approve',body={})['created']==0
+        print('PASS: manual RPM CVE pin, pending plan strengthening, no unpinning, stale/old/wrong source denied')
         m=next(x for x in call(ap+'/sources')['items'] if x['id']=='rpm')
         assert m['interval_hours']==24 and len(m['metadata']['scopes'])==2
         print('PASS: central RPM review, exact scope and EVR, deduplication, stale snapshot, candidate repository display, no CVE approval')

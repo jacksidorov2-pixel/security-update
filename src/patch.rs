@@ -28,6 +28,7 @@ pub struct Update {
     pub name: String,
     pub installed: String,
     pub target: String,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub rpm_pin: Option<crate::vendor_evidence::RpmPin>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -159,7 +160,7 @@ fn runtime_name(s:&str)->bool{s.split_once(':').is_some_and(|(_,r)|r.starts_with
 fn can_add_dependency(u:&Update)->bool{matches!(u.source,PatchSource::Apt|PatchSource::Rpm)||(u.source.is_flatpak()&&runtime_name(&u.name))}
 fn source_version(s:PatchSource,v:&str)->bool{match s{PatchSource::Apt=>version(v),PatchSource::Snap=>snap_revision(v).is_some(),PatchSource::Rpm=>rpm_evr(v),PatchSource::FlatpakSystem|PatchSource::FlatpakUser=>flatpak_commit(v)}}
 pub fn valid_update(u:&Update)->bool{
-    u.installed!=u.target && match u.source{
+    u.installed!=u.target && u.rpm_pin.as_ref().is_none_or(|pin|u.source==PatchSource::Rpm&&!u.installed.is_empty()&&crate::vendor_evidence::valid_pin(pin)) && match u.source{
         PatchSource::Apt=>package_name(&u.name)&&(u.installed.is_empty()||matches!(debian_cmp(&u.target,&u.installed),Some(Ordering::Greater)))&&version(&u.target),
         PatchSource::Snap=>snap_name(&u.name)&&snap_revision(&u.installed).is_some()&&snap_revision(&u.target).is_some()
             &&snap_revision(&u.installed)!=snap_revision(&u.target),
@@ -222,14 +223,14 @@ pub fn available_plan(i:&Inventory)->Plan{
     for p in &i.available{let Some(source)=PatchSource::from_name(&p.source).filter(|s|supported.contains(s))else{continue};let target=p.target.as_str();offered.entry((source,&p.name)).and_modify(|v|if *v!=Some(target){*v=None}).or_insert(Some(target));}
     Plan{updates:offered.into_iter().filter_map(|((source,name),target)|{
         let installed=installed.get(&(source.as_str(),name)).copied().flatten()?;let target=target?;
-        let u=Update{source,name:name.to_owned(),installed:installed.to_owned(),target:target.to_owned()};
+        let u=Update{source,name:name.to_owned(),installed:installed.to_owned(),target:target.to_owned(),rpm_pin:None};
         (valid_update(&u)&&(source!=PatchSource::Apt||debian_cmp(target,installed)==Some(Ordering::Greater))).then_some(u)
     }).collect()}
 }
 pub fn matches_inventory(p: &Plan, i: &Inventory) -> bool {
     if !valid_plan(p){return false}
     let candidates=available_plan(i);let exact:BTreeMap<_,_>=candidates.updates.iter().map(|u|((u.source,u.name.as_str()),u)).collect();
-    p.updates.iter().all(|u|exact.get(&(u.source,u.name.as_str())).is_some_and(|v|*v==u))
+    p.updates.iter().all(|u|exact.get(&(u.source,u.name.as_str())).is_some_and(|v|v.installed==u.installed&&v.target==u.target) && u.rpm_pin.as_ref().is_none_or(|_|crate::vendor_evidence::pin_matches(i,u)))
 }
 pub fn results(p:&Plan, i:Option<&Inventory>)->Vec<PackageResult>{
     let installed=i.map(installed_map).unwrap_or_default();
@@ -274,7 +275,7 @@ pub fn extends_plan(original:&Plan,expanded:&Plan)->bool{
     if !valid_plan(original)||!valid_plan(expanded)||expanded.updates.len()<=original.updates.len(){return false}
     let old:BTreeMap<_,_>=original.updates.iter().map(|u|((u.source,u.name.as_str()),u)).collect();
     let new:BTreeMap<_,_>=expanded.updates.iter().map(|u|((u.source,u.name.as_str()),u)).collect();
-    old.iter().all(|(k,u)|new.get(k)==Some(u))&&new.iter().all(|(k,u)|old.contains_key(k)||(can_add_dependency(u)&&original.updates.iter().any(|o|o.source==u.source)))
+    old.iter().all(|(k,u)|new.get(k)==Some(u))&&new.iter().all(|(k,u)|old.contains_key(k)||(u.rpm_pin.is_none()&&can_add_dependency(u)&&original.updates.iter().any(|o|o.source==u.source)))
 }
 // APT's C-locale simulation has both a traditional one-line summary and
 // newer styled summaries. Count actual Inst actions, not package-list prose.
@@ -302,7 +303,7 @@ fn action(line:&str)->Option<Update>{
     let installed=match fields.next(){Some(v)=>v.strip_prefix('[')?.strip_suffix(']')?,None=>""};
     if fields.next().is_some(){return None}
     let name=if let Some((_,a))=raw.rsplit_once(':'){if a!=arch{return None}raw.to_owned()}else{format!("{raw}:{arch}")};
-    let u=Update{source:PatchSource::Apt,name,installed:installed.to_owned(),target:target.to_owned()};
+    let u=Update{source:PatchSource::Apt,name,installed:installed.to_owned(),target:target.to_owned(),rpm_pin:None};
     (package_name(&u.name)&&version(&u.target)&&(u.installed.is_empty()||version(&u.installed))).then_some(u)
 }
 /// Parse exact changes from APT; no removals, downgrades, duplicate/ambiguous
@@ -350,7 +351,7 @@ pub fn resolve_simulation(p:&Plan,text:&str)->Result<Plan,String>{
 }
 #[cfg(test)]mod tests{
     use super::*;
-    fn p()->Plan{Plan{updates:vec![Update{source:PatchSource::Apt,name:"git:amd64".into(),installed:"1:2.0-1ubuntu1".into(),target:"1:2.0-1ubuntu2".into()}]}}
+    fn p()->Plan{Plan{updates:vec![Update{source:PatchSource::Apt,name:"git:amd64".into(),installed:"1:2.0-1ubuntu1".into(),target:"1:2.0-1ubuntu2".into(),rpm_pin:None}]}}
     #[test]fn rpm_order_and_exact_nevra(){
         for (a,b) in [("0:1.9-1.fc43","0:1.10-1.fc43"),("0:2.0~rc1-1","0:2.0-1"),("0:1.0-1","0:1.0^git-1"),("0:1.0^git-1","0:1.0.1-1"),("0:9-1","1:1-1")]{assert_eq!(rpm_cmp(a,b),Some(Ordering::Less),"{a} {b}")}
         assert_eq!(parse_nevra("demo-package-1:2.0-1.fc43.x86_64"),Some(("demo-package.x86_64".into(),"1:2.0-1.fc43".into())));
@@ -359,14 +360,14 @@ pub fn resolve_simulation(p:&Plan,text:&str)->Result<Plan,String>{
     #[test]fn debian_order_and_large_plan(){
         for (a,b) in [("1.0~rc1","1.0"),("1.9","1.10"),("1:1.0","2:0.1"),("1.0-1ubuntu2","1.0-1ubuntu10"),("1.0-1","1.0-1+b1")]{assert_eq!(debian_cmp(a,b),Some(Ordering::Less),"{a} {b}")}
         assert_eq!(debian_cmp("1.0","1.0-0"),Some(Ordering::Equal));
-        let p=Plan{updates:(0..1500).map(|n|Update{source:PatchSource::Apt,name:format!("pkg{n}:amd64"),installed:"1.0".into(),target:"2.0".into()}).collect()};assert!(valid_plan(&p));
+        let p=Plan{updates:(0..1500).map(|n|Update{source:PatchSource::Apt,name:format!("pkg{n}:amd64"),installed:"1.0".into(),target:"2.0".into(),rpm_pin:None}).collect()};assert!(valid_plan(&p));
     }
     #[test]fn strict_plan(){
         let mut p=p();assert!(valid_plan(&p));p.updates[0].name="--option:amd64".into();assert!(!valid_plan(&p));
         assert!(!version("2.0 /tmp/file.deb"));assert!(!version("1.0*"));
     }
     #[test]fn exact_snap_revision(){
-        let u=Update{source:PatchSource::Snap,name:"core22".into(),installed:"20260708@rev3000".into(),target:"20261106@rev3177".into()};
+        let u=Update{source:PatchSource::Snap,name:"core22".into(),installed:"20260708@rev3000".into(),target:"20261106@rev3177".into(),rpm_pin:None};
         assert!(valid_update(&u));assert_eq!(snap_revision(&u.target),Some("3177"));
         assert!(!snap_name("--dangerous"));assert!(!snap_name("foo/bar"));assert!(snap_name("firmware-updater"));
         for bad in ["v@revx1","v@rev0","v@rev3 --dangerous","v@rev1;whoami","v@rev4294967296"]{assert!(snap_revision(bad).is_none())}
@@ -376,7 +377,7 @@ pub fn resolve_simulation(p:&Plan,text:&str)->Result<Plan,String>{
     }
     #[test]fn apt_real_fixture(){
         let Ok(path)=std::env::var("ISEC_APT_FIXTURE_DIR")else{return};
-        let original=Plan{updates:vec![Update{source:PatchSource::Apt,name:"isec-demo:amd64".into(),installed:"1.0".into(),target:"2.0".into()}]};
+        let original=Plan{updates:vec![Update{source:PatchSource::Apt,name:"isec-demo:amd64".into(),installed:"1.0".into(),target:"2.0".into(),rpm_pin:None}]};
         let read=|name:&str|std::fs::read_to_string(std::path::Path::new(&path).join(name)).unwrap();
         let resolved=resolve_simulation(&original,&read("selected.txt")).unwrap();
         assert_eq!(resolved.updates.len(),3);assert!(extends_plan(&original,&resolved));
@@ -385,7 +386,7 @@ pub fn resolve_simulation(p:&Plan,text:&str)->Result<Plan,String>{
         assert!(!simulation_matches(&original,&read("selected.txt")));
     }
     #[test]fn dependency_expansion_and_modern_summary(){
-        let original=Plan{updates:vec![Update{source:PatchSource::Apt,name:"isec-demo:amd64".into(),installed:"1.0".into(),target:"2.0".into()}]};
+        let original=Plan{updates:vec![Update{source:PatchSource::Apt,name:"isec-demo:amd64".into(),installed:"1.0".into(),target:"2.0".into(),rpm_pin:None}]};
         let text="2 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.\nInst isec-common [1.0] (2.0 localhost [all])\nInst isec-newdep (1.0 localhost [all])\nInst isec-demo [1.0] (2.0 localhost [amd64])\nConf isec-common (2.0 localhost [all])\nConf isec-newdep (1.0 localhost [all])\nConf isec-demo (2.0 localhost [amd64])\n";
         let expanded=resolve_simulation(&original,text).unwrap();
         assert_eq!(expanded.updates.len(),3);assert!(extends_plan(&original,&expanded));assert!(expanded.updates.iter().any(|u|u.name=="isec-newdep:all"&&u.installed.is_empty()));

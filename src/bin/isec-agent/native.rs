@@ -384,12 +384,12 @@ impl Agent{
 #[cfg(test)]mod tests{
     use super::*;
     #[test]fn exact_snap_arguments(){
-        let mut u=Update{source:PatchSource::Snap,name:"core22".into(),installed:"2026@rev3000".into(),target:"20261106@rev3177".into()};
+        let mut u=Update{source:PatchSource::Snap,name:"core22".into(),installed:"2026@rev3000".into(),target:"20261106@rev3177".into(),rpm_pin:None};
         assert_eq!(snap_args(&u).unwrap(),vec!["refresh","--revision=3177","core22"]);
         u.target="v@rev3177 --channel=edge".into();assert!(snap_args(&u).is_none());
     }
     #[test]fn no_shell_arguments(){
-        let p=Plan{updates:vec![patch::Update{source:PatchSource::Apt,name:"git:amd64".into(),installed:"1".into(),target:"2".into()}]};
+        let p=Plan{updates:vec![patch::Update{source:PatchSource::Apt,name:"git:amd64".into(),installed:"1".into(),target:"2".into(),rpm_pin:None}]};
         let a=apt_args(&p,false);
         assert!(a.contains(&"--no-remove".to_owned()));assert!(!a.contains(&"--only-upgrade".to_owned()));assert_eq!(a.last().unwrap(),"git:amd64=2");
     }

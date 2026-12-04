@@ -80,9 +80,20 @@ pub(super) fn approve_in(tx:&Connection,id:&str,plan:Option<Plan>,expected_revis
         if !merge{return Err(conflict("another update assignment is active or unresolved"))}
         if super::policy::is_policy_job(tx,&job)?{return Err(conflict("policy assignment pending; close it before changing scope manually"))}
         let old=decode_plan(&raw)?;let mut combined:BTreeMap<_,_>=old.updates.iter().cloned().map(|u|((u.source,u.name.clone()),u)).collect();
-        let count=combined.len();for u in plan.updates{let key=(u.source,u.name.clone());if combined.get(&key).is_some_and(|v|v!=&u){return Err(conflict("pending assignment contains a different exact version; review first"))}combined.insert(key,u);}
+        let count=combined.len();for mut u in plan.updates{
+            let key=(u.source,u.name.clone());
+            if let Some(v)=combined.get(&key){
+                if v.installed!=u.installed||v.target!=u.target{return Err(conflict("pending assignment contains a different exact version; review first"))}
+                match (&v.rpm_pin,&u.rpm_pin){
+                    (Some(a),Some(b)) if a!=b=>return Err(conflict("pending assignment pins a different RPM repository; review first")),
+                    (Some(a),None)=>u.rpm_pin=Some(a.clone()),
+                    _=>{}
+                }
+            }
+            combined.insert(key,u);
+        }
         let next=Plan{updates:combined.into_values().collect()};verify_plan(&next,&inv)?;
-        if next.updates.len()==count{return Ok(json!({"id":job,"status":"already_approved","packages":count}))}
+        if patch::same_plan(&old,&next){return Ok(json!({"id":job,"status":"already_approved","packages":count}))}
         // Claim compares the entire plan, so a previously displayed prompt
         // cannot authorize new packages. Preserve a future reminder deadline.
         tx.execute("UPDATE patch_assignments SET plan=?3,updated_at=?4,received_at=NULL,delivery_at=NULL,delivery_state=NULL,message='Plan extended; new local consent required' WHERE id=?1 AND device_id=?2 AND status='awaiting_user'",params![job,id,serde_json::to_string(&next).map_err(|_|bad("invalid plan"))?,now()])?;

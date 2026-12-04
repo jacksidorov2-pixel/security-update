@@ -4,8 +4,8 @@ set -euo pipefail
 test -f /.dockerenv
 MODE="${1:-dnf5}"
 case "$MODE" in
-  dnf5) DNF=/usr/bin/dnf5; REPO=updates; ADVISORY=FEDORA-2026-isecfixture ;;
-  dnf4) DNF=/usr/bin/dnf; REPO=rhel-9-for-x86_64-baseos-rpms; ADVISORY=RHSA-2026:1234 ;;
+  dnf5) DNF=/usr/bin/dnf5; REPO=updates; ADVISORY=FEDORA-2026-isecfixture; VENDOR="Fedora Project"; RELEASE=1.fc44 ;;
+  dnf4) DNF=/usr/bin/dnf; REPO=rhel-9-for-x86_64-baseos-rpms; ADVISORY=RHSA-2026:1234; VENDOR="Red Hat, Inc."; RELEASE=1.el9 ;;
   *) exit 2 ;;
 esac
 test -x "$DNF"
@@ -51,7 +51,17 @@ build_rpm isec-ci-fixture 1.0 'Requires: isec-ci-common >= 1.0'
 build_rpm isec-ci-fixture 2.0 $'Requires: isec-ci-common >= 2.0\nRequires: isec-ci-newdep >= 1.0'
 rpm -i "$TOP/RPMS/noarch/isec-ci-fixture-1.0-1.noarch.rpm" "$TOP/RPMS/noarch/isec-ci-common-1.0-1.noarch.rpm" "$TOP/RPMS/noarch/isec-ci-unrelated-1.0-1.noarch.rpm"
 cp "$TOP/RPMS/noarch/"*-2.0-1.noarch.rpm "$TOP/RPMS/noarch/isec-ci-newdep-1.0-1.noarch.rpm" /tmp/isec-repo/
+build_rpm isec-ci-vendor 1.0 '' "$RELEASE" "$VENDOR"
+build_rpm isec-ci-vendor 2.0 '' "$RELEASE" "$VENDOR"
+rpm -i "$TOP/RPMS/noarch/isec-ci-vendor-1.0-$RELEASE.noarch.rpm"
+cp "$TOP/RPMS/noarch/isec-ci-vendor-2.0-$RELEASE.noarch.rpm" /tmp/isec-repo/
 createrepo_c /tmp/isec-repo
+# Use HTTP in the disposable container so DNF5 stores real downloaded
+# RPMs rather than falling back to an existing file:// repo during replay.
+python3 -m http.server 18879 --bind 127.0.0.1 --directory /tmp/isec-repo >/tmp/isec-http.log 2>&1 &
+HTTP_PID=$!
+trap 'kill "$HTTP_PID" 2>/dev/null || true' EXIT
+sleep 1
 # Actual native updateinfo metadata in a disposable signed package repository.
 # Fixture repo IDs match the relevant supported layout only in this container.
 cat >/tmp/updateinfo.xml <<XML
@@ -65,8 +75,6 @@ modifyrepo_c --mdtype=updateinfo /tmp/updateinfo.xml /tmp/isec-repo/repodata
 if [ "$MODE" = dnf4 ]; then
   # Only the disposable container: emulate the RHEL repo naming/identity
   # used by DNF4, without claiming external Red Hat service verification.
-  build_rpm isec-ci-vendor 1.0 '' 1.el9 'Red Hat, Inc.'
-  rpm -i "$TOP/RPMS/noarch/isec-ci-vendor-1.0-1.el9.noarch.rpm"
   rm -f /etc/os-release
   printf 'ID=rhel\nVERSION_ID="9"\nPRETTY_NAME="RHEL fixture"\n' >/etc/os-release
 fi
@@ -77,7 +85,7 @@ mv /etc/yum.repos.d/*.repo /tmp/old-repos/ 2>/dev/null || true
 cat >/etc/yum.repos.d/isec-ci.repo <<REPO
 [$REPO]
 name=ISEC local signed test
-baseurl=file:///tmp/isec-repo
+baseurl=http://127.0.0.1:18879
 enabled=1
 gpgcheck=1
 repo_gpgcheck=0
@@ -99,7 +107,7 @@ else
 fi
 cat /tmp/isec-native-advisories
 runuser -u isec-fixture-user -- /isec-agent inventory-json >/tmp/isec-inventory.json
-python3 - "$REPO" "$MODE" <<'PYCODE'
+python3 - "$REPO" "$MODE" "$VENDOR" "$RELEASE" <<'PYCODE'
 import json,sys
 data=json.load(open('/tmp/isec-inventory.json'))
 raw=open('/tmp/isec-native-advisories').read()
@@ -118,6 +126,15 @@ assert data['rpm_advisories']==[dict(cve='CVE-2026-1234',name='isec-ci-fixture.n
 if sys.argv[2]=='dnf4':
     assert any(s['source']=='rpm_vendor_identity' and s['state']=='ok' for s in data['sources']),data['sources']
     assert any(p['name']=='isec-ci-vendor.noarch' and p.get('source_package')=='isec-ci-vendor' for p in data['packages']),data['packages']
+assert any(s['source']=='rpm_candidate_evidence' and s['state']=='ok' for s in data['sources']),data['sources']
+assert any(p['name']=='isec-ci-vendor.noarch' and p.get('source_package')=='isec-ci-vendor' for p in data['packages']),data['packages']
+pin={'repo':sys.argv[1],'source_package':'isec-ci-vendor','vendor':sys.argv[3]}
+target='0:2.0-'+sys.argv[4]
+assert dict(name='isec-ci-vendor.noarch',target=target,pin=pin) in data['rpm_candidate_evidence'],data.get('rpm_candidate_evidence')
+original={'updates':[dict(source='rpm',name='isec-ci-vendor.noarch',installed='0:1.0-'+sys.argv[4],target=target,rpm_pin=pin)]}
+with open('/tmp/pinned.json','w') as f:json.dump(original,f)
+bad=json.loads(json.dumps(original));bad['updates'][0]['rpm_pin']['repo']='third-party'
+with open('/tmp/pinned-wrong.json','w') as f:json.dump(bad,f)
 print('PASS: native DNF security advisory discovered from actual updateinfo.xml; severity:',repr(severity),'->',expected)
 PYCODE
 original='{"updates":[{"source":"rpm","name":"isec-ci-fixture.noarch","installed":"0:1.0-1","target":"0:2.0-1"}]}'
@@ -155,3 +172,22 @@ test "$(rpm -q --qf '%{VERSION}' isec-ci-newdep)" = 1.0
 test "$(rpm -q --qf '%{VERSION}' isec-ci-unrelated)" = 1.0
 test "$(cat /usr/share/isec-ci-fixture/version)" = 2.0
 echo "PASS: $MODE unprivileged resolution, refused unrecorded dependencies, signed RPM upgrade, dependency installation, unrelated package unchanged"
+
+# The signed pin must survive the actual unprivileged resolver and root
+# transaction. A fabricated repository/source must never be accepted.
+if runuser -u isec-fixture-user -- /isec-agent plan-native-rpm --stdin-plan </tmp/pinned-wrong.json; then
+  echo 'ERROR: wrong RPM repository accepted'; exit 1
+fi
+if /isec-agent apply-native-apt --stdin-plan </tmp/pinned-wrong.json; then
+  echo 'ERROR: wrong RPM repository installed'; exit 1
+fi
+test "$(rpm -q --qf '%{VERSION}' isec-ci-vendor)" = 1.0
+runuser -u isec-fixture-user -- /isec-agent plan-native-rpm --stdin-plan </tmp/pinned.json >/tmp/pinned-resolved.json
+python3 - <<'PYCODE'
+import json
+a=json.load(open('/tmp/pinned.json'));b=json.load(open('/tmp/pinned-resolved.json'))
+assert a==b,(a,b)
+PYCODE
+/isec-agent apply-native-apt --stdin-plan </tmp/pinned-resolved.json
+test "$(rpm -q --qf '%{VERSION}' isec-ci-vendor)" = 2.0
+echo "PASS: $MODE exact pinned repository and source candidate, invalid pin refused, signed native RPM installed"

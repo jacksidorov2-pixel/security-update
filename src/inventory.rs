@@ -88,6 +88,7 @@ async fn rpm_advisories(i:&mut Inventory,dnf:&str,dnf5:bool){
     if selected.is_empty(){status(i,"rpm_advisories","unavailable","No supported enabled vendor repository");return}
     let mut rows=BTreeSet::new();
     let mut origins=BTreeSet::new();let mut origin_ok=true;
+    let mut evidence=BTreeSet::new();let mut evidence_ok=true;
     let offered=i.available.iter().filter(|a|a.source=="rpm").map(|a|(a.name.clone(),a.target.clone())).collect::<BTreeSet<_>>();
     for repo in selected{
         let opt=format!("--repo={repo}");
@@ -114,6 +115,26 @@ async fn rpm_advisories(i:&mut Inventory,dnf:&str,dnf5:bool){
                 _=>origin_ok=false
             }
         }
+        // A separate metadata query means older/unsupported DNF query tags
+        // cannot invalidate the normal inventory or basic origin observations.
+        if !offered.is_empty(){
+            let qf="%{name}.%{arch}\\t%{epoch}:%{version}-%{release}\\t%{sourcerpm}\\t%{vendor}\\n";
+            let args=["-q","--cacheonly",opt.as_str(),skip.as_str(),"repoquery","--upgrades","--latest-limit=1","--queryformat",qf];
+            match run(dnf,&args,30).await{
+                Ok((0,t))=>{
+                    for l in t.lines().filter(|l|!l.trim().is_empty()){
+                        let parts:Vec<_>=l.split('\t').collect();
+                        if parts.len()!=4{evidence_ok=false;break}
+                        let Some(target)=crate::patch::normalize_evr(parts[1])else{continue};
+                        if !offered.contains(&(parts[0].to_owned(),target.clone())){continue}
+                        let Some(src)=ve::rpm_source_name(parts[2])else{continue};
+                        let e=ve::RpmCandidateEvidence{name:parts[0].into(),target,pin:ve::RpmPin{repo:repo.to_string(),source_package:src,vendor:parts[3].into()}};
+                        if ve::valid_evidence(&e){evidence.insert(e);}
+                    }
+                },_=>evidence_ok=false
+            }
+        }
+        if evidence.len()>MAX_PACKAGES{evidence_ok=false;evidence.clear();}
         if origins.len()>MAX_PACKAGES{origin_ok=false;origins.clear();}
     }
     i.rpm_advisories=rows.into_iter().collect();i.rpm_advisory_at=Some(crate::now());
@@ -122,6 +143,10 @@ async fn rpm_advisories(i:&mut Inventory,dnf:&str,dnf5:bool){
         i.rpm_candidate_origins=origins.into_iter().collect();
         status(i,"rpm_candidate_origin","ok","Exact offered NEVRAs also visible in enabled vendor-named repositories; not a transaction pin");
     }else{status(i,"rpm_candidate_origin","unavailable","Candidate repository comparison incomplete");}
+    if evidence_ok&&origin_ok{
+        i.rpm_candidate_evidence=evidence.into_iter().collect();
+        status(i,"rpm_candidate_evidence","ok","Local vendor and source RPM metadata for exact candidates; transaction must enforce repository pin");
+    }else{status(i,"rpm_candidate_evidence","unavailable","Vendor candidate metadata incomplete");}
 }
 async fn apt_evidence(i:&mut Inventory){
     use crate::vendor_evidence as ve;
@@ -287,7 +312,7 @@ pub async fn identity()->Inventory{
     let release=std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let distro_id=(platform==Platform::Linux).then(||os_release(&release,"ID")).filter(|v|!v.is_empty());
     let distro_version=(platform==Platform::Linux).then(||os_release(&release,"VERSION_ID")).filter(|v|!v.is_empty());
-    Inventory{protocol:PROTOCOL,agent_version:AGENT_VERSION.into(),platform,hostname,os_version,arch:std::env::consts::ARCH.into(),packages:vec![],available:vec![],sources:vec![],reboot_required:None,distro_id,distro_version,native_apt:false,native_snap:false,native_rpm:false,agent_release_key:crate::release::pinned_key().ok(),apt_evidence:vec![],rpm_advisories:vec![],rpm_advisory_at:None,rpm_candidate_origins:vec![]}
+    Inventory{protocol:PROTOCOL,agent_version:AGENT_VERSION.into(),platform,hostname,os_version,arch:std::env::consts::ARCH.into(),packages:vec![],available:vec![],sources:vec![],reboot_required:None,distro_id,distro_version,native_apt:false,native_snap:false,native_rpm:false,agent_release_key:crate::release::pinned_key().ok(),apt_evidence:vec![],rpm_advisories:vec![],rpm_advisory_at:None,rpm_candidate_origins:vec![],rpm_candidate_evidence:vec![]}
 }
 pub async fn collect()->Inventory{
     let mut i=identity().await;
