@@ -62,18 +62,23 @@ chmod 700 "$LOGDIR"
 PLIST="$LAUNCH/$LABEL.plist"
 TMP="$(mktemp "$LAUNCH/.isec-agent.XXXXXXXX")"
 trap 'rm -f "$TMP"' EXIT
-cp ru.isec.update.agent.plist "$TMP"
-plutil -replace ProgramArguments.3 -string "$CONFIG" "$TMP"
-plutil -replace StandardOutPath -string "$LOGDIR/agent.log" "$TMP"
-plutil -replace StandardErrorPath -string "$LOGDIR/agent.err.log" "$TMP"
+/usr/bin/perl macos-render-launchagent.pl ru.isec.update.agent.plist "$HOME" > "$TMP"
 plutil -lint "$TMP"
+plutil -extract ProgramArguments json -o - "$TMP" |
+    /usr/bin/perl -MJSON::PP -MEncode=encode_utf8 -e 'local $/; my $a=decode_json(<STDIN>); die "Invalid LaunchAgent arguments\n" unless ref($a) eq "ARRAY" && @$a==4 && encode_utf8($a->[0]) eq $ARGV[0] && $a->[1] eq "run" && $a->[2] eq "--config" && encode_utf8($a->[3]) eq $ARGV[1]' "$HELPER" "$CONFIG"
 chmod 600 "$TMP"
 # Caller is responsible for not replacing a currently installing agent.
 launchctl bootout "gui/$uid/$LABEL" 2>/dev/null || true
 mv -f "$TMP" "$PLIST"
 trap - EXIT
 launchctl bootstrap "gui/$uid" "$PLIST"
-launchctl print "gui/$uid/$LABEL" >/dev/null
+ready=0
+for attempt in 1 2 3 4 5 6 7 8; do
+    if launchctl print "gui/$uid/$LABEL" 2>/dev/null |
+        grep -E '^[[:space:]]*state = running$' >/dev/null; then ready=1; break; fi
+    sleep 2
+done
+[[ "$ready" == 1 ]] || fail "LaunchAgent не работает. Проверьте разрешение фонового запуска и $LOGDIR/agent.err.log."
 echo "Агент установлен: $("$HELPER" --version)"
 echo "Откройте веб-портал и одобрите регистрацию, если она ожидает подтверждения."
 echo "Проверка: launchctl print gui/$uid/$LABEL"

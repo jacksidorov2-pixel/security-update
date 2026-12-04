@@ -56,6 +56,10 @@ with tempfile.TemporaryDirectory() as work:
         script=call('/install.sh')
         assert b'@@MAC_' not in script and b'@@USER_UNIT@@' not in script
         subprocess.run(['bash','-n'],input=script,check=True)
+        for marker,path in ((b'ISEC_MAC_AGENT','deploy/ru.isec.update.agent.plist'),(b'ISEC_MAC_RENDER','deploy/macos-render-launchagent.pl')):
+            embedded=script.split(b"<<'"+marker+b"'\n",1)[1].split(b"\n"+marker+b"\n",1)[0]
+            assert embedded==Path(path).read_bytes().rstrip(),path
+        assert b'plutil -replace ProgramArguments.3' not in script
         for (platform,arch),(m,b) in manifests.items():
             mt=f'/install/manifest/{platform}/{arch}';bt='/install/binary/'+m['sha256']
             call(mt,'0'*64,status=401)
