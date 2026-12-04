@@ -142,4 +142,6 @@ if __name__ == "__main__":
     try:
         sys.exit(run())
     except Exception as exc:
+        import traceback
+        traceback.print_exc()
         sys.exit(fail("Zypper PTY failed: " + type(exc).__name__))

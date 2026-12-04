@@ -59,7 +59,7 @@ printf 'modified fixture' >>/tmp/isec-zypper-repo/isec-ci-zypper-1.10-1.noarch.r
 # The isolated controller transport is deliberately exercised without the Rust
 # summary gate for this diagnostic. Only test fixture RPMs in this container.
 set +e
-printf y | timeout 50s python3 /pty.py 'isec-ci-zypper.noarch=1:1.10-1' >/tmp/frame
+printf y | timeout 50s python3 -I /pty.py 'isec-ci-zypper.noarch=1:1.10-1' >/tmp/frame
 rc=$?
 set -e
 echo "Transport status: $rc"
