@@ -63,7 +63,7 @@ def main():
             cli.configure(args)
             if not isinstance(cli.command, dnf.cli.commands.upgrade.UpgradeCommand):
                 raise RuntimeError('DNF4 upgrade command was redirected')
-            if base.conf.installroot != '/' or base.conf.downloadonly or base.conf.tsflags:
+            if base.conf.installroot != '/' or base.conf.downloadonly or set(base.conf.tsflags) - {'nodocs'}:
                 raise RuntimeError('Unsupported local DNF4 transaction configuration')
             for repo in base.repos.iter_enabled():
                 repo.gpgcheck = True
