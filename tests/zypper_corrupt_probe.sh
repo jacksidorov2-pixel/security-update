@@ -64,5 +64,6 @@ rc=$?
 set -e
 echo "Transport status: $rc"
 rpm -q --qf '%{VERSION}\n' isec-ci-zypper
-test "$rc" -ne 0
+test "$rc" -eq 1
+test "$(wc -c </tmp/frame)" -gt 4
 test "$(rpm -q --qf '%{VERSION}' isec-ci-zypper)" = 1.9
