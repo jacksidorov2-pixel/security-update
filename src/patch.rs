@@ -177,11 +177,16 @@ pub fn source_verified(i:&Inventory,source:PatchSource)->bool{
     i.platform==Platform::Linux && i.sources.iter().any(|s|s.source==source.as_str()&&s.state=="ok")
         && !i.sources.iter().any(|s|s.source=="inventory_limit")
 }
+fn zypper_native(i:&Inventory)->bool{
+    crate::inventory::zypper_distro(i.distro_id.as_deref())&&i.native_rpm
+        &&crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,7,12))
+        &&i.sources.iter().any(|s|s.source=="zypper_native"&&s.state=="ok")
+}
 fn distro_allowed(i:&Inventory,source:PatchSource)->bool{
     let id=i.distro_id.as_deref();
     match source{
         PatchSource::Apt|PatchSource::Snap=>id==Some("ubuntu")||(modern(i)&&apt_distro(id)),
-        PatchSource::Rpm=>modern(i)&&rpm_distro(id),
+        PatchSource::Rpm=>modern(i)&&(rpm_distro(id)||zypper_native(i)),
         PatchSource::FlatpakSystem|PatchSource::FlatpakUser=>crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,7,2))
     }
 }
@@ -230,7 +235,7 @@ pub fn available_plan(i:&Inventory)->Plan{
 pub fn matches_inventory(p: &Plan, i: &Inventory) -> bool {
     if !valid_plan(p){return false}
     let candidates=available_plan(i);let exact:BTreeMap<_,_>=candidates.updates.iter().map(|u|((u.source,u.name.as_str()),u)).collect();
-    p.updates.iter().all(|u|exact.get(&(u.source,u.name.as_str())).is_some_and(|v|v.installed==u.installed&&v.target==u.target) && u.rpm_pin.as_ref().is_none_or(|_|crate::vendor_evidence::pin_matches(i,u)))
+    p.updates.iter().all(|u|exact.get(&(u.source,u.name.as_str())).is_some_and(|v|v.installed==u.installed&&v.target==u.target) && u.rpm_pin.as_ref().is_none_or(|_|!crate::inventory::zypper_distro(i.distro_id.as_deref())&&crate::vendor_evidence::pin_matches(i,u)))
 }
 pub fn results(p:&Plan, i:Option<&Inventory>)->Vec<PackageResult>{
     let installed=i.map(installed_map).unwrap_or_default();

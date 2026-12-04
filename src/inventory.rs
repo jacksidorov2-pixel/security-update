@@ -209,7 +209,13 @@ pub async fn collect_rpm(i:&mut Inventory){
         };
         match run(&p,&["--non-interactive","--no-refresh","--xmlout","list-updates","--type","package"],90).await{
             Ok((0,raw))=>match zypper::parse(&raw,&i.packages){
-                Some(rows)=>{for(n,v)in rows{candidate(i,"rpm",&n,&v)}status(i,"rpm_updates","cached","Zypper cached exact package candidates; read-only, no native installation or dist-upgrade")},
+                Some(rows)=>{
+                    for(n,v)in rows{candidate(i,"rpm",&n,&v)}
+                    i.native_rpm=Path::new("/usr/bin/zypper").is_file()&&Path::new("/usr/bin/python3").is_file();
+                    status(i,"rpm_updates","cached","Zypper cached exact package candidates; no dist-upgrade");
+                    if i.native_rpm{status(i,"zypper_native","ok","Exact interactive Zypper transaction gate; local consent and administrator authorization required")}
+                    else{status(i,"zypper_native","unavailable","System Python 3 or Zypper unavailable")}
+                },
                 None=>status(i,"rpm_updates","unavailable","Zypper XML incomplete, unrecognized or repository warning"),
             },
             _=>status(i,"rpm_updates","unavailable","Zypper cached query failed or timed out"),
