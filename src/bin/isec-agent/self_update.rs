@@ -1,7 +1,10 @@
 use super::*;
 use isec_update_center::release::{self,Assignment,Claim,Manifest};
 
+#[cfg(not(target_os="macos"))]
 const CONFIG:&str="/etc/isec-update/agent-updater.json";
+#[cfg(target_os="macos")]
+const CONFIG:&str="/Library/Application Support/ISEC Update/agent-updater.json";
 const PAYLOAD:&str="/usr/local/bin/isec-agent.payload";
 const SUPERVISOR:&str="/usr/local/bin/isec-agent-supervisor";
 const GOOD:&str="/usr/local/bin/isec-agent.known-good";
@@ -11,7 +14,7 @@ const ENTRYPOINT:&[u8]=include_bytes!("../../../deploy/isec-agent-entrypoint.sh"
 const SUPERVISOR_SCRIPT:&[u8]=include_bytes!("../../../deploy/isec-agent-supervisor.sh");
 
 fn require_root()->Result<(),Error>{
-    if !cfg!(target_os="linux"){return Err("managed agent updater only supports Linux".into())}
+    if !cfg!(any(target_os="linux",target_os="macos")){return Err("managed agent updater only supports Linux and macOS".into())}
     let id=std::process::Command::new("/usr/bin/id").arg("-u").output()?;
     if !id.status.success()||String::from_utf8_lossy(&id.stdout).trim()!="0"{return Err("managed updater must run as a root-owned system service".into())}
     Ok(())
@@ -25,7 +28,7 @@ fn managed_agent(executable:&Path)->Result<Agent,Error>{
     let config=read_config(Path::new(CONFIG))?;
     if config.allow_local_http{return Err("managed updater requires HTTPS".into())}
     if let Some(ca)=&config.ca_certificate{release::trusted_path(Path::new(ca),true)?;}
-    if Path::new(release::TRUST_PATH).exists(){release::pinned_key()?;}
+    if cfg!(target_os="macos")||Path::new(release::TRUST_PATH).exists(){release::pinned_key()?;}
     Agent::new(config)
 }
 pub(super) fn health()->Result<(),Error>{
@@ -38,6 +41,7 @@ pub(super) fn health()->Result<(),Error>{
 // dispatches old ExecStart=... managed-update to a stable watchdog.
 pub(super) fn installed_path()->Option<PathBuf>{
     let p=std::env::current_exe().ok()?;
+    if cfg!(target_os="macos"){return (p==Path::new(release::MAC_AGENT_PATH)).then_some(p)}
     (p==Path::new(release::AGENT_PATH)||p==Path::new(PAYLOAD)).then_some(p)
 }
 fn legacy_unit()->Result<bool,Error>{
@@ -65,6 +69,7 @@ fn protected_optional(path:&Path)->Result<(),Error>{
 /// for manual recovery, but cannot be used as a payload rollback.
 pub(super) fn migrate_legacy()->Result<(),Error>{
     require_root()?;
+    if !cfg!(target_os="linux"){return Err("legacy migration requires Linux".into())}
     let entry=Path::new(release::AGENT_PATH);
     if installed_path().as_deref()!=Some(entry)||!legacy_unit()?{return Err("legacy migration requires old service and installed direct agent".into())}
     managed_agent(entry)?;
@@ -106,13 +111,18 @@ pub(super) async fn managed()->Result<(),Error>{
 /// The ordinary user process notices an atomic replacement, then lets its
 /// existing Restart=on-failure user unit start the new binary. Capture the
 /// actual installed executable at startup; current_exe can later be deleted.
-pub(super) fn replaced(path:&Path)->bool{
+pub(super) fn executable_identity(path:&Path)->Option<(u64,u64)>{
+    #[cfg(unix)]{let m=std::fs::metadata(path).ok()?;Some((m.dev(),m.ino()))}
+    #[cfg(not(unix))]{let _=path;None}
+}
+pub(super) fn replaced(path:&Path,initial:Option<(u64,u64)>)->bool{
     #[cfg(target_os="linux")]{
         let running=std::fs::metadata("/proc/self/exe");
         let installed=std::fs::metadata(path);
+        let _=initial;
         matches!((running,installed),(Ok(a),Ok(b)) if a.dev()!=b.dev()||a.ino()!=b.ino())
     }
-    #[cfg(not(target_os="linux"))]{let _=path;false}
+    #[cfg(not(target_os="linux"))]{matches!((initial,executable_identity(path)),(Some(a),Some(b)) if a!=b)}
 }
 fn write_executable(parent:&Path,path:&Path,bytes:&[u8])->Result<(),Error>{
     #[cfg(unix)]use std::os::unix::fs::PermissionsExt;
@@ -122,17 +132,28 @@ fn write_executable(parent:&Path,path:&Path,bytes:&[u8])->Result<(),Error>{
 }
 /// No execution of the downloaded file during installation. Verification is
 /// mandatory immediately before the atomic replacement; keep a rollback copy.
-fn install_signed(path:&Path,m:&Manifest,pin:&str,bytes:&[u8],current:&str)->Result<(),Error>{
-    if !m.compatible(Platform::Linux,std::env::consts::ARCH,current){return Err("agent release incompatible or downgrade".into())}
+fn install_signed(path:&Path,m:&Manifest,pin:&str,bytes:&[u8],current:&str,platform:Platform)->Result<(),Error>{
+    if !m.compatible(platform,std::env::consts::ARCH,current){return Err("agent release incompatible or downgrade".into())}
     m.verify_binary(pin,bytes)?;
     let parent=path.parent().ok_or("agent parent unavailable")?;
     let old=release::read_bounded(path,release::MAX_BINARY)?;
-    write_executable(parent,&path.with_file_name("isec-agent.previous"),&old)?;
+    let previous=if platform==Platform::Macos{"ru.isec.update.agent.previous"}else{"isec-agent.previous"};
+    let backup=path.with_file_name(previous);
+    write_executable(parent,&backup,&old)?;
     write_executable(parent,path,bytes)?;
-    std::fs::File::open(parent)?.sync_all()?;
+    // APFS may reject directory fsync; the file itself was fsynced before rename.
+    match std::fs::File::open(parent)?.sync_all(){
+        Err(e) if platform==Platform::Macos&&matches!(e.kind(),std::io::ErrorKind::InvalidInput|std::io::ErrorKind::Unsupported)=>{},
+        result=>result?,
+    }
     Ok(())
 }
 fn supervisor_status(path:&Path)->&'static str{
+    if cfg!(target_os="macos"){
+        let plist=Path::new("/Library/LaunchDaemons/ru.isec.update.updater.plist");
+        let script=Path::new("/Library/Application Support/ISEC Update/isec-macos-supervisor.sh");
+        return if path==Path::new(release::MAC_AGENT_PATH)&&release::trusted_path(plist,true).is_ok()&&release::trusted_path(script,true).is_ok(){"configured"}else{"unknown"}
+    }
     if release::trusted_path(Path::new(LEGACY_UNIT),true).is_err(){return "unknown"}
     let Ok(raw)=release::read_bounded(Path::new(LEGACY_UNIT),64*1024)else{return "unknown"};
     let Ok(unit)=std::str::from_utf8(&raw)else{return "unknown"};
@@ -160,6 +181,7 @@ impl Agent{
     /// malformed, unsafe or changed pins require administrator intervention.
     async fn acquire_pin(&self)->Result<String,Error>{
         let path=Path::new(release::TRUST_PATH);
+        if cfg!(target_os="macos"){return release::pinned_key()}
         match std::fs::symlink_metadata(path){
             Ok(_)=>return release::pinned_key(),
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
@@ -189,13 +211,15 @@ impl Agent{
         let Some(a)=pending else{return Ok(())};
         Uuid::parse_str(&a.id)?;
         a.manifest.verify(&pin)?;
-        if !a.manifest.compatible(Platform::Linux,std::env::consts::ARCH,isec_update_center::AGENT_VERSION){return Err("agent release incompatible or downgrade".into())}
+        if !a.manifest.compatible(release::local_platform(),std::env::consts::ARCH,isec_update_center::AGENT_VERSION){return Err("agent release incompatible or downgrade".into())}
         let claim:Claim=self.call(Method::POST,&format!("/releases/{}/claim",a.id),Some(&json!({"sha256":a.manifest.sha256}))).await?;
         if claim.id!=a.id||claim.manifest!=a.manifest||!valid_text(&claim.nonce,128){return Err("invalid agent release lease".into())}
         let attempt:Result<(),Error>=async{
             let bytes=self.download_release(&claim,&pin).await?;
             release::trusted_path(path,true)?;
-            install_signed(path,&claim.manifest,&pin,&bytes,isec_update_center::AGENT_VERSION)
+            let previous=if cfg!(target_os="macos"){"ru.isec.update.agent.previous"}else{"isec-agent.previous"};
+            protected_optional(&path.with_file_name(previous))?;
+            install_signed(path,&claim.manifest,&pin,&bytes,isec_update_center::AGENT_VERSION,release::local_platform())
         }.await;
         let installed=attempt.is_ok();
         let message=match &attempt{Ok(())=>"Signed binary installed; awaiting new managed updater heartbeat".to_owned(),Err(e)=>format!("Agent update failed: {e}")};
@@ -221,11 +245,11 @@ impl Agent{
         bytes.extend_from_slice(format!("{}0.4.9\0",release::IDENTITY_PREFIX).as_bytes());std::fs::write(&payload,&bytes).unwrap();
         let key=d.path().join("key");release::keygen(&key).unwrap();
         let m=release::sign(&key.join("private.pkcs8"),&payload,"0.4.9",std::env::consts::ARCH,&d.path().join("published")).unwrap();
-        assert!(install_signed(&path,&m,&m.public_key,b"tampered","0.4.8").is_err());
+        assert!(install_signed(&path,&m,&m.public_key,b"tampered","0.4.8",Platform::Linux).is_err());
         assert_eq!(std::fs::read(&path).unwrap(),b"old");
-        install_signed(&path,&m,&m.public_key,&bytes,"0.4.8").unwrap();
+        install_signed(&path,&m,&m.public_key,&bytes,"0.4.8",Platform::Linux).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(),bytes);
         assert_eq!(std::fs::read(d.path().join("isec-agent.previous")).unwrap(),b"old");
-        assert!(install_signed(&path,&m,&m.public_key,&bytes,"0.4.9").is_err());
+        assert!(install_signed(&path,&m,&m.public_key,&bytes,"0.4.9",Platform::Linux).is_err());
     }
 }

@@ -131,6 +131,7 @@ fn unprivileged()->Result<(),Error>{if !cfg!(any(target_os="linux",target_os="ma
     if cfg!(target_os="macos"){let parent=p.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or(Path::new("."));agent.mac_lock=Some(parent.join("inventory.lock"));}
     match command.as_str(){"once"=>{if agent.approved().await?{agent.send_inventory().await?;agent.poll().await?}else{println!("Ожидает одобрения в портале.")}},"pending"=>println!("{}",serde_json::to_string_pretty(&agent.patch_pending().await?)?),"update"=>agent.local_patch(true,&p).await?,"refresh"=>agent.refresh_indexes().await?,"run"=>{
         let installed=self_update::installed_path();
+        let identity=installed.as_deref().and_then(self_update::executable_identity);
         let worker=agent.clone();
         // Inventory/scan requests can take minutes on slow connections. They
         // must never delay receipt or presentation of an approved patch plan.
@@ -147,7 +148,7 @@ fn unprivileged()->Result<(),Error>{if !cfg!(any(target_os="linux",target_os="ma
             }
         });
         loop{
-            if installed.as_deref().is_some_and(self_update::replaced){println!("Agent binary replaced; restarting user service");std::process::exit(75)}
+            if installed.as_deref().is_some_and(|p|self_update::replaced(p,identity)){println!("Agent binary replaced; restarting user service");std::process::exit(75)}
             match agent.approved().await{
                 Ok(true)=>{if let Err(e)=agent.local_patch(false,&p).await{eprintln!("Native patch interaction failed: {e}")}},
                 Ok(false)=>println!("Ожидает одобрения в портале."),Err(e)=>eprintln!("Connection failed: {e}")

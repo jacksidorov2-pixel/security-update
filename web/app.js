@@ -131,7 +131,7 @@ function drawAgentReleases(c,d,inv){
     c.append(row('Системный модуль обновления',worker.online?'На связи · '+time(worker.last_seen):'Последняя связь: '+time(worker.last_seen),worker.version));
     c.append(row('Supervisor','Состояние конфигурации по сообщению системного модуля',supervisorLabel(worker.supervisor)));
     c.append(row('Доверенный ключ подписи','Отпечаток публичного ключа',worker.public_key.slice(0,16)+'…'));
-  }else c.append(el('p','warning','Требуется агент 0.4.3 и системный модуль. Публичный ключ будет получен по HTTPS автоматически.'));
+  }else c.append(el('p','warning','Требуется системный модуль: Linux — управляемая установка, macOS — универсальный установщик 0.8.1+. Ключ закрепляется по HTTPS при установке.'));
   if(cat&&!cat.bootstrap_ready)c.append(el('p','warning','Публичный ключ подписи ещё не опубликован на сервере. Новые устройства не смогут закрепить его автоматически.'));
   if(cat?.status==='published'){
     const m=cat.manifest;
@@ -321,7 +321,7 @@ $('update-prev').addEventListener('click',()=>{updateOffset=Math.max(0,updateOff
 $('update-next').addEventListener('click',()=>{updateOffset+=100;void refreshUpdateCatalog()});
 $('approve-update-fleet').addEventListener('click',()=>bulkApprove('/updates/approve-all','Одобрить все доступные поддерживаемые обновления на всех станциях?'));
 $('approve-update-os').addEventListener('click',()=>{const os=$('update-os').value;if(os)void bulkApprove('/updates/approve-os','Одобрить все доступные обновления для '+osLabel(os)+'?',{os})});
-const agentReasonLabels={device_not_approved_linux:'Отозвано / не одобрено / не Linux',updater_missing:'Нет системного модуля',heartbeat_stale:'Связь с модулем устарела',already_current:'Уже актуальная версия',incompatible:'Несовместимая архитектура, версия или ключ',release_active:'Есть активное / неподтверждённое назначение',patch_active:'Сначала завершите задание обновления ПО',not_published:'Релиз не опубликован'};
+const agentReasonLabels={device_not_approved_linux:'Отозвано / не одобрено / неподдерживаемая ОС',updater_missing:'Нет системного модуля',heartbeat_stale:'Связь с модулем устарела',already_current:'Уже актуальная версия',incompatible:'Несовместимая архитектура, версия или ключ',release_active:'Есть активное / неподтверждённое назначение',patch_active:'Сначала завершите задание обновления ПО',not_published:'Релиз не опубликован'};
 function supervisorLabel(v){return ({configured:'Настроен',legacy:'Старая схема',unknown:'Не определён'})[v]||'Нет данных (старый агент)'}
 let agentFleet=null,agentSelection=new Set(),agentRequest=null,agentBusy=false;
 function stopAgents(){agentRequest?.abort();agentRequest=null}
@@ -334,9 +334,19 @@ function filteredAgents(){
     return !f||(f==='eligible'?d.eligible:f==='active'?active:f==='attention'?(!d.revoked&&d.approval==='approved'&&(!w?.online||w?.supervisor!=='configured'||['failed','manual_review','expired'].includes(d.latest_release?.status)||d.reboot_required)):f==='online'?w?.online:f==='current'?d.reason==='already_current':true);
   })
 }
+function fleetManifests(a){return a?.manifests|| (a?.manifest?[a.manifest]:[])}
+function fleetTarget(a,d){return d.target_manifest||(!a?.manifests?a?.manifest:null)}
+function fleetSignature(a){return fleetManifests(a).map(m=>m.sha256).sort().join(',')}
+function selectedTargets(a,ids){
+  const wanted=new Set(ids), groups=new Map();
+  for(const d of a?.devices||[]){const m=fleetTarget(a,d);if(!wanted.has(d.id)||!d.eligible||!m)continue;
+    if(!groups.has(m.sha256))groups.set(m.sha256,{manifest:m,ids:[]});
+    groups.get(m.sha256).ids.push(d.id);
+  }return [...groups.values()];
+}
 function updateAgentSelection(){
   $('agents-selected').textContent='Выбрано: '+agentSelection.size+'. Для пилота выберите небольшую группу, проверьте результат, затем остальные.';
-  $('agents-approve').disabled=!agentSelection.size||!agentFleet?.manifest||agentBusy;
+  $('agents-approve').disabled=!agentSelection.size||!fleetManifests(agentFleet).length||agentBusy;
   $('agents-clear').disabled=!agentSelection.size;$('agents-select').disabled=!filteredAgents().some(d=>d.eligible);
 }
 function openAgentDevice(d,section){
@@ -348,7 +358,7 @@ function renderAgents(){
   const filtered=filteredAgents(),rows=$('agents-rows');rows.replaceChildren();
   $('agents-count').textContent='Станций: '+a.devices.length+' · доступно к обновлению: '+valid.size+' · системных модулей на связи: '+a.devices.filter(d=>d.managed_updater?.online).length+' · показано: '+filtered.length;
   const info=$('agent-release-info');info.replaceChildren();
-  if(a.manifest){const m=a.manifest;info.append(add(el('div','card-head'),el('h3','','Подписанный релиз '+m.version),pill(m.platform+' · '+m.arch,'ok')),el('p','muted','SHA-256: '+m.sha256));}
+  if(fleetManifests(a).length){for(const m of fleetManifests(a))info.append(add(el('div','card-head'),el('h3','','Подписанный релиз '+m.version),pill(m.platform+' · '+m.arch,'ok')),el('p','muted','SHA-256: '+m.sha256));}
   else info.append(el('p','warning','Подписанный релиз агента не опубликован.'));
   if(!a.bootstrap_ready)info.append(el('p','warning','Публичный ключ для первоначального доверия не опубликован.'));
   for(const d of filtered){
@@ -362,6 +372,7 @@ function renderAgents(){
     if(r){history.append(pill(r.status==='succeeded'?'Подтверждён':labels[r.status]||r.status,r.status==='succeeded'?'ok':r.status==='failed'?'bad':'warning'),el('small','device-sub',r.version+' · '+time(r.updated_at)),el('small','device-sub',r.message||''));if(['queued','manual_review','installed_pending_restart'].includes(r.status))history.append(button('Закрыть',async()=>{if(confirm('Закрыть назначение '+d.label+'? Это не откатывает бинарник. Убедитесь, что установка не выполняется.'))try{await api('/devices/'+d.id+'/releases/'+r.id+'/cancel','POST');await refreshAgents()}catch(err){error(err)}}));}
     else history.append(el('small','muted','Назначений нет'));
     const diag=add(el('td'),pill(d.eligible?'Можно обновить':agentReasonLabels[d.reason]||'Недоступно',d.eligible?'ok':'warning'));
+    const target=fleetTarget(a,d);if(target)diag.append(el('small','device-sub','Цель: '+target.version+' · '+target.platform+' / '+target.arch));
     if(w&&d.agent_version&&w.version!==d.agent_version)diag.append(el('small','warning','Версии различаются; проверьте следующий снимок'));
     if(d.reboot_required===true)diag.append(el('small','warning','Требуется перезагрузка'));
     if(e){diag.append(el('small','device-sub','Последняя ошибка (история) · '+time(e.updated_at)),el('small','device-sub',e.message||labels[e.status]),button('Детали',()=>openAgentDevice(d,e.kind==='agent'?'agent':'jobs')))}
@@ -373,7 +384,7 @@ async function refreshAgents(background=false){
   if(!token||mainSection!=='agents'||(background&&agentRequest))return;
   agentRequest?.abort();const req=new AbortController();agentRequest=req;const e=epoch;
   try{const a=await api('/agents','GET',undefined,req.signal);if(req!==agentRequest||e!==epoch)return;
-    if(agentFleet?.manifest?.sha256!==a.manifest?.sha256)agentSelection.clear();agentFleet=a;renderAgents();
+    if(fleetSignature(agentFleet)!==fleetSignature(a))agentSelection.clear();agentFleet=a;renderAgents();
   }catch(err){if(err.name!=='AbortError'&&e===epoch){$('agents-count').textContent=err.message;error(err)}}finally{if(agentRequest===req)agentRequest=null}
 }
 async function assignAgents(ids,m,prompt){
@@ -391,7 +402,26 @@ $('refresh-agents').addEventListener('click',()=>refreshAgents());
 for(const id of ['agents-search','agents-filter'])$(id).addEventListener('input',renderAgents);
 $('agents-select').addEventListener('click',()=>{for(const d of filteredAgents())if(d.eligible)agentSelection.add(d.id);renderAgents()});
 $('agents-clear').addEventListener('click',()=>{agentSelection.clear();renderAgents()});
-$('agents-approve').addEventListener('click',()=>assignAgents([...agentSelection],agentFleet?.manifest,'Назначить обновление выбранным агентам?'));
+async function assignSelectedTargets(){
+  if(agentBusy)return;
+  const groups=selectedTargets(agentFleet,[...agentSelection]);if(!groups.length)return;
+  const description=groups.map(g=>g.manifest.platform+' / '+g.manifest.arch+' → '+g.manifest.version+': '+g.ids.length).join('\n');
+  if(!confirm('Назначить подписанные обновления выбранным агентам?\n'+description+'\nБез действий сотрудника; только сам агент.'))return;
+  agentBusy=true;const e=epoch;updateAgentSelection();const root=$('bulk-result');root.replaceChildren();
+  try{
+    for(const g of groups){
+      if(e!==epoch)return;
+      try{
+        const a=await api('/agents/releases','POST',{sha256:g.manifest.sha256,device_ids:g.ids});if(e!==epoch)return;
+        for(const id of g.ids)agentSelection.delete(id);
+        root.append(el('p','muted',g.manifest.platform+' / '+g.manifest.arch+' · '+a.version+' · назначено: '+a.created+' · пропущено: '+a.skipped));
+        for(const d of a.devices)root.append(row(d.label,agentReasonLabels[d.result.reason]||'',d.result.status==='queued'?'Назначено':'Пропущено'));
+      }catch(err){if(e!==epoch)return;root.append(el('p','warning',g.manifest.platform+' / '+g.manifest.arch+': '+err.message));}
+    }
+    $('bulk-dialog').showModal();await refresh();await refreshAgents();
+  }finally{agentBusy=false;updateAgentSelection()}
+}
+$('agents-approve').addEventListener('click',assignSelectedTargets);
 const policyLevels=['critical','high','medium','low'];
 const policyLabels={ok:'Оценено',pending:'Ожидает проверки',indexing:'Индексация',no_inventory:'Нет снимка',old_inventory:'Устаревший снимок',stale:'Устаревшая база',feed_unavailable:'База недоступна',incomplete_inventory:'Неполная инвентаризация',release_not_covered:'ОС не покрыта',unsupported:'Не поддерживается',disabled:'Предварительная оценка',no_candidates:'Нет новых подходящих исправлений',assigned:'Назначено',blocked:'Задание заблокировано',unassessed:'Не оценено',changed:'Данные изменились'};
 let policyCatalog=null,policySelected=null,policyDraft=null,policyMembers=new Set(),policyRequest=null,policySlaRequest=null,policyOffset=0,policyBusy=false;

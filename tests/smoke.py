@@ -341,6 +341,7 @@ with tempfile.TemporaryDirectory() as work:
             assert result.returncode!=0 and not wrong_dir.exists(),result.stderr
 
         subprocess.run(['target/debug/isec-server','sign-agent-release',str(kdir/'private.pkcs8'),str(payload),CURRENT_VERSION,'x86_64',str(release_dir)],check=True,timeout=10,stdout=subprocess.DEVNULL)
+        (release_dir/'agent-release.pub').write_bytes((kdir/'agent-release.pub').read_bytes())
         m=json.loads((release_dir/'current.json').read_text())
         rp=ap+'/'+id+'/releases'
         call(rp,ADMIN,{'sha256':m['sha256']},status=409)
@@ -374,7 +375,7 @@ with tempfile.TemporaryDirectory() as work:
         assert drows[id]['eligible'] and drows[id]['managed_updater']['supervisor'] is None
         assert drows[canary_id]['managed_updater']['supervisor']=='configured'
         assert drows[skip['device_id']]['reason']=='updater_missing'
-        assert drows[b['device_id']]['reason']=='device_not_approved_linux'
+        assert drows[b['device_id']]['reason']=='not_published'
         assert drows[id]['agent_version']=='0.4.1' and drows[id]['managed_updater']['version']=='0.4.8'
         assert 'packages' not in drows[id] and 'token' not in drows[id]
         bulk=call(bulk_path,ADMIN,{'sha256':m['sha256'],'device_ids':[id,id,canary_id,skip['device_id'],b['device_id']]})
