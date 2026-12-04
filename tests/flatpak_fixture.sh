@@ -18,7 +18,7 @@ OTHER=org.isec.CIOther
 repo="$FIXTURE/repo"
 runtime(){
     local branch=$1
-    mkdir -p "$FIXTURE/runtime/usr"
+    mkdir -p "$FIXTURE/runtime/usr" "$FIXTURE/runtime/files"
     printf 'runtime %s\n' "$branch" > "$FIXTURE/runtime/usr/version"
     printf '[Runtime]\nname=%s\nruntime=%s/%s/%s\nsdk=%s/%s/%s\n' "$RUNTIME" "$RUNTIME" "$ARCH" "$branch" "$RUNTIME" "$ARCH" "$branch" > "$FIXTURE/runtime/metadata"
     flatpak build-export --runtime --arch="$ARCH" --gpg-sign="$KEY" --gpg-homedir="$GNUPGHOME" "$repo" "$FIXTURE/runtime" "$branch"
@@ -37,7 +37,7 @@ app "$OTHER" 1 one
 flatpak build-update-repo --gpg-sign="$KEY" --gpg-homedir="$GNUPGHOME" "$repo"
 chmod -R a+rX "$repo"
 useradd -m isec-employee
-user(){ runuser -u isec-employee -- "$@"; }
+user(){ runuser -u isec-employee -- env -u GNUPGHOME "$@"; }
 # Keep separate scope installations even for identical refs.
 flatpak remote-add --system --gpg-import="$FIXTURE/key.gpg" ci "file://$repo"
 user flatpak remote-add --user --gpg-import="$FIXTURE/key.gpg" ci "file://$repo"

@@ -142,22 +142,21 @@ async fn apply_snap(u:&Update)->Result<(),Error>{
 const INSTALLED_AGENT:&str="/usr/local/bin/isec-agent";
 async fn install(original:&Plan,plan:&Plan,ui:&LocalUi)->Result<(i32,String),Error>{
     // Execute system and user transactions in their correct security contexts.
-    // Preserve a partial result by collecting inventory after *all* scopes.
+    // Preserve a partial result by collecting inventory after the attempt.
     let system=Plan{updates:plan.updates.iter().filter(|u|!u.source.is_flatpak()||u.source==PatchSource::FlatpakSystem).cloned().collect()};
     let system_original=Plan{updates:original.updates.iter().filter(|u|u.source!=PatchSource::FlatpakUser).cloned().collect()};
     let user=patch::only_source(plan,PatchSource::FlatpakUser);
-    let mut code=0;let mut reasons=Vec::new();
     if !system.updates.is_empty(){
-        match install_elevated(&system_original,&system,ui).await{
-            Ok((c,r))=>{code=c;if c!=0{reasons.push(r)}},
-            Err(e)=>{code=1;reasons.push(e.to_string())}
-        }
+        let (code,reason)=install_elevated(&system_original,&system,ui).await?;
+        // A cancelled authentication or failed system transaction terminates
+        // this attempt rather than silently proceeding with another scope.
+        if code!=0||user.updates.is_empty(){return Ok((code,reason))}
     }
     if !user.updates.is_empty(){
         let user_original=patch::only_source(original,PatchSource::FlatpakUser);
-        if let Err(e)=super::flatpak_native::apply(&user_original,&user).await{code=1;reasons.push(e.to_string())}
+        if let Err(e)=super::flatpak_native::apply(&user_original,&user).await{return Ok((1,e.to_string()))}
     }
-    Ok((code,reasons.join("; ")))
+    Ok((0,String::new()))
 }
 async fn install_elevated(original:&Plan,plan:&Plan,ui:&LocalUi)->Result<(i32,String),Error>{
     let binary=match ui{LocalUi::Terminal=>"/usr/bin/sudo",LocalUi::Desktop(_)=>"/usr/bin/pkexec"};
