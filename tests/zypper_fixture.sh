@@ -151,7 +151,7 @@ if /isec-agent apply-native-apt --stdin-resolved-plan </tmp/isec-consented.json;
   echo 'Unexpected success with modified signed RPM'; exit 1
 fi
 mv /tmp/isec-good-package.rpm "$RPM_FILE"
-zypper --non-interactive clean --packages
+zypper --non-interactive clean isec-ci-local
 rpm -qa --qf '%{NAME}.%{ARCH}|%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' | sort >/tmp/isec-rpm-corrupt
 cmp /tmp/isec-rpm-before /tmp/isec-rpm-corrupt
 # Confirm the same native process, install precisely the three consented
