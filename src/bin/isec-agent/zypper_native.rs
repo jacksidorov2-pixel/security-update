@@ -264,8 +264,18 @@ fn global_gpg_policy(raw:&str)->bool{
     })
 }
 async fn verify_repos()->Result<BTreeSet<String>,Error>{
-    let conf=std::fs::read_to_string("/etc/zypp/zypp.conf")?;
-    if conf.len()>1024*1024||!global_gpg_policy(&conf){return Err("Zypper signature policy is relaxed; installation blocked".into())}
+    // Newer openSUSE splits vendor defaults (/usr/etc) and local
+    // administrator overrides (/etc). Check both, never assume that a
+    // missing legacy pathname means GPG checking is disabled.
+    let mut found=false;
+    for path in ["/usr/etc/zypp/zypp.conf","/etc/zypp/zypp.conf"]{
+        match std::fs::read_to_string(path){
+            Ok(conf)=>{found=true;if conf.len()>1024*1024||!global_gpg_policy(&conf){return Err("Zypper signature policy is relaxed; installation blocked".into())}},
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(format!("Cannot check Zypper signature configuration {path}: {e}").into())
+        }
+    }
+    if !found{return Err("Zypper signature configuration not found".into())}
     let out=tokio::time::timeout(Duration::from_secs(30),zypper_command().args(["--non-interactive","--no-refresh","--xmlout","repos"]).output()).await??;
     if !out.status.success()||!out.stderr.iter().all(|b|b.is_ascii_whitespace()){return Err("Zypper repository trust could not be verified".into())}
     trusted_repos(std::str::from_utf8(&out.stdout)?).ok_or_else(||"Zypper enabled repository signature policy could not be verified".into())
