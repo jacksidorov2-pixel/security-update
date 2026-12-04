@@ -78,6 +78,20 @@ with tempfile.TemporaryDirectory() as work:
         request_dependency_extension(reg,agent,dev,modern_inv,200)
         for label,inv in [('Old agent',dict(rpm,agent_version='0.6.0')),('DNF4 API unavailable',dict(rpm,native_rpm=False)),('Unknown distro',dict(rpm,distro_id='other'))]:
             _,_,d=device(label,inv);assert call(d+'/view/updates')['eligible_updates']==[];call(d+'/patches/all',body={},status=409)
+        # SUSE catalogue is visible, but neither a genuine read-only report
+        # nor a forged native_rpm flag can enable DNF execution on SUSE.
+        for distro in ('opensuse-leap','opensuse-tumbleweed','sles'):
+            suse=dict(rpm,hostname=distro,distro_id=distro,agent_version='0.7.9',native_rpm=False,
+                packages=[{'source':'rpm','name':'demo.noarch','version':'1:1.9-1'}],
+                available=[{'source':'rpm','name':'demo.noarch','target':'1:1.10-1'}],
+                sources=[{'source':'rpm','state':'ok','detail':'fixture'},{'source':'rpm_updates','state':'cached','detail':'Zypper read-only'}])
+            for flag in (False,True):
+                _,_,d=device(distro+str(flag),dict(suse,native_rpm=flag))
+                view=call(d+'/view/updates')
+                assert view['eligible_updates']==[],view
+                assert view['inventory']['available']==suse['available'],view
+                call(d+'/patches/all',body={},status=409)
+                call(d+'/patches',body={'updates':[{'source':'rpm','name':'demo.noarch','installed':'1:1.9-1','target':'1:1.10-1'}]},status=409)
         deb=dict(rpm,hostname='Debian',os_version='Debian 13',distro_id='debian',distro_version='13',native_rpm=False,native_apt=True,
             packages=[{'source':'apt','name':'git:amd64','version':'1.0','source_package':'git','source_version':'1.0'}],available=[{'source':'apt','name':'git:amd64','target':'2.0'}],
             sources=[{'source':'apt','state':'ok','detail':'fixture'},{'source':'apt_updates','state':'cached','detail':'fixture'}])
