@@ -90,6 +90,13 @@ with tempfile.TemporaryDirectory() as work:
         assert call(wrong+'/view/vulnerabilities')['assessment']['central_status']=='feed_unavailable'
         _,_,rocky=device('Rocky stale',dict(current,distro_id='rocky',distro_version='9.6',packages=[dict(current['packages'][0],version='1:1-1.el9')],rpm_advisories=[]))
         found=call(rocky+'/view/vulnerabilities')['assessment'];assert found['status']=='stale' and found['cve_count']==1,found
+        for _ in range(80):
+            rows=call(ap+'/vulnerabilities')['items']
+            review=next((x for x in rows if x['cve']=='CVE-2026-2000'),None)
+            if review and review['review_devices']==1:break
+            time.sleep(.25)
+        else:raise AssertionError(rows)
+        assert call(ap+'/vulnerabilities/CVE-2026-2000')['review_devices']==1
         assert call(ap+'/vulnerabilities/CVE-2026-2000/approve',body={})['created']==0
         m=next(x for x in call(ap+'/sources')['items'] if x['id']=='rpm')
         assert m['interval_hours']==24 and len(m['metadata']['scopes'])==2

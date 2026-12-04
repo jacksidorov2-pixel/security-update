@@ -273,7 +273,16 @@ async fn macos(i:&mut Inventory){
 }
 pub async fn identity()->Inventory{
     let platform=if cfg!(target_os="macos"){Platform::Macos}else{Platform::Linux};
-    let hostname=if let Some(p)=find(&["/bin/hostname","/usr/bin/hostname"]){run(&p,&[],5).await.ok().map(|(_,s)|s.trim().to_owned()).filter(|s|valid_text(s,253)).unwrap_or_else(||"unknown".into())}else{"unknown".into()};
+    // Prefer the actual displayed ComputerName on macOS, where the network
+    // hostname can differ. Ignore failed command output, and fall back.
+    let mut hostname=None;
+    if platform==Platform::Macos{
+        hostname=run("/usr/sbin/scutil",&["--get","ComputerName"],5).await.ok().filter(|(rc,_)|*rc==0).map(|(_,s)|s.trim().to_owned()).filter(|s|valid_text(s,253));
+    }
+    if hostname.is_none(){if let Some(p)=find(&["/bin/hostname","/usr/bin/hostname"]){
+        hostname=run(&p,&[],5).await.ok().filter(|(rc,_)|*rc==0).map(|(_,s)|s.trim().to_owned()).filter(|s|valid_text(s,253));
+    }}
+    let hostname=hostname.unwrap_or_else(||"unknown".into());
     let os_version=if platform==Platform::Macos{run("/usr/bin/sw_vers",&["-productVersion"],5).await.ok().map(|(_,s)|s.trim().to_string()).filter(|s|!s.is_empty()).unwrap_or_else(||"unknown".into())}else{let t=std::fs::read_to_string("/etc/os-release").unwrap_or_default();let s=os_release(&t,"PRETTY_NAME");if s.is_empty(){"Linux".into()}else{s}};
     let release=std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let distro_id=(platform==Platform::Linux).then(||os_release(&release,"ID")).filter(|v|!v.is_empty());
