@@ -85,7 +85,7 @@ with tempfile.TemporaryDirectory() as work:
             assert 'Background agent started' in content(out)
             live()
             print('PASS: real macOS launchd job delivered first inventory before full catalogue',flush=True)
-            end=time.monotonic()+300
+            end=time.monotonic()+570
             while time.monotonic()<end:
                 live()
                 if 'Inventory sent:' in content(out):

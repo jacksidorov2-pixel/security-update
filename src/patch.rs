@@ -13,11 +13,12 @@ pub const MAX_INVENTORY_AGE: i64 = 86400;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all="lowercase")]
-pub enum PatchSource { #[default] Apt, Snap, Rpm, #[serde(rename="flatpak_system")] FlatpakSystem, #[serde(rename="flatpak_user")] FlatpakUser, Apple }
+pub enum PatchSource { #[default] Apt, Snap, Rpm, #[serde(rename="flatpak_system")] FlatpakSystem, #[serde(rename="flatpak_user")] FlatpakUser, Apple, #[serde(rename="homebrew_formula")] HomebrewFormula }
 impl PatchSource {
-    pub fn as_str(self)->&'static str{match self{Self::Apt=>"apt",Self::Snap=>"snap",Self::Rpm=>"rpm",Self::FlatpakSystem=>"flatpak_system",Self::FlatpakUser=>"flatpak_user",Self::Apple=>"apple"}}
-    pub fn from_name(name:&str)->Option<Self>{match name{"apt"=>Some(Self::Apt),"snap"=>Some(Self::Snap),"rpm"=>Some(Self::Rpm),"flatpak_system"=>Some(Self::FlatpakSystem),"flatpak_user"=>Some(Self::FlatpakUser),"apple"=>Some(Self::Apple),_=>None}}
+    pub fn as_str(self)->&'static str{match self{Self::Apt=>"apt",Self::Snap=>"snap",Self::Rpm=>"rpm",Self::FlatpakSystem=>"flatpak_system",Self::FlatpakUser=>"flatpak_user",Self::Apple=>"apple",Self::HomebrewFormula=>"homebrew_formula"}}
+    pub fn from_name(name:&str)->Option<Self>{match name{"apt"=>Some(Self::Apt),"snap"=>Some(Self::Snap),"rpm"=>Some(Self::Rpm),"flatpak_system"=>Some(Self::FlatpakSystem),"flatpak_user"=>Some(Self::FlatpakUser),"apple"=>Some(Self::Apple),"homebrew_formula"=>Some(Self::HomebrewFormula),_=>None}}
     pub fn is_flatpak(self)->bool{matches!(self,Self::FlatpakSystem|Self::FlatpakUser)}
+    pub fn is_macos(self)->bool{matches!(self,Self::Apple|Self::HomebrewFormula)}
     fn is_apt(&self)->bool{*self==Self::Apt}
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -158,7 +159,7 @@ pub fn flatpak_name(s:&str)->bool{
 }
 fn runtime_name(s:&str)->bool{s.split_once(':').is_some_and(|(_,r)|r.starts_with("runtime/"))}
 fn can_add_dependency(u:&Update)->bool{matches!(u.source,PatchSource::Apt|PatchSource::Rpm)||(u.source.is_flatpak()&&runtime_name(&u.name))}
-fn source_version(s:PatchSource,name:&str,v:&str)->bool{match s{PatchSource::Apt=>version(v),PatchSource::Snap=>snap_revision(v).is_some(),PatchSource::Rpm=>rpm_evr(v),PatchSource::FlatpakSystem|PatchSource::FlatpakUser=>flatpak_commit(v),PatchSource::Apple=>crate::inventory::apple::installed_valid(name,v)}}
+fn source_version(s:PatchSource,name:&str,v:&str)->bool{match s{PatchSource::Apt=>version(v),PatchSource::Snap=>snap_revision(v).is_some(),PatchSource::Rpm=>rpm_evr(v),PatchSource::FlatpakSystem|PatchSource::FlatpakUser=>flatpak_commit(v),PatchSource::Apple=>crate::inventory::apple::installed_valid(name,v),PatchSource::HomebrewFormula=>crate::inventory::homebrew::approved_name(name)&&crate::inventory::homebrew::version(v)}}
 pub fn valid_update(u:&Update)->bool{
     u.installed!=u.target && u.rpm_pin.as_ref().is_none_or(|pin|u.source==PatchSource::Rpm&&!u.installed.is_empty()&&crate::vendor_evidence::valid_pin(pin)) && match u.source{
         PatchSource::Apt=>package_name(&u.name)&&(u.installed.is_empty()||matches!(debian_cmp(&u.target,&u.installed),Some(Ordering::Greater)))&&version(&u.target),
@@ -166,17 +167,18 @@ pub fn valid_update(u:&Update)->bool{
             &&snap_revision(&u.installed)!=snap_revision(&u.target),
         PatchSource::Rpm=>rpm_upgrade_name(&u.name)&&rpm_evr(&u.target)&&(u.installed.is_empty()||rpm_cmp(&u.target,&u.installed)==Some(Ordering::Greater)),
         PatchSource::FlatpakSystem|PatchSource::FlatpakUser=>flatpak_name(&u.name)&&flatpak_commit(&u.target)&&(flatpak_commit(&u.installed)||(u.installed.is_empty()&&runtime_name(&u.name))),
-        PatchSource::Apple=>crate::inventory::apple::upgrade(&u.name,&u.installed,&u.target)
+        PatchSource::Apple=>crate::inventory::apple::upgrade(&u.name,&u.installed,&u.target),
+        PatchSource::HomebrewFormula=>crate::inventory::homebrew::approved_name(&u.name)&&crate::inventory::homebrew::version(&u.installed)&&crate::inventory::homebrew::version(&u.target)
     }
 }
 pub fn valid_plan(p: &Plan) -> bool {
     let mut names=BTreeSet::new();
     !p.updates.is_empty() && p.updates.len()<=MAX_PLAN
-        && (!p.updates.iter().any(|u|u.source==PatchSource::Apple)||p.updates.iter().all(|u|u.source==PatchSource::Apple)) && p.updates.iter().all(|u|valid_update(u)&&names.insert((u.source,if u.source.is_flatpak(){u.name.split_once(':').unwrap().1}else{u.name.as_str()})))
+        && (!p.updates.iter().any(|u|u.source.is_macos())||p.updates.iter().all(|u|u.source.is_macos())) && p.updates.iter().all(|u|valid_update(u)&&names.insert((u.source,if u.source.is_flatpak(){u.name.split_once(':').unwrap().1}else{u.name.as_str()})))
         && p.updates.iter().filter(|u|matches!(u.source,PatchSource::Apt|PatchSource::Rpm)).map(|u|u.name.len()+u.target.len()+16).sum::<usize>()<=MAX_APT_ARG_BYTES
 }
 pub fn source_verified(i:&Inventory,source:PatchSource)->bool{
-    i.platform==(if source==PatchSource::Apple{Platform::Macos}else{Platform::Linux}) && i.sources.iter().any(|s|s.source==source.as_str()&&s.state=="ok")
+    i.platform==(if source.is_macos(){Platform::Macos}else{Platform::Linux}) && i.sources.iter().any(|s|s.source==source.as_str()&&s.state=="ok")
         && !i.sources.iter().any(|s|s.source=="inventory_limit")
 }
 fn zypper_native(i:&Inventory)->bool{
@@ -190,7 +192,8 @@ fn distro_allowed(i:&Inventory,source:PatchSource)->bool{
         PatchSource::Apt|PatchSource::Snap=>id==Some("ubuntu")||(modern(i)&&apt_distro(id)),
         PatchSource::Rpm=>modern(i)&&(rpm_distro(id)||zypper_native(i)),
         PatchSource::FlatpakSystem|PatchSource::FlatpakUser=>crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,7,2)),
-        PatchSource::Apple=>i.platform==Platform::Macos&&crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,8,0))
+        PatchSource::Apple=>i.platform==Platform::Macos&&crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,8,0)),
+        PatchSource::HomebrewFormula=>i.platform==Platform::Macos&&crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,8,5))
     }
 }
 pub fn supported_source(i:&Inventory,source:PatchSource)->bool{
@@ -199,7 +202,8 @@ pub fn supported_source(i:&Inventory,source:PatchSource)->bool{
         PatchSource::Snap=>i.native_snap&&i.sources.iter().any(|s|s.source=="snap_updates"&&s.state=="ok"),
         PatchSource::Rpm=>i.native_rpm&&i.sources.iter().any(|s|s.source=="rpm_updates"&&matches!(s.state.as_str(),"cached"|"ok")),
         PatchSource::FlatpakSystem|PatchSource::FlatpakUser=>i.sources.iter().any(|s|s.source==format!("{}_updates",source.as_str())&&s.state=="ok"),
-        PatchSource::Apple=>["apple_updates","apple_native"].iter().all(|name|i.sources.iter().any(|s|s.source==*name&&s.state=="ok"))
+        PatchSource::Apple=>["apple_updates","apple_native"].iter().all(|name|i.sources.iter().any(|s|s.source==*name&&s.state=="ok")),
+        PatchSource::HomebrewFormula=>["homebrew_formula_updates","homebrew_native"].iter().all(|name|i.sources.iter().any(|s|s.source==*name&&s.state=="ok"))
     }
 }
 // Debian version ordering: epoch, upstream, revision; tilde precedes every
@@ -228,8 +232,8 @@ fn installed_map(i:&Inventory)->BTreeMap<(&str,&str),Option<&str>>{
 }
 pub fn available_plan(i:&Inventory)->Plan{
     let installed=installed_map(i);let mut offered=BTreeMap::<(PatchSource,&str),Option<&str>>::new();
-    let supported:BTreeSet<_>=[PatchSource::Apt,PatchSource::Snap,PatchSource::Rpm,PatchSource::FlatpakSystem,PatchSource::FlatpakUser,PatchSource::Apple].into_iter().filter(|s|supported_source(i,*s)).collect();
-    for p in &i.available{let Some(source)=PatchSource::from_name(&p.source).filter(|s|supported.contains(s))else{continue};let target=p.target.as_str();offered.entry((source,&p.name)).and_modify(|v|if *v!=Some(target){*v=None}).or_insert(Some(target));}
+    let supported:BTreeSet<_>=[PatchSource::Apt,PatchSource::Snap,PatchSource::Rpm,PatchSource::FlatpakSystem,PatchSource::FlatpakUser,PatchSource::Apple,PatchSource::HomebrewFormula].into_iter().filter(|s|supported_source(i,*s)).collect();
+    for p in &i.available{let Some(source)=PatchSource::from_name(&p.source).filter(|s|supported.contains(s))else{continue};if source==PatchSource::HomebrewFormula&&!p.name.split_once(':').is_some_and(|(arch,_)|arch==i.arch){continue}let target=p.target.as_str();offered.entry((source,&p.name)).and_modify(|v|if *v!=Some(target){*v=None}).or_insert(Some(target));}
     Plan{updates:offered.into_iter().filter_map(|((source,name),target)|{
         let installed=installed.get(&(source.as_str(),name)).copied().flatten()?;let target=target?;
         let u=Update{source,name:name.to_owned(),installed:installed.to_owned(),target:target.to_owned(),rpm_pin:None};
@@ -258,9 +262,9 @@ pub fn report_status(p:&Plan,r:&Report)->Option<&'static str>{
     }
     let all=r.inventory_verified&&r.packages.iter().all(|x|x.after.as_ref()==Some(&x.target));
     let apple_pending=r.exit_code==Some(0)&&r.inventory_verified&&r.reboot_required==Some(true)
-        &&p.updates.iter().all(|u|u.source==PatchSource::Apple)
-        &&r.packages.iter().any(|x|x.name=="macOS"&&x.after.as_ref()==Some(&x.before))
-        &&r.packages.iter().all(|x|x.after.as_ref()==Some(&x.target)||(x.name=="macOS"&&x.after.as_ref()==Some(&x.before)));
+        &&p.updates.iter().all(|u|u.source.is_macos())
+        &&r.packages.iter().any(|x|x.source==PatchSource::Apple&&x.name=="macOS"&&x.after.as_ref()==Some(&x.before))
+        &&r.packages.iter().all(|x|x.after.as_ref()==Some(&x.target)||(x.source==PatchSource::Apple&&x.name=="macOS"&&x.after.as_ref()==Some(&x.before)));
     Some(if apple_pending{"reboot_required"}else if all&&r.exit_code==Some(0){
         if r.reboot_required==Some(true){"reboot_required"}else{"succeeded"}
     }else if r.exit_code.is_none()||r.packages.iter().any(|x|x.after.as_ref()==Some(&x.target))||r.exit_code==Some(0){"manual_review"}else{"failed"})
@@ -271,7 +275,7 @@ pub fn report_status(p:&Plan,r:&Report)->Option<&'static str>{
 pub fn matches_installed(p:&Plan,i:&Inventory)->bool{
     if !valid_plan(p)||p.updates.iter().any(|u|!distro_allowed(i,u.source)){return false}
     let installed=installed_map(i);
-    p.updates.iter().all(|u|source_verified(i,u.source)&&{
+    p.updates.iter().all(|u|source_verified(i,u.source)&&(u.source!=PatchSource::HomebrewFormula||u.name.split_once(':').is_some_and(|(arch,_)|arch==i.arch))&&{
         let current=installed.get(&(u.source.as_str(),u.name.as_str()));
         if can_add_dependency(u)&&u.installed.is_empty(){
             current.is_none()&&(!u.source.is_flatpak()||!i.packages.iter().any(|p|p.source==u.source.as_str()&&p.name.split_once(':').map(|x|x.1)==u.name.split_once(':').map(|x|x.1)))
