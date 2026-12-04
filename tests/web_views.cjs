@@ -42,5 +42,11 @@ renderAgents=()=>{};
  agentSelection.add('a');const second=refreshAgents();const third=refreshAgents();assert.equal(calls[1].signal.aborted,true);
  calls[2].resolve({manifest:{sha256:'new'},devices:[a,b]});await third;assert.equal(agentSelection.size,0);
  calls[1].resolve({manifest:{sha256:'old'},devices:[]});await second;assert.equal(agentFleet.manifest.sha256,'new');
+ const groups=selectedTargets({manifests:[{sha256:'linux'},{sha256:'mac'}],devices:[
+  {...a,target_manifest:{sha256:'linux',version:'0.8.1'}},
+  {id:'m',eligible:true,target_manifest:{sha256:'mac',version:'0.8.1'}},
+  {id:'bad',eligible:false,target_manifest:{sha256:'mac'}}]},['a','m','bad']);
+ assert.equal(groups.length,2);assert.equal(groups[0].ids.join(','),'a');assert.equal(groups[1].ids.join(','),'m');
+ console.log('PASS: signed releases grouped by exact digest');
  console.log('PASS: agent fleet filtering, manifest-bound selection and stale response cancellation');
 })()`,fleetCtx).catch(e=>{console.error(e);process.exitCode=1});

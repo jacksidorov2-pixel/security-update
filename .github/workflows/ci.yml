@@ -43,6 +43,7 @@ jobs:
       - run: python3 tests/risk_smoke.py
       - run: python3 tests/linux_expansion_smoke.py
       - run: python3 tests/macos_smoke.py
+      - run: python3 tests/release_targets_smoke.py
       - run: python3 tests/debian_smoke.py
       - run: python3 tests/rpm_cve_smoke.py
       - name: Probe live Fedora, AlmaLinux and Rocky updateinfo metadata
@@ -132,6 +133,31 @@ jobs:
       - name: Verify live Canonical OSV archive
         run: python3 tests/osv_live_smoke.py
         timeout-minutes: 10
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup default stable
+      - name: Build and verify portable Linux ARM64 agent
+        id: armbundle
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+          rustup target add aarch64-unknown-linux-musl
+          CC_aarch64_unknown_linux_musl=musl-gcc cargo build --release --bin isec-agent --target aarch64-unknown-linux-musl
+          mkdir -p dist-arm64
+          cp target/aarch64-unknown-linux-musl/release/isec-agent dist-arm64/
+          version="$(dist-arm64/isec-agent --version)"
+          test "$version" = "$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
+          file dist-arm64/isec-agent
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$version" > dist-arm64/VERSION
+          (cd dist-arm64 && sha256sum isec-agent VERSION > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: isec-linux-aarch64-${{ steps.armbundle.outputs.version }}
+          path: dist-arm64/
   macos:
     runs-on: macos-latest
     timeout-minutes: 35
@@ -141,9 +167,14 @@ jobs:
       - run: cargo test --all-targets
       - run: cargo build --bins
       - run: python3 tests/macos_smoke.py
+      - run: python3 tests/release_targets_smoke.py
       - name: Verify native macOS read-only inventory and installer plist
         run: |
           bash -n deploy/install-macos-agent.sh
+          bash -n deploy/install-macos-online.sh
+          bash -n deploy/isec-macos-supervisor.sh
+          /usr/bin/perl -c deploy/macos-verify-release.pl
+          plutil -lint deploy/ru.isec.update.updater.plist
           plutil -lint deploy/ru.isec.update.agent.plist
           cp deploy/ru.isec.update.agent.plist /tmp/isec-test.plist
           plutil -replace ProgramArguments.3 -string "$HOME/.config/isec-update/agent.json" /tmp/isec-test.plist
@@ -167,6 +198,8 @@ jobs:
           cargo build --release --bin isec-agent --target x86_64-apple-darwin
           version="$(target/debug/isec-agent --version)"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          keydir="$(mktemp -d)"
+          target/debug/isec-server release-keygen "$keydir/key"
           for arch in arm64 x86_64; do
             target_arch="$arch"
             if [ "$arch" = arm64 ]; then target_arch=aarch64; fi
@@ -176,12 +209,30 @@ jobs:
             test "$(lipo -archs "$out/isec-agent")" = "$arch"
             codesign --force --sign - "$out/isec-agent"
             codesign --verify --strict "$out/isec-agent"
+            target/debug/isec-server sign-agent-target "$keydir/key/private.pkcs8" "$out/isec-agent" "$version" macos "$target_arch" "$keydir/published"
             cp deploy/ru.isec.update.agent.plist deploy/install-macos-agent.sh README.md "$out/"
             printf '%s\n' "$version" > "$out/VERSION"
             printf '%s\n' "$arch" > "$out/ARCH"
             (cd "$out" && shasum -a 256 isec-agent ru.isec.update.agent.plist install-macos-agent.sh VERSION ARCH > SHA256SUMS)
             if [ "$arch" = "$(uname -m)" ]; then test "$("$out/isec-agent" --version)" = "$version"; fi
           done
+          rm -rf "$keydir"
+      - name: Verify native macOS signed self-update and independent rollback
+        run: |
+          version="$(target/debug/isec-agent --version)"
+          next="$(python3 -c 'import sys; p=sys.argv[1].split("."); p[-1]=str(int(p[-1])+1); print(".".join(p))' "$version")"
+          cp Cargo.toml target/mac-Cargo.toml
+          cp Cargo.lock target/mac-Cargo.lock
+          trap 'cp target/mac-Cargo.toml Cargo.toml; cp target/mac-Cargo.lock Cargo.lock' EXIT
+          arch="$(uname -m)"
+          target_arch="$arch"; if [ "$arch" = arm64 ]; then target_arch=aarch64; fi
+          sed -i '' "s/^version = \"$version\"/version = \"$next\"/" Cargo.toml
+          cargo build --release --bin isec-agent --target "$target_arch-apple-darwin"
+          cp "target/$target_arch-apple-darwin/release/isec-agent" target/mac-next
+          codesign --force --sign - target/mac-next
+          codesign --verify --strict target/mac-next
+          export PATH="$(brew --prefix openssl@3)/bin:$PATH"
+          ISEC_MACOS_MANAGED_TEST=1 ISEC_MACOS_TEST_OLD="$PWD/dist-macos-$arch/isec-agent" ISEC_MACOS_TEST_NEW="$PWD/target/mac-next" python3 tests/macos_release_upgrade.py
       - uses: actions/upload-artifact@v4
         with:
           name: isec-macos-arm64-${{ steps.macbundle.outputs.version }}

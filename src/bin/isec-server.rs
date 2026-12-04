@@ -172,6 +172,7 @@ fn agent_routes()->Router<App>{
     Router::new()
         .route("/install.sh",get(install_api::script))
         .route("/install/manifest/{arch}",get(install_api::manifest))
+        .route("/install/manifest/{platform}/{arch}",get(install_api::target_manifest))
         .route("/install/binary/{sha}",get(install_api::binary))
         .route("/install/binary/{sha}/xz",get(install_api::compressed))
         .route("/api/v1/enroll",post(enroll).layer(DefaultBodyLimit::max(16*1024)))
@@ -285,6 +286,7 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
         match command.as_str(){
             "--version"=>{println!("{}",env!("CARGO_PKG_VERSION"));return Ok(())},
             "release-keygen"=>{let dir=args.next().ok_or("release-keygen DIRECTORY")?;if args.next().is_some(){return Err("unexpected arguments".into())}release::keygen(std::path::Path::new(&dir)).map_err(|e|e.to_string())?;return Ok(())},
+            "sign-agent-target"=>{let a:Vec<_>=args.collect();if a.len()!=6{return Err("sign-agent-target KEY BINARY VERSION PLATFORM ARCH OUTPUT_DIR".into())}let platform=release::parse_platform(&a[3]).ok_or("unsupported platform")?;let m=release::sign_for(std::path::Path::new(&a[0]),std::path::Path::new(&a[1]),&a[2],platform,&a[4],std::path::Path::new(&a[5])).map_err(|e|e.to_string())?;println!("{}",serde_json::to_string_pretty(&m)?);return Ok(())},
             "sign-agent-release"=>{let a:Vec<_>=args.collect();if a.len()!=5{return Err("sign-agent-release KEY BINARY VERSION ARCH OUTPUT_DIR".into())}let m=release::sign(std::path::Path::new(&a[0]),std::path::Path::new(&a[1]),&a[2],&a[3],std::path::Path::new(&a[4])).map_err(|e|e.to_string())?;println!("{}",serde_json::to_string_pretty(&m)?);return Ok(())},
             "sync-osv"=>{if args.next().is_some(){return Err("unexpected arguments".into())}vulnerability::refresh(cache,&vulnerability::SyncState::new(true)).await.map_err(|e|e.to_string())?;return Ok(())},
             "sync-rhel-vex"=>{if args.next().is_some(){return Err("unexpected arguments".into())}rhel_vex::refresh(rhel_vex::cache_path(std::path::Path::new(&path)),&vulnerability::SyncState::new(true)).await.map_err(|e|e.to_string())?;return Ok(())},

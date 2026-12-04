@@ -7,7 +7,16 @@ use sha2::{Digest,Sha256};
 use std::{io::{Read,Write},path::{Path,PathBuf}};
 pub type Error=Box<dyn std::error::Error+Send+Sync>;
 pub const MAX_BINARY:u64=32*1024*1024;
+#[cfg(not(target_os="macos"))]
 pub const TRUST_PATH:&str="/etc/isec-update/agent-release.pub";
+#[cfg(target_os="macos")]
+pub const TRUST_PATH:&str="/Library/Application Support/ISEC Update/agent-release.pub";
+pub const MAC_AGENT_PATH:&str="/Library/PrivilegedHelperTools/ru.isec.update.agent";
+pub const TARGETS: [(Platform,&str);4]=[(Platform::Linux,"x86_64"),(Platform::Linux,"aarch64"),(Platform::Macos,"x86_64"),(Platform::Macos,"aarch64")];
+pub fn local_platform()->Platform{if cfg!(target_os="macos"){Platform::Macos}else{Platform::Linux}}
+pub fn parse_platform(s:&str)->Option<Platform>{match s{"linux"=>Some(Platform::Linux),"macos"=>Some(Platform::Macos),_=>None}}
+pub fn supported_target(platform:Platform,arch:&str)->bool{TARGETS.contains(&(platform,arch))}
+pub fn minimum(platform:Platform)->(u32,u32,u32){match platform{Platform::Linux=>(0,4,9),Platform::Macos=>(0,8,1)}}
 pub const AGENT_PATH:&str="/usr/local/bin/isec-agent";
 
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
@@ -39,13 +48,26 @@ pub fn version(v:&str)->Option<(u32,u32,u32)>{
 pub const IDENTITY_PREFIX:&str="\0ISEC-AGENT-IDENTITY-V1:";
 pub fn identity_required(v:&str)->bool{version(v).is_some_and(|v|v>=(0,4,9))}
 pub fn verify_identity(bytes:&[u8],expected_version:&str,arch:&str)->Result<(),Error>{
-    if !identity_required(expected_version){return Err("legacy agent builds without embedded identity cannot be published; use 0.4.9 or newer".into())}
-    // Little-endian ELF64 executable, with machine matching the signed target.
-    if bytes.len()<64||!bytes.starts_with(b"\x7fELF\x02\x01\x01"){return Err("not a supported Linux ELF64 agent executable".into())}
-    let kind=u16::from_le_bytes([bytes[16],bytes[17]]);
-    let machine=u16::from_le_bytes([bytes[18],bytes[19]]);
-    if !matches!(kind,2|3)||!matches!((arch,machine),("x86_64",62)|("aarch64",183)){
-        return Err("agent ELF architecture or executable type does not match manifest".into())
+    verify_identity_for(bytes,expected_version,Platform::Linux,arch)
+}
+pub fn verify_identity_for(bytes:&[u8],expected_version:&str,platform:Platform,arch:&str)->Result<(),Error>{
+    if !version(expected_version).is_some_and(|v|v>=minimum(platform)){return Err("legacy agent builds without embedded identity cannot be published; use 0.4.9 or newer".into())}
+    match platform{
+        Platform::Linux=>{
+            if bytes.len()<64||!bytes.starts_with(b"\x7fELF\x02\x01\x01"){return Err("not a supported Linux ELF64 agent executable".into())}
+            let kind=u16::from_le_bytes([bytes[16],bytes[17]]);
+            let machine=u16::from_le_bytes([bytes[18],bytes[19]]);
+            if !matches!(kind,2|3)||!matches!((arch,machine),("x86_64",62)|("aarch64",183)){
+                return Err("agent ELF architecture or executable type does not match manifest".into())
+            }
+        },
+        Platform::Macos=>{
+            // Thin little-endian Mach-O 64 MH_EXECUTE, never fat, dylib or script.
+            if bytes.len()<32||!bytes.starts_with(&[0xcf,0xfa,0xed,0xfe]){return Err("not a thin macOS Mach-O executable".into())}
+            let cpu=u32::from_le_bytes(bytes[4..8].try_into()?);
+            let kind=u32::from_le_bytes(bytes[12..16].try_into()?);
+            if kind!=2||!matches!((arch,cpu),("x86_64",0x01000007)|("aarch64",0x0100000c)){return Err("agent Mach-O architecture or executable type does not match manifest".into())}
+        }
     }
     let prefix=IDENTITY_PREFIX.as_bytes();let mut found=None;
     for (offset,window) in bytes.windows(prefix.len()).enumerate(){
@@ -66,10 +88,20 @@ pub fn verify_identity(bytes:&[u8],expected_version:&str,arch:&str)->Result<(),E
 pub fn newer(target:&str,current:&str)->bool{matches!((version(target),version(current)),(Some(a),Some(b)) if a>b)}
 impl Manifest{
     fn payload(&self)->Vec<u8>{
-        format!("ISEC-AGENT-RELEASE-V1\n{}\n{}\n{}\n{}\n{}\n",self.version,self.platform.as_str(),self.arch,self.size,self.sha256).into_bytes()
+        let message=format!("ISEC-AGENT-RELEASE-V1\n{}\n{}\n{}\n{}\n{}\n",self.version,self.platform.as_str(),self.arch,self.size,self.sha256).into_bytes();
+        if self.platform==Platform::Linux{return message}
+        // OpenSSH SSHSIG (PROTOCOL.sshsig), namespace isec-release. Allows
+        // stock macOS ssh-keygen -Y verify to check the SAME Ed25519 signature
+        // without Homebrew, Xcode or a newly downloaded executable.
+        let mut payload=b"SSHSIG".to_vec();
+        let digest=sha2::Sha512::digest(&message);
+        for field in [b"isec-release".as_slice(),b"".as_slice(),b"sha512".as_slice(),digest.as_slice()]{
+            payload.extend_from_slice(&(field.len() as u32).to_be_bytes());payload.extend_from_slice(field);
+        }
+        payload
     }
     pub fn validate(&self)->Result<(),Error>{
-        if version(&self.version).is_none()||self.platform!=Platform::Linux||!matches!(self.arch.as_str(),"x86_64"|"aarch64")
+        if version(&self.version).is_none()||!supported_target(self.platform,&self.arch)||self.platform==Platform::Macos&&!version(&self.version).is_some_and(|v|v>=minimum(self.platform))
             ||self.size==0||self.size>MAX_BINARY||unhex::<32>(&self.sha256).is_none()||self.sha256!=self.sha256.to_lowercase()
             ||unhex::<32>(&self.public_key).is_none()||self.public_key!=self.public_key.to_lowercase()||unhex::<64>(&self.signature).is_none(){return Err("invalid signed agent release manifest".into())}
         Ok(())
@@ -85,7 +117,7 @@ impl Manifest{
     pub fn verify_binary(&self,pin:&str,bytes:&[u8])->Result<(),Error>{
         self.verify(pin)?;
         if bytes.len() as u64!=self.size||hex(&Sha256::digest(bytes))!=self.sha256{return Err("agent binary size or SHA-256 mismatch".into())}
-        verify_identity(bytes,&self.version,&self.arch)
+        verify_identity_for(bytes,&self.version,self.platform,&self.arch)
     }
     pub fn compatible(&self,platform:Platform,arch:&str,current:&str)->bool{
         self.platform==platform&&self.arch==arch&&newer(&self.version,current)
@@ -98,8 +130,23 @@ pub fn read_bounded(path:&Path,max:u64)->Result<Vec<u8>,Error>{
     if bytes.len() as u64>max{return Err("release file too large".into())}Ok(bytes)
 }
 pub fn current(dir:&Path)->Result<Manifest,Error>{
-    let m:Manifest=serde_json::from_slice(&read_bounded(&dir.join("current.json"),8192)?)?;
-    m.verify(&m.public_key)?;if !identity_required(&m.version){return Err("legacy published agent release must be replaced with identity-verified build".into())}Ok(m)
+    load_current(&dir.join("current.json"))
+}
+fn load_current(path:&Path)->Result<Manifest,Error>{
+    let m:Manifest=serde_json::from_slice(&read_bounded(path,8192)?)?;
+    m.verify(&m.public_key)?;if !version(&m.version).is_some_and(|v|v>=minimum(m.platform)){return Err("legacy published agent release must be replaced with identity-verified build".into())}Ok(m)
+}
+pub fn manifest_name(platform:Platform,arch:&str)->Result<String,Error>{
+    if !supported_target(platform,arch){return Err("unsupported release target".into())}
+    Ok(if platform==Platform::Linux&&arch=="x86_64"{"current.json".into()}else{format!("current-{}-{arch}.json",platform.as_str())})
+}
+pub fn current_for(dir:&Path,platform:Platform,arch:&str)->Result<Manifest,Error>{
+    let path=dir.join(manifest_name(platform,arch)?);
+    let m=if platform==Platform::Linux&&arch=="aarch64"&&!path.exists(){current(dir)?}else{load_current(&path)?};
+    if m.platform!=platform||m.arch!=arch{return Err("published target mismatch".into())}Ok(m)
+}
+pub fn currents(dir:&Path)->Vec<Manifest>{
+    TARGETS.iter().filter_map(|(p,a)|current_for(dir,*p,a).ok()).collect()
 }
 pub fn binary_path(dir:&Path,m:&Manifest)->Result<PathBuf,Error>{
     m.validate()?;Ok(dir.join(format!("{}.bin",m.sha256)))
@@ -140,16 +187,20 @@ pub fn keygen(dir:&Path)->Result<(),Error>{
     println!("Created release signing key and public key. Keep private.pkcs8 outside the server service account.");Ok(())
 }
 pub fn sign(key_path:&Path,binary_path:&Path,version:&str,arch:&str,dir:&Path)->Result<Manifest,Error>{
+    sign_for(key_path,binary_path,version,Platform::Linux,arch,dir)
+}
+pub fn sign_for(key_path:&Path,binary_path:&Path,version:&str,platform:Platform,arch:&str,dir:&Path)->Result<Manifest,Error>{
+    let name=manifest_name(platform,arch)?;
     let bytes=read_bounded(binary_path,MAX_BINARY)?;
-    verify_identity(&bytes,version,arch)?;
+    verify_identity_for(&bytes,version,platform,arch)?;
     let private=read_bounded(key_path,4096)?;
     let key=Ed25519KeyPair::from_pkcs8(&private).map_err(|_|"invalid Ed25519 signing key")?;
-    let mut m=Manifest{version:version.into(),platform:Platform::Linux,arch:arch.into(),size:bytes.len() as u64,sha256:hex(&Sha256::digest(&bytes)),public_key:hex(key.public_key().as_ref()),signature:"0".repeat(128)};
+    let mut m=Manifest{version:version.into(),platform,arch:arch.into(),size:bytes.len() as u64,sha256:hex(&Sha256::digest(&bytes)),public_key:hex(key.public_key().as_ref()),signature:"0".repeat(128)};
     m.validate()?;
     m.signature=hex(key.sign(&m.payload()).as_ref());m.verify_binary(&m.public_key,&bytes)?;
     std::fs::create_dir_all(dir)?;
     let mut f=tempfile::NamedTempFile::new_in(dir)?;f.write_all(&bytes)?;f.as_file().sync_all()?;f.persist(self::binary_path(dir,&m)?).map_err(|e|e.error)?;
-    let mut f=tempfile::NamedTempFile::new_in(dir)?;f.write_all(&serde_json::to_vec_pretty(&m)?)?;f.as_file().sync_all()?;f.persist(dir.join("current.json")).map_err(|e|e.error)?;
+    let mut f=tempfile::NamedTempFile::new_in(dir)?;f.write_all(&serde_json::to_vec_pretty(&m)?)?;f.as_file().sync_all()?;f.persist(dir.join(name)).map_err(|e|e.error)?;
     Ok(m)
 }
 pub fn valid_public_key(key:&str)->bool{valid_text(key,64)&&unhex::<32>(key).is_some()&&key==key.to_lowercase()}
