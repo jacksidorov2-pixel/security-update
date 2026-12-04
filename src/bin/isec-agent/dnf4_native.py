@@ -68,9 +68,15 @@ def main():
             for repo in base.repos.iter_enabled():
                 repo.gpgcheck = True
             base.conf.localpkg_gpgcheck = True
-            if not applying:
-                cli.demands.root_user = False
-            cli.run()
+            if applying:
+                cli.run()
+            else:
+                # DemandSheet properties are write-once in DNF4. The CLI
+                # upgrade command demands root only for running a transaction.
+                # Load the same configured sack and mark typed upgrades via
+                # the official read-only API, without overwriting its demand.
+                base.fill_sack(load_system_repo=True, load_available_repos=True)
+                cli.command.run()
             if not base.resolve(allow_erasing=False):
                 raise RuntimeError('DNF4 resolved an empty transaction')
             cli.command.run_resolved()

@@ -75,13 +75,17 @@ async fn dnf4(original:&Plan,effective:Option<&Plan>)->Result<String,Error>{
     let raw=serde_json::to_vec(&json!({"original":original,"effective":effective}))?;
     let mut c=Command::new(python);
     c.args(["-I","-c",DNF4]).env_clear().env("PATH","/usr/sbin:/usr/bin:/sbin:/bin").env("LC_ALL","C").env("LANG","C").env("HOME",home).current_dir("/")
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true);
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if effective.is_some(){Stdio::inherit()}else{Stdio::piped()}).kill_on_drop(true);
     let mut child=c.spawn()?;
     use tokio::io::AsyncWriteExt;
     let mut stdin=child.stdin.take().ok_or("DNF4 stdin unavailable")?;
     let task=async move{let(sent,out)=tokio::join!(async move{let r=stdin.write_all(&raw).await;drop(stdin);r},child.wait_with_output());let out=out?;if out.status.success(){sent?;}Ok::<_,Error>(out)};
     let out=if effective.is_none(){tokio::time::timeout(Duration::from_secs(600),task).await.map_err(|_|"DNF4 resolution timed out")??}else{task.await?};
-    if !out.status.success(){return Err(format!("DNF4 returned {}",out.status.code().unwrap_or(-1)).into())}
+    if !out.status.success(){
+        let stderr=String::from_utf8_lossy(&out.stderr);
+        let reason=stderr.lines().rev().find(|l|l.starts_with("DNF4:")).or_else(||stderr.lines().last()).unwrap_or("");
+        return Err(format!("DNF4 returned {}: {}",out.status.code().unwrap_or(-1),reason.chars().take(300).collect::<String>()).into())
+    }
     if out.stdout.len()>patch::MAX_PLAN_JSON{return Err("DNF4 transaction output too large".into())}
     Ok(String::from_utf8(out.stdout)?)
 }
