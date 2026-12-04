@@ -38,9 +38,31 @@ impl Agent {
         let Some(path)=self.mac_lock.clone()else{return Ok(None)};
         Ok(Some(tokio::task::spawn_blocking(move||lock_inventory_file(&path)).await??))
     }
-    async fn send_inventory(&self)->Result<(),Error>{let _guard=self.inventory_gate.lock().await;let _process=self.process_inventory_lock().await?;let snapshot=tokio::time::timeout(Duration::from_secs(600),inventory::collect()).await?;let count=snapshot.packages.len();let _:Value=self.call(Method::POST,"/inventory",Some(&snapshot)).await?;println!("Inventory sent: {count} installed records");Ok(())}
+    async fn post_snapshot(&self,snapshot:&isec_update_center::Inventory,initial:bool)->Result<(),Error>{
+        if !isec_update_center::valid_inventory(snapshot){return Err("local inventory validation failed".into())}
+        let count=snapshot.packages.len();
+        let _:Value=self.call(Method::POST,"/inventory",Some(snapshot)).await?;
+        println!("{}: {count} installed records",if initial{"Initial macOS inventory sent"}else{"Inventory sent"});
+        Ok(())
+    }
+    async fn send_inventory(&self)->Result<(),Error>{
+        let _guard=self.inventory_gate.lock().await;let _process=self.process_inventory_lock().await?;
+        if cfg!(target_os="macos"){
+            // Explicit false only: an older server may omit the field. Never
+            // replace existing full inventory with a startup-only snapshot.
+            let status:Value=self.call::<Value,Value>(Method::GET,"/status",None).await?;
+            if status["approval"]=="approved"&&status["has_inventory"]==false{
+                println!("Collecting initial macOS installed versions");
+                let initial=tokio::time::timeout(Duration::from_secs(30),inventory::macos_initial()).await?;
+                self.post_snapshot(&initial,true).await?;
+            }
+            println!("Collecting full macOS inventory (applications and Apple catalogue)");
+        }
+        let snapshot=tokio::time::timeout(Duration::from_secs(600),inventory::collect()).await?;
+        self.post_snapshot(&snapshot,false).await
+    }
     async fn finish(&self,lease:&Lease,outcome:Outcome,code:Option<i32>,message:&str)->Result<(),Error>{let r=JobResult{nonce:lease.nonce.clone(),outcome,exit_code:code,message:message.into()};let path=format!("/jobs/{}/result",lease.id);let mut last=None;for delay in [0,2,5,10]{if delay>0{sleep(Duration::from_secs(delay)).await}let response:Result<Value,Error>=self.call(Method::POST,&path,Some(&r)).await;match response{Ok(_)=>return Ok(()),Err(e)=>last=Some(e)}}Err(last.unwrap_or_else(||"result delivery failed".into()))}
-    async fn poll(&self)->Result<(),Error>{let job:Option<Lease>=self.call(Method::POST,"/poll",Some(&json!({}))).await?;if let Some(job)=job{if Uuid::parse_str(&job.id).is_err()||job.expires_at<now(){return Err("invalid or expired task lease".into())}match job.kind{JobKind::Scan=>match self.send_inventory().await{Ok(())=>self.finish(&job,Outcome::Scanned,None,"Inventory received by server").await?,Err(_)=>self.finish(&job,Outcome::Failed,None,"Inventory collection or delivery failed").await?},JobKind::RequestUpdate=>{println!("Устаревшее задание обновления не выполняется; назначьте точные версии через новый портал.");self.finish(&job,Outcome::AwaitingUser,None,"Legacy task ignored; use exact package assignments").await?}}}Ok(())}
+    async fn poll(&self)->Result<(),Error>{let job:Option<Lease>=self.call(Method::POST,"/poll",Some(&json!({}))).await?;if let Some(job)=job{if Uuid::parse_str(&job.id).is_err()||job.expires_at<now(){return Err("invalid or expired task lease".into())}match job.kind{JobKind::Scan=>match self.send_inventory().await{Ok(())=>self.finish(&job,Outcome::Scanned,None,"Inventory received by server").await?,Err(e)=>{eprintln!("Scan inventory failed: {e}");self.finish(&job,Outcome::Failed,None,"Inventory collection or delivery failed; see local agent log").await?}},JobKind::RequestUpdate=>{println!("Устаревшее задание обновления не выполняется; назначьте точные версии через новый портал.");self.finish(&job,Outcome::AwaitingUser,None,"Legacy task ignored; use exact package assignments").await?}}}Ok(())}
 }
 // Cross-process lock for the Mac LaunchAgent and Terminal. Separate file
 // handles are advisory-locked until the snapshot/install/report is complete.
@@ -138,11 +160,15 @@ fn unprivileged()->Result<(),Error>{if !cfg!(any(target_os="linux",target_os="ma
         tokio::spawn(async move{
             let mut last=0i64;
             loop{
-                if matches!(worker.approved().await,Ok(true)){
-                    if let Err(e)=worker.poll().await{eprintln!("Polling failed: {e}")}
-                    let t=now();if t.saturating_sub(last)>=worker.config.inventory_interval_seconds as i64{
-                        match worker.send_inventory().await{Ok(())=>last=t,Err(e)=>eprintln!("Inventory failed: {e}")}
-                    }
+                match worker.approved().await{
+                    Ok(true)=>{
+                        if let Err(e)=worker.poll().await{eprintln!("Polling failed: {e}")}
+                        let t=now();if t.saturating_sub(last)>=worker.config.inventory_interval_seconds as i64{
+                            match worker.send_inventory().await{Ok(())=>last=t,Err(e)=>eprintln!("Inventory failed: {e}")}
+                        }
+                    },
+                    Ok(false)=>{},
+                    Err(e)=>eprintln!("Inventory status check failed: {e}"),
                 }
                 sleep(Duration::from_secs(worker.config.interval_seconds)).await;
             }
