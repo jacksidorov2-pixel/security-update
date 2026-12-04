@@ -376,6 +376,7 @@ impl Agent{
         // post-install snapshot. Displaying the consent prompt never waits on it.
         self.patch_delivery(&assignment.id,"consent_waiting_scan").await?;
         let _guard=self.inventory_gate.lock().await;
+        let _process=self.process_inventory_lock().await?;
         // Consent is explicit, never inferred from a timer or remote payload.
         let lease:Claim=self.call(Method::POST,&format!("/patches/{}/claim",assignment.id),Some(&json!({"consent":true,"network_confirmed":true,"plan":assignment.plan}))).await?;
         if lease.id!=assignment.id||lease.plan!=assignment.plan||!valid_text(&lease.nonce,128){return Err("invalid patch lease".into())}

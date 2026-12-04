@@ -16,7 +16,7 @@ type Error=Box<dyn std::error::Error+Send+Sync>;
 #[path="isec-agent/flatpak_native.rs"] mod flatpak_native;
 #[path="isec-agent/self_update.rs"] mod self_update;
 #[derive(Clone)]
-struct Agent{config:AgentConfig,client:Client,base:String,inventory_gate:std::sync::Arc<tokio::sync::Mutex<()>>}
+struct Agent{config:AgentConfig,client:Client,base:String,inventory_gate:std::sync::Arc<tokio::sync::Mutex<()>>,mac_lock:Option<PathBuf>}
 impl Agent {
     fn new(config:AgentConfig)->Result<Self,Error>{
         let u=Url::parse(&config.server)?;let loopback=matches!(u.host_str(),Some("localhost"|"127.0.0.1"|"[::1]"));
@@ -25,7 +25,7 @@ impl Agent {
         if !(15..=300).contains(&config.interval_seconds)||!(60..=86400).contains(&config.inventory_interval_seconds){return Err("poll interval 15–300s; inventory 60–86400s".into())}
         let mut builder=Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(90)).redirect(reqwest::redirect::Policy::none());
         if let Some(path)=&config.ca_certificate{let pem=std::fs::read(path)?;builder=builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?)}
-        let base=format!("{}/api/v1/agent/{}",config.server.trim_end_matches('/'),config.device_id);Ok(Self{config,client:builder.build()?,base,inventory_gate:Default::default()})
+        let base=format!("{}/api/v1/agent/{}",config.server.trim_end_matches('/'),config.device_id);Ok(Self{config,client:builder.build()?,base,inventory_gate:Default::default(),mac_lock:None})
     }
     async fn call<T:DeserializeOwned,B:Serialize+?Sized>(&self,method:Method,path:&str,body:Option<&B>)->Result<T,Error>{
         let mut r=self.client.request(method,format!("{}{}",self.base,path)).bearer_auth(&self.config.token);if let Some(b)=body{r=r.json(b)};let resp=r.send().await?;let status=resp.status();if !status.is_success(){return Err(format!("server returned HTTP {status}").into())}Ok(resp.json().await?)
@@ -34,9 +34,24 @@ impl Agent {
         let result:Value=self.call::<Value,Value>(Method::GET,"/status",None).await?;
         match result.get("approval").and_then(Value::as_str){Some("approved")=>Ok(true),Some("pending")=>Ok(false),_=>Err("invalid approval status".into())}
     }
-    async fn send_inventory(&self)->Result<(),Error>{let _guard=self.inventory_gate.lock().await;let snapshot=tokio::time::timeout(Duration::from_secs(600),inventory::collect()).await?;let count=snapshot.packages.len();let _:Value=self.call(Method::POST,"/inventory",Some(&snapshot)).await?;println!("Inventory sent: {count} installed records");Ok(())}
+    async fn process_inventory_lock(&self)->Result<Option<std::fs::File>,Error>{
+        let Some(path)=self.mac_lock.clone()else{return Ok(None)};
+        Ok(Some(tokio::task::spawn_blocking(move||lock_inventory_file(&path)).await??))
+    }
+    async fn send_inventory(&self)->Result<(),Error>{let _guard=self.inventory_gate.lock().await;let _process=self.process_inventory_lock().await?;let snapshot=tokio::time::timeout(Duration::from_secs(600),inventory::collect()).await?;let count=snapshot.packages.len();let _:Value=self.call(Method::POST,"/inventory",Some(&snapshot)).await?;println!("Inventory sent: {count} installed records");Ok(())}
     async fn finish(&self,lease:&Lease,outcome:Outcome,code:Option<i32>,message:&str)->Result<(),Error>{let r=JobResult{nonce:lease.nonce.clone(),outcome,exit_code:code,message:message.into()};let path=format!("/jobs/{}/result",lease.id);let mut last=None;for delay in [0,2,5,10]{if delay>0{sleep(Duration::from_secs(delay)).await}let response:Result<Value,Error>=self.call(Method::POST,&path,Some(&r)).await;match response{Ok(_)=>return Ok(()),Err(e)=>last=Some(e)}}Err(last.unwrap_or_else(||"result delivery failed".into()))}
     async fn poll(&self)->Result<(),Error>{let job:Option<Lease>=self.call(Method::POST,"/poll",Some(&json!({}))).await?;if let Some(job)=job{if Uuid::parse_str(&job.id).is_err()||job.expires_at<now(){return Err("invalid or expired task lease".into())}match job.kind{JobKind::Scan=>match self.send_inventory().await{Ok(())=>self.finish(&job,Outcome::Scanned,None,"Inventory received by server").await?,Err(_)=>self.finish(&job,Outcome::Failed,None,"Inventory collection or delivery failed").await?},JobKind::RequestUpdate=>{println!("Устаревшее задание обновления не выполняется; назначьте точные версии через новый портал.");self.finish(&job,Outcome::AwaitingUser,None,"Legacy task ignored; use exact package assignments").await?}}}Ok(())}
+}
+// Cross-process lock for the Mac LaunchAgent and Terminal. Separate file
+// handles are advisory-locked until the snapshot/install/report is complete.
+fn lock_inventory_file(path:&Path)->Result<std::fs::File,Error>{
+    use std::os::unix::fs::OpenOptionsExt;
+    private_parent(path)?;
+    if std::fs::symlink_metadata(path).is_ok_and(|m|!m.is_file()||m.mode()&0o077!=0){return Err("unsafe inventory lock file".into())}
+    let file=std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path)?;
+    if !file.metadata()?.is_file()||file.metadata()?.mode()&0o077!=0{return Err("unsafe inventory lock file".into())}
+    file.lock()?;
+    Ok(file)
 }
 fn read_config(path:&Path)->Result<AgentConfig,Error>{let metadata=std::fs::symlink_metadata(path)?;if !metadata.is_file(){return Err("config must be a regular file, not a symlink".into())}#[cfg(unix)]{if metadata.mode()&0o077!=0{return Err("config permissions must be 0600 or stricter".into())}}
     if metadata.len()>16384{return Err("config is too large".into())}Ok(serde_json::from_slice(&std::fs::read(path)?)?)}
@@ -112,7 +127,8 @@ fn unprivileged()->Result<(),Error>{if !cfg!(any(target_os="linux",target_os="ma
         let identity=std::hint::black_box(concat!("\0ISEC-AGENT-IDENTITY-V1:",env!("CARGO_PKG_VERSION"),"\0"));
         let v=identity.strip_prefix(isec_update_center::release::IDENTITY_PREFIX).and_then(|v|v.strip_suffix('\0')).ok_or("invalid embedded agent identity")?;
         println!("{v}");return Ok(())
-    }if command=="inventory-json"{unprivileged()?;if args.next().is_some(){return Err("unexpected arguments".into())}println!("{}",serde_json::to_string(&inventory::collect().await)?);return Ok(())}if command=="managed-health"{if args.next().is_some(){return Err("managed-health accepts no arguments".into())}return self_update::health()}if command=="managed-migrate"{if args.next().is_some(){return Err("managed-migrate accepts no arguments".into())}return self_update::migrate_legacy()}if command=="managed-update"{if args.next().is_some(){return Err("managed-update accepts no arguments".into())}return self_update::managed().await}if command=="help"||command=="--help"{println!("isec-agent enroll --server https://updates.example.internal --config /path/to/agent.json\nisec-agent run|once|pending|update|refresh --config /path/to/agent.json\nmanaged-update (root system service only)\nplan-native-zypper --stdin-plan (local root, dry-run only)\nAPT/Snap/RPM/Flatpak/Apple softwareupdate installation requires explicit local consent and native authentication.");return Ok(())}if command=="apply-native-apple"{return macos_native::apply(args).await}if command=="apply-native-apt"{return native::apply_native(args).await}if command=="plan-native-rpm"{return native::plan_rpm(args).await}if command=="plan-native-zypper"{return native::plan_zypper(args).await}if command=="plan-native-flatpak"{return native::plan_flatpak(args).await}if command=="enroll"{unprivileged()?;return enroll(args).await}if !matches!(command.as_str(),"run"|"once"|"pending"|"update"|"refresh"){return Err("unknown command".into())}if args.next().as_deref()!=Some("--config"){return Err("--config is required".into())}let p=PathBuf::from(args.next().ok_or("config path is required")?);if args.next().is_some(){return Err("unexpected arguments".into())}unprivileged()?;let agent=Agent::new(read_config(&p)?)?;
+    }if command=="inventory-json"{unprivileged()?;if args.next().is_some(){return Err("unexpected arguments".into())}println!("{}",serde_json::to_string(&inventory::collect().await)?);return Ok(())}if command=="managed-health"{if args.next().is_some(){return Err("managed-health accepts no arguments".into())}return self_update::health()}if command=="managed-migrate"{if args.next().is_some(){return Err("managed-migrate accepts no arguments".into())}return self_update::migrate_legacy()}if command=="managed-update"{if args.next().is_some(){return Err("managed-update accepts no arguments".into())}return self_update::managed().await}if command=="help"||command=="--help"{println!("isec-agent enroll --server https://updates.example.internal --config /path/to/agent.json\nisec-agent run|once|pending|update|refresh --config /path/to/agent.json\nmanaged-update (root system service only)\nplan-native-zypper --stdin-plan (local root, dry-run only)\nAPT/Snap/RPM/Flatpak/Apple softwareupdate installation requires explicit local consent and native authentication.");return Ok(())}if command=="apply-native-apple"{return macos_native::apply(args).await}if command=="apply-native-apt"{return native::apply_native(args).await}if command=="plan-native-rpm"{return native::plan_rpm(args).await}if command=="plan-native-zypper"{return native::plan_zypper(args).await}if command=="plan-native-flatpak"{return native::plan_flatpak(args).await}if command=="enroll"{unprivileged()?;return enroll(args).await}if !matches!(command.as_str(),"run"|"once"|"pending"|"update"|"refresh"){return Err("unknown command".into())}if args.next().as_deref()!=Some("--config"){return Err("--config is required".into())}let p=PathBuf::from(args.next().ok_or("config path is required")?);if args.next().is_some(){return Err("unexpected arguments".into())}unprivileged()?;let mut agent=Agent::new(read_config(&p)?)?;
+    if cfg!(target_os="macos"){let parent=p.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or(Path::new("."));agent.mac_lock=Some(parent.join("inventory.lock"));}
     match command.as_str(){"once"=>{if agent.approved().await?{agent.send_inventory().await?;agent.poll().await?}else{println!("Ожидает одобрения в портале.")}},"pending"=>println!("{}",serde_json::to_string_pretty(&agent.patch_pending().await?)?),"update"=>agent.local_patch(true,&p).await?,"refresh"=>agent.refresh_indexes().await?,"run"=>{
         let installed=self_update::installed_path();
         let worker=agent.clone();
@@ -140,4 +156,14 @@ fn unprivileged()->Result<(),Error>{if !cfg!(any(target_os="linux",target_os="ma
         }
     },_=>unreachable!()}Ok(())
 }
-#[cfg(test)]mod tests{use super::*;fn config(server:&str)->AgentConfig{AgentConfig{server:server.into(),device_id:Uuid::new_v4().to_string(),token:"a".repeat(64),interval_seconds:60,inventory_interval_seconds:3600,allow_local_http:false,updater_path:None,ca_certificate:None,updater_public_key:None}}#[test]fn rejects_insecure_and_redirect_urls(){assert!(Agent::new(config("http://example.org")).is_err());assert!(Agent::new(config("https://example.org/other")).is_err());assert!(Agent::new(config("https://user@example.org")).is_err());assert!(Agent::new(config("https://example.org")).is_ok());let mut c=config("http://127.0.0.1:8080");c.allow_local_http=true;assert!(Agent::new(c).is_ok());}}
+#[cfg(test)]mod tests{use super::*;
+#[test]fn inventory_file_serializes_processes(){
+    let d=tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(d.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path=d.path().join("inventory.lock");let lock=lock_inventory_file(&path).unwrap();
+    let other=std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    assert!(matches!(other.try_lock(),Err(std::fs::TryLockError::WouldBlock)));
+    drop(lock);assert!(other.try_lock().is_ok());
+}
+fn config(server:&str)->AgentConfig{AgentConfig{server:server.into(),device_id:Uuid::new_v4().to_string(),token:"a".repeat(64),interval_seconds:60,inventory_interval_seconds:3600,allow_local_http:false,updater_path:None,ca_certificate:None,updater_public_key:None}}#[test]fn rejects_insecure_and_redirect_urls(){assert!(Agent::new(config("http://example.org")).is_err());assert!(Agent::new(config("https://example.org/other")).is_err());assert!(Agent::new(config("https://user@example.org")).is_err());assert!(Agent::new(config("https://example.org")).is_ok());let mut c=config("http://127.0.0.1:8080");c.allow_local_http=true;assert!(Agent::new(c).is_ok());}}
