@@ -200,6 +200,13 @@ pub(super) async fn plan_rpm(mut args:impl Iterator<Item=String>)->Result<(),Err
     if resolved.updates.iter().any(|u|u.source!=PatchSource::Rpm){return Err("RPM-only diagnostic".into())}
     println!("{}",serde_json::to_string(&resolved)?);Ok(())
 }
+pub(super) async fn plan_zypper(mut args:impl Iterator<Item=String>)->Result<(),Error>{
+    if !cfg!(target_os="linux")||args.next().as_deref()!=Some("--stdin-plan")||args.next().is_some(){return Err("plan-native-zypper --stdin-plan (Linux only; root diagnostic)".into())}
+    let original:Plan=serde_json::from_slice(&read_plan_input()?)?;
+    let p=super::zypper_native::preview(&original).await?;
+    eprintln!("Zypper dry-run only: RPMs were not downloaded, file conflicts may not have been checked, no installation executed.");
+    println!("{}",serde_json::to_string(&p)?);Ok(())
+}
 pub(super) async fn plan_flatpak(mut args:impl Iterator<Item=String>)->Result<(),Error>{
     if !cfg!(target_os="linux")||args.next().as_deref()!=Some("--stdin-plan")||args.next().is_some(){return Err("plan-native-flatpak --stdin-plan (Linux only)".into())}
     let original:Plan=serde_json::from_slice(&read_plan_input()?)?;
