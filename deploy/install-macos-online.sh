@@ -119,9 +119,12 @@ ISEC_MAC_VERIFY
     "$agent" managed-health
     if [[ ! -e "$dir/isec-agent.known-good" ]]; then install -o root -g wheel -m 755 "$agent" "$dir/isec-agent.known-good"; fi
     printf '[3/4] Настройка LaunchAgent и LaunchDaemon\n'
-    cat > "$tmp/agent.plist" <<'ISEC_MAC_AGENT'
+    cat > "$tmp/agent.template.plist" <<'ISEC_MAC_AGENT'
 @@MAC_AGENT_PLIST@@
 ISEC_MAC_AGENT
+    cat > "$tmp/render-launchagent.pl" <<'ISEC_MAC_RENDER'
+@@MAC_RENDER@@
+ISEC_MAC_RENDER
     cat > "$tmp/daemon.plist" <<'ISEC_MAC_DAEMON'
 @@MAC_UPDATER_PLIST@@
 ISEC_MAC_DAEMON
@@ -131,10 +134,10 @@ ISEC_MAC_SUPERVISOR
     local launch="$home/Library/LaunchAgents" logs="$home/Library/Logs/ISEC Update" plist
     plist="$launch/ru.isec.update.agent.plist"
     as_user mkdir -p "$launch" "$logs"; as_user chmod 700 "$logs"
-    plutil -replace ProgramArguments.3 -string "$cfg" "$tmp/agent.plist"
-    plutil -replace StandardOutPath -string "$logs/agent.log" "$tmp/agent.plist"
-    plutil -replace StandardErrorPath -string "$logs/agent.err.log" "$tmp/agent.plist"
+    perl "$tmp/render-launchagent.pl" "$tmp/agent.template.plist" "$home" > "$tmp/agent.plist"
     plutil -lint "$tmp/agent.plist" "$tmp/daemon.plist"
+    plutil -extract ProgramArguments json -o - "$tmp/agent.plist" |
+        perl -MJSON::PP -MEncode=encode_utf8 -e 'local $/; my $a=decode_json(<STDIN>); die "Invalid LaunchAgent arguments\n" unless ref($a) eq "ARRAY" && @$a==4 && encode_utf8($a->[0]) eq $ARGV[0] && $a->[1] eq "run" && $a->[2] eq "--config" && encode_utf8($a->[3]) eq $ARGV[1]' "$agent" "$cfg"
     as_gui launchctl bootout "gui/$uid/ru.isec.update.agent" 2>/dev/null || true
     local userplist
     userplist="$(as_user mktemp "$launch/.isec-agent.XXXXXXXX")"
@@ -146,7 +149,13 @@ ISEC_MAC_SUPERVISOR
     as_gui launchctl bootstrap "gui/$uid" "$plist"
     launchctl bootstrap system "$daemon"
     launchctl print system/ru.isec.update.updater >/dev/null
-    as_gui launchctl print "gui/$uid/ru.isec.update.agent" >/dev/null
+    local ready=0 attempt
+    for attempt in 1 2 3 4 5 6 7 8; do
+        if as_gui launchctl print "gui/$uid/ru.isec.update.agent" 2>/dev/null |
+            grep -E '^[[:space:]]*state = running$' >/dev/null; then ready=1; break; fi
+        sleep 2
+    done
+    [[ "$ready" == 1 ]] || fail "LaunchAgent не работает. Проверьте разрешение фонового запуска и $logs/agent.err.log."
     printf '[4/4] Готово: ISEC Agent %s. Проверьте и одобрите регистрацию в портале.\n' "$(as_user "$agent" --version)"
     cleanup; trap - EXIT
 }

@@ -46,6 +46,7 @@ jobs:
       - run: python3 tests/apple_advisory_smoke.py
       - run: python3 tests/release_targets_smoke.py
       - run: python3 tests/macos_linkage.py --self-test
+      - run: python3 tests/macos_launchagent_render.py
       - run: python3 tests/debian_smoke.py
       - run: python3 tests/rpm_cve_smoke.py
       - name: Probe live Fedora, AlmaLinux and Rocky updateinfo metadata
@@ -194,9 +195,7 @@ jobs:
           /usr/bin/perl -c deploy/macos-verify-release.pl
           plutil -lint deploy/ru.isec.update.updater.plist
           plutil -lint deploy/ru.isec.update.agent.plist
-          cp deploy/ru.isec.update.agent.plist /tmp/isec-test.plist
-          plutil -replace ProgramArguments.3 -string "$HOME/.config/isec-update/agent.json" /tmp/isec-test.plist
-          plutil -lint /tmp/isec-test.plist
+          python3 tests/macos_launchagent_render.py
           target/debug/isec-agent inventory-json > /tmp/isec-macos-inventory.json
           python3 - <<'PY'
           import json,subprocess
@@ -208,9 +207,9 @@ jobs:
           assert any(s['source']=='apple_updates' and s['state'] in ('ok','unavailable') for s in i['sources']),i['sources']
           print('Mac inventory:',i['os_version'],i['arch'],[(s['source'],s['state']) for s in i['sources']])
           PY
-      - name: Verify real native macOS initial and full inventory delivery
+      - name: Verify real launchd startup, legacy arguments and automatic macOS inventory delivery
         run: python3 tests/macos_inventory_delivery.py
-        timeout-minutes: 7
+        timeout-minutes: 9
       - name: Build, ad-hoc sign and stage both macOS pilot bundles
         id: macbundle
         run: |
@@ -232,10 +231,10 @@ jobs:
             codesign --verify --strict "$out/isec-agent"
             python3 tests/macos_linkage.py "$out/isec-agent"
             target/debug/isec-server sign-agent-target "$keydir/key/private.pkcs8" "$out/isec-agent" "$version" macos "$target_arch" "$keydir/published"
-            cp deploy/ru.isec.update.agent.plist deploy/install-macos-agent.sh README.md "$out/"
+            cp deploy/ru.isec.update.agent.plist deploy/macos-render-launchagent.pl deploy/install-macos-agent.sh README.md "$out/"
             printf '%s\n' "$version" > "$out/VERSION"
             printf '%s\n' "$arch" > "$out/ARCH"
-            (cd "$out" && shasum -a 256 isec-agent ru.isec.update.agent.plist install-macos-agent.sh VERSION ARCH > SHA256SUMS)
+            (cd "$out" && shasum -a 256 isec-agent ru.isec.update.agent.plist macos-render-launchagent.pl install-macos-agent.sh VERSION ARCH > SHA256SUMS)
             if [ "$arch" = "$(uname -m)" ]; then test "$("$out/isec-agent" --version)" = "$version"; fi
           done
           rm -rf "$keydir"

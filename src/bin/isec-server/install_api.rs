@@ -26,6 +26,7 @@ pub(super) async fn script()->impl IntoResponse{
     let mac=include_str!("../../../deploy/install-macos-online.sh")
         .replace("@@MAC_VERIFY@@",include_str!("../../../deploy/macos-verify-release.pl").trim_end())
         .replace("@@MAC_AGENT_PLIST@@",include_str!("../../../deploy/ru.isec.update.agent.plist").trim_end())
+        .replace("@@MAC_RENDER@@",include_str!("../../../deploy/macos-render-launchagent.pl").trim_end())
         .replace("@@MAC_UPDATER_PLIST@@",include_str!("../../../deploy/ru.isec.update.updater.plist").trim_end())
         .replace("@@MAC_SUPERVISOR@@",include_str!("../../../deploy/isec-macos-supervisor.sh").trim_end());
     // Compound command parses completely before either installer starts.

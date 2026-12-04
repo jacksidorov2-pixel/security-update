@@ -142,6 +142,25 @@ async fn enroll(mut args:impl Iterator<Item=String>)->Result<(),Error>{
     Ok(())
 }
 fn unprivileged()->Result<(),Error>{if !cfg!(any(target_os="linux",target_os="macos")){return Err("only Linux and macOS are supported".into())}let id=if Path::new("/usr/bin/id").is_file(){"/usr/bin/id"}else{"/bin/id"};let r=std::process::Command::new(id).arg("-u").output()?;if !r.status.success()||String::from_utf8_lossy(&r.stdout).trim()=="0"{return Err("do not start the agent as root; run under the employee or a dedicated unprivileged account".into())}Ok(())}
+// Old macOS installers mutated an array element in the LaunchAgent plist.
+// Accept ONLY the known template placeholder duplicated next to the real
+// employee config, and only for the unprivileged macOS background command.
+// Do not accept arbitrary trailing arguments or weaken privileged commands.
+fn config_arg(command:&str,mut args:impl Iterator<Item=String>,mac:bool)->Result<PathBuf,Error>{
+    if args.next().as_deref()!=Some("--config"){return Err("--config is required".into())}
+    let path=PathBuf::from(args.next().ok_or("config path is required")?);
+    let Some(extra)=args.next()else{return Ok(path)};
+    if mac&&command=="run"&&args.next().is_none(){
+        let placeholder=Path::new("/Users/REPLACE_ME/.config/isec-update/agent.json");
+        let extra=PathBuf::from(extra);
+        let real=if path==placeholder{Some(extra.as_path())}else if extra==placeholder{Some(path.as_path())}else{None};
+        if let Some(real)=real.filter(|p|p.is_absolute()&&*p!=placeholder&&p.ends_with(".config/isec-update/agent.json")){
+            eprintln!("Legacy macOS LaunchAgent placeholder ignored; rerun the signed installer to repair the plist.");
+            return Ok(real.to_owned())
+        }
+    }
+    Err("unexpected arguments (expected exactly --config PATH)".into())
+}
 #[tokio::main]async fn main()->Result<(),Error>{
     let mut args=std::env::args().skip(1);let command=args.next().unwrap_or_else(||"help".into());if command=="--version"{
         // black_box keeps the exact independent identity in stripped/LTO
@@ -149,9 +168,10 @@ fn unprivileged()->Result<(),Error>{if !cfg!(any(target_os="linux",target_os="ma
         let identity=std::hint::black_box(concat!("\0ISEC-AGENT-IDENTITY-V1:",env!("CARGO_PKG_VERSION"),"\0"));
         let v=identity.strip_prefix(isec_update_center::release::IDENTITY_PREFIX).and_then(|v|v.strip_suffix('\0')).ok_or("invalid embedded agent identity")?;
         println!("{v}");return Ok(())
-    }if command=="inventory-json"{unprivileged()?;if args.next().is_some(){return Err("unexpected arguments".into())}println!("{}",serde_json::to_string(&inventory::collect().await)?);return Ok(())}if command=="managed-health"{if args.next().is_some(){return Err("managed-health accepts no arguments".into())}return self_update::health()}if command=="managed-migrate"{if args.next().is_some(){return Err("managed-migrate accepts no arguments".into())}return self_update::migrate_legacy()}if command=="managed-update"{if args.next().is_some(){return Err("managed-update accepts no arguments".into())}return self_update::managed().await}if command=="help"||command=="--help"{println!("isec-agent enroll --server https://updates.example.internal --config /path/to/agent.json\nisec-agent run|once|pending|update|refresh --config /path/to/agent.json\nmanaged-update (root system service only)\nplan-native-zypper --stdin-plan (local root, dry-run only)\nAPT/Snap/RPM/Flatpak/Apple softwareupdate installation requires explicit local consent and native authentication.");return Ok(())}if command=="apply-native-apple"{return macos_native::apply(args).await}if command=="apply-native-apt"{return native::apply_native(args).await}if command=="plan-native-rpm"{return native::plan_rpm(args).await}if command=="plan-native-zypper"{return native::plan_zypper(args).await}if command=="plan-native-flatpak"{return native::plan_flatpak(args).await}if command=="enroll"{unprivileged()?;return enroll(args).await}if !matches!(command.as_str(),"run"|"once"|"pending"|"update"|"refresh"){return Err("unknown command".into())}if args.next().as_deref()!=Some("--config"){return Err("--config is required".into())}let p=PathBuf::from(args.next().ok_or("config path is required")?);if args.next().is_some(){return Err("unexpected arguments".into())}unprivileged()?;let mut agent=Agent::new(read_config(&p)?)?;
+    }if command=="inventory-json"{unprivileged()?;if args.next().is_some(){return Err("unexpected arguments".into())}println!("{}",serde_json::to_string(&inventory::collect().await)?);return Ok(())}if command=="managed-health"{if args.next().is_some(){return Err("managed-health accepts no arguments".into())}return self_update::health()}if command=="managed-migrate"{if args.next().is_some(){return Err("managed-migrate accepts no arguments".into())}return self_update::migrate_legacy()}if command=="managed-update"{if args.next().is_some(){return Err("managed-update accepts no arguments".into())}return self_update::managed().await}if command=="help"||command=="--help"{println!("isec-agent enroll --server https://updates.example.internal --config /path/to/agent.json\nisec-agent run|once|pending|update|refresh --config /path/to/agent.json\nmanaged-update (root system service only)\nplan-native-zypper --stdin-plan (local root, dry-run only)\nAPT/Snap/RPM/Flatpak/Apple softwareupdate installation requires explicit local consent and native authentication.");return Ok(())}if command=="apply-native-apple"{return macos_native::apply(args).await}if command=="apply-native-apt"{return native::apply_native(args).await}if command=="plan-native-rpm"{return native::plan_rpm(args).await}if command=="plan-native-zypper"{return native::plan_zypper(args).await}if command=="plan-native-flatpak"{return native::plan_flatpak(args).await}if command=="enroll"{unprivileged()?;return enroll(args).await}if !matches!(command.as_str(),"run"|"once"|"pending"|"update"|"refresh"){return Err("unknown command".into())}let p=config_arg(&command,args,cfg!(target_os="macos"))?;unprivileged()?;let mut agent=Agent::new(read_config(&p)?)?;
     if cfg!(target_os="macos"){let parent=p.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or(Path::new("."));agent.mac_lock=Some(parent.join("inventory.lock"));}
     match command.as_str(){"once"=>{if agent.approved().await?{agent.send_inventory().await?;agent.poll().await?}else{println!("Ожидает одобрения в портале.")}},"pending"=>println!("{}",serde_json::to_string_pretty(&agent.patch_pending().await?)?),"update"=>agent.local_patch(true,&p).await?,"refresh"=>agent.refresh_indexes().await?,"run"=>{
+        println!("Background agent started (version {})",env!("CARGO_PKG_VERSION"));
         let installed=self_update::installed_path();
         let identity=installed.as_deref().and_then(self_update::executable_identity);
         let worker=agent.clone();
@@ -184,6 +204,19 @@ fn unprivileged()->Result<(),Error>{if !cfg!(any(target_os="linux",target_os="ma
     },_=>unreachable!()}Ok(())
 }
 #[cfg(test)]mod tests{use super::*;
+#[test]fn mac_launchagent_legacy_argument_compatibility(){
+    let real="/Users/Test User/.config/isec-update/agent.json";
+    let old="/Users/REPLACE_ME/.config/isec-update/agent.json";
+    let parse=|command:&str,tail:&[&str],mac|config_arg(command,tail.iter().map(|s|s.to_string()),mac);
+    assert_eq!(parse("run",&["--config",real],true).unwrap(),PathBuf::from(real));
+    for args in [["--config",real,old],["--config",old,real]]{
+        assert_eq!(parse("run",&args,true).unwrap(),PathBuf::from(real));
+        assert!(parse("run",&args,false).is_err());
+        assert!(parse("once",&args,true).is_err());
+    }
+    for args in [vec!["--config",real,"--other"],vec!["--config",real,real],vec!["--config",old,old],vec!["--config",old,"/tmp/agent.json"],vec!["--config",real,old,"--other"]]{assert!(parse("run",&args,true).is_err())}
+}
+
 #[test]fn inventory_file_serializes_processes(){
     let d=tempfile::tempdir().unwrap();
     use std::os::unix::fs::PermissionsExt;
