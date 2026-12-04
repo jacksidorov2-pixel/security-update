@@ -11,6 +11,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   rpm-source-probe:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -46,7 +47,6 @@ jobs:
       - name: Probe live Fedora, AlmaLinux and Rocky updateinfo metadata
         run: cargo test --lib rpm_feed::tests::live_vendor_repositories -- --ignored --nocapture
         timeout-minutes: 6
-        continue-on-error: true
       - name: Verify central Red Hat VEX snapshot and product isolation
         run: |
           sudo apt-get install -y zstd

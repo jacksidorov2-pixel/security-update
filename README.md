@@ -1,14 +1,14 @@
-# ISEC Security Update Center · 0.7.6
+# ISEC Security Update Center · 0.7.7
 
 Самостоятельный пилот центра управления уязвимостями и обновлениями на Rust.
 Один сервер и кроссплатформенный агент. В этой версии нативная установка реализована для **APT/Snap на поддерживаемых Debian-подобных системах и точных RPM-транзакций DNF4/DNF5 и Flatpak system/user в пилотном режиме**. Оценка CVE для Ubuntu и Debian APT, а также частичные результаты Fedora/RHEL DNF. Инвентаризация Linux/macOS,
 регистрация, HTTPS и существующие данные сохраняются. Никаких внешних
 updater-скриптов, удалённых shell-команд или интеграции с Lansweeper.
 
-## Быстрая установка агента Linux (0.7.6)
+## Быстрая установка агента Linux (0.7.7)
 
-На VPS обновите сервер до 0.7.6. Один раз опубликуйте подписанную сборку агента
-0.7.6 (для старых агентов совместимость сохраняется) (см. раздел о публикации релизов ниже): нужен `current.json`, соответствующий
+На VPS обновите сервер до 0.7.7. Один раз опубликуйте подписанную сборку агента
+0.7.7 (для старых агентов совместимость сохраняется) (см. раздел о публикации релизов ниже): нужен `current.json`, соответствующий
 бинарник `.bin` и `agent-release.pub` в `/var/lib/isec-update/agent-releases`.
 Используйте **существующий** приватный ключ подписи, не передавайте его сотрудникам.
 Сервер отдаёт установщик по HTTPS на агентском порту 8443, а подписанный бинарник
@@ -42,6 +42,10 @@ curl -q --proto '=https' --tlsv1.2 -fsS 'https://185.228.72.254:8443/install.sh'
 Поддерживаются Linux с systemd, публично доверенным сертификатом HTTPS, curl,
 Python 3, OpenSSL, runuser; пока публикуется сборка x86_64. Установка macOS
 будет отдельным этапом. Для графических запросов на Ubuntu нужны zenity и pkexec.
+
+## Исправление 0.7.7 — формат Fedora updateinfo
+
+В живых Fedora 44 updateinfo отсутствуют отдельные ссылки `type=cve`: номера CVE публикуются в начале заголовков ссылок Red Hat Bugzilla внутри security advisories. Сервер распознаёт только явные ведущие CVE с проверяемым форматом ссылки и области Fedora (если указана); другие релизы и произвольный текст исключаются. Это остаётся предварительным сопоставлением, не основанием для назначения RPM-исправления. Fedora, AlmaLinux и Rocky проверяются отдельным живым тестом в CI. 
 
 ## Новое в 0.7.6 — актуальное имя устройства и центральный RPM updateinfo
 
@@ -281,7 +285,7 @@ curl -fsS http://127.0.0.1:8080/healthz; echo
 sudo journalctl -u isec-server -n 40 --no-pager
 ```
 
-Ожидается `"version":"0.7.6"`. Старый `ISEC_INGEST_TOKEN` или
+Ожидается `"version":"0.7.7"`. Старый `ISEC_INGEST_TOKEN` или
 `ISEC_UPDATER_BUNDLE` в env игнорируются. Удалять прежние данные не нужно.
 Ожидайте лог `Canonical Ubuntu OSV feed refreshed` (может занять
 несколько минут и сотни МБ диска). Если база недоступна, портал работает,
@@ -540,14 +544,14 @@ root-конфигурацию. Обычная user unit по-прежнему и
 пользовательский agent.json. Для первоначальной установки допустимо
 использовать штатные средства управления рабочими станциями/EDR.
 
-**3. Публикация сборки на VPS (например, 0.7.6):**
+**3. Публикация сборки на VPS (например, 0.7.7):**
 
 Перенесите именно бинарник будущей сборки в каталог оператора, проверьте
 его происхождение и версию (`./isec-agent --version`; для другой
 архитектуры сверяйте метаданные сборки). Затем подпишите и опубликуйте:
 
 ```bash
-/usr/local/bin/isec-server sign-agent-release ~/isec-release-key/private.pkcs8 ./isec-agent 0.7.6 x86_64 ~/isec-published
+/usr/local/bin/isec-server sign-agent-release ~/isec-release-key/private.pkcs8 ./isec-agent 0.7.7 x86_64 ~/isec-published
 sudo install -d -o root -g isec-update -m 750 /var/lib/isec-update/agent-releases
 sudo install -o root -g isec-update -m 640 ~/isec-release-key/agent-release.pub /var/lib/isec-update/agent-releases/agent-release.pub
 sudo install -o root -g isec-update -m 640 ~/isec-published/*.bin /var/lib/isec-update/agent-releases/

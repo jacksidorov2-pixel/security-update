@@ -8,7 +8,7 @@ use serde_json::{Value,json};
 use sha2::{Digest,Sha256,Sha512};
 use std::{cmp::Ordering,collections::{BTreeMap,BTreeSet},io::Read,path::{Path,PathBuf},time::Duration};
 
-const MAX_XML:usize=64*1024*1024;
+const MAX_XML:usize=128*1024*1024;
 const MAX_REPOMD:usize=1024*1024;
 const MAX_DOWNLOAD:usize=32*1024*1024;
 const MAX_ROWS:usize=300_000;
@@ -94,7 +94,38 @@ fn unpack(raw:&[u8],e:&RepoData)->Result<Vec<u8>,Error>{
     id:String,#[serde(default)]severity:String,references:Option<References>,pkglist:Option<PkgList>
 }
 #[derive(Deserialize)]struct References{#[serde(rename="reference",default)]rows:Vec<Reference>}
-#[derive(Deserialize)]struct Reference{#[serde(rename="@type")]kind:String,#[serde(rename="@id",default)]id:String}
+#[derive(Deserialize)]struct Reference{
+    #[serde(rename="@type")]kind:String,#[serde(rename="@id",default)]id:String,
+    #[serde(rename="@title",default)]title:String,#[serde(rename="@href",default)]href:String
+}
+// Fedora Bodhi updateinfo can publish CVEs as leading identifiers in
+// Red Hat Bugzilla titles rather than type="cve" references. Accept only
+// an explicit CVE at the beginning of a vendor-linked bug title. Do not
+// search arbitrary body text or follow third-party URLs. A title explicitly
+// restricted to another Fedora release is not evidence for this scope.
+fn reference_cves(r:Reference,scope:&Scope)->Vec<String>{
+    if r.kind=="cve"&&ve::cve(&r.id){return vec![r.id]}
+    if scope.vendor!="fedora"||r.kind!="bugzilla"||r.id.is_empty()||r.id.len()>16||!r.id.bytes().all(|b|b.is_ascii_digit()){
+        return vec![]
+    }
+    let valid_href=r.href==format!("https://bugzilla.redhat.com/show_bug.cgi?id={}",r.id)
+        ||r.href==format!("https://bugzilla.redhat.com/{}",r.id);
+    if !valid_href{return vec![]}
+    if let Some((_,tail))=r.title.rsplit_once("[fedora-"){
+        if let Some((tag,_))=tail.split_once(']'){
+            if tag!="all"&&tag!=scope.release{return vec![]}
+        }
+    }
+    // A sequence of leading CVE identifiers separated by commas, spaces or
+    // slashes is allowed. Stop after the first non-CVE token.
+    let mut ids=Vec::new();
+    for token in r.title.trim_start().split(|c:char|c.is_ascii_whitespace()||matches!(c,','|'/'|':'|';')){
+        if token.is_empty(){continue}
+        if !ve::cve(token){break}
+        ids.push(token.to_owned());if ids.len()>=32{break}
+    }
+    ids
+}
 #[derive(Deserialize)]struct PkgList{#[serde(rename="collection",default)]collections:Vec<Collection>}
 #[derive(Deserialize)]struct Collection{module:Option<serde::de::IgnoredAny>,#[serde(rename="package",default)]packages:Vec<Rpm>}
 #[derive(Deserialize)]struct Rpm{#[serde(rename="@name")]name:String,#[serde(rename="@arch")]arch:String,#[serde(rename="@epoch",default)]epoch:String,#[serde(rename="@version")]version:String,#[serde(rename="@release")]release:String}
@@ -113,7 +144,7 @@ fn parse(raw:&[u8],scope:&Scope,repo:&str)->Result<BTreeSet<RpmAdvisory>,Error>{
     for a in doc.updates{
         if a.kind!="security"||!a.id.starts_with(prefix)||!matches!(a.status.as_str(),"stable"|"final"){continue}
         let sev=match a.severity.trim().to_ascii_lowercase().as_str(){"critical"=>"critical","important"|"high"=>"high","moderate"|"medium"=>"medium","low"=>"low",_=>"unknown"};
-        let cves=a.references.into_iter().flat_map(|x|x.rows).filter(|r|r.kind=="cve"&&ve::cve(&r.id)).map(|r|r.id).collect::<BTreeSet<_>>();
+        let cves=a.references.into_iter().flat_map(|x|x.rows).flat_map(|r|reference_cves(r,scope)).collect::<BTreeSet<_>>();
         if cves.is_empty(){continue}
         for c in a.pkglist.into_iter().flat_map(|x|x.collections){
             if c.module.is_some(){continue}
@@ -254,9 +285,23 @@ pub fn assess(path:&Path,i:&Inventory,limit:usize)->Value{
         let state=SyncState::new(true);
         let scope=|vendor:&str,release:&str|Scope{vendor:vendor.into(),release:release.into(),arch:"x86_64".into()};
         let (fedora,almalinux,rocky)=tokio::join!(fetch(scope("fedora","44"),&state),fetch(scope("almalinux","9"),&state),fetch(scope("rocky","9"),&state));
+        let mut errors=Vec::new();
         for (vendor,r) in [("fedora",fedora),("almalinux",almalinux),("rocky",rocky)]{
-            match r{Ok(rows)=>println!("{vendor}: {} security advisory entries",rows.len()),Err(e)=>panic!("{vendor}: {e}")}
+            match r{Ok(rows)=>println!("{vendor}: {} security advisory entries",rows.len()),Err(e)=>{eprintln!("{vendor}: {e}");errors.push(format!("{vendor}: {e}"));}}
         }
+        assert!(errors.is_empty(),"{}",errors.join("; "));
+    }
+    #[test]fn fedora_bugzilla_title_scope(){
+        let s=Scope{vendor:"fedora".into(),release:"44".into(),arch:"x86_64".into()};
+        let r=|title:&str,href:&str|Reference{kind:"bugzilla".into(),id:"2543327".into(),title:title.into(),href:href.into()};
+        let href="https://bugzilla.redhat.com/show_bug.cgi?id=2543327";
+        assert_eq!(reference_cves(r("CVE-2026-68911 demo: fix [fedora-all]",href),&s),vec!["CVE-2026-68911"]);
+        assert_eq!(reference_cves(r("CVE-2026-68911, CVE-2026-68912 demo [fedora-44]",href),&s).len(),2);
+        assert!(reference_cves(r("CVE-2026-68911 demo [fedora-43]",href),&s).is_empty());
+        assert!(reference_cves(r("Unrelated mention CVE-2026-68911",href),&s).is_empty());
+        assert!(reference_cves(r("CVE-2026-68911 fake","https://example.invalid/2543327"),&s).is_empty());
+        let xml=br#"<updates><update type="security" status="stable"><id>FEDORA-2026-test</id><severity>Moderate</severity><references><reference type="bugzilla" id="2543327" href="https://bugzilla.redhat.com/show_bug.cgi?id=2543327" title="CVE-2026-68911 demo: fix [fedora-all]"/></references><pkglist><collection><package name="demo" arch="noarch" epoch="0" version="2" release="1.fc44"/></collection></pkglist></update></updates>"#;
+        let entries=parse(xml,&s,"updates").unwrap();assert_eq!(entries.len(),1);assert_eq!(entries.iter().next().unwrap().cve,"CVE-2026-68911");
     }
     #[test]fn vendor_scope_and_checksum(){
         let s=Scope{vendor:"fedora".into(),release:"44".into(),arch:"x86_64".into()};
