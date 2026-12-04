@@ -1,5 +1,5 @@
-//! Local, root-authorized Zypper dry-run diagnostic. Never commits a transaction.
-//! Remote assignment/apply remains disabled on SUSE: a preview is not a replay.
+//! Exact Zypper preview and same-process interactive transaction gate.
+//! The root helper sends a single affirmative response only after verifying the live summary.
 use super::{inventory,Error,Duration};
 use isec_update_center::{Inventory,MAX_PACKAGES,patch::{self,Plan,PatchSource,Update}};
 use quick_xml::{events::{BytesStart,Event},Reader};
@@ -21,7 +21,8 @@ fn attributes(e:&BytesStart<'_>,reader:&Reader<&[u8]>)->Option<BTreeMap<String,S
 /// Only ordinary package installs and strictly increasing upgrades qualify.
 /// Every other action group, incomplete summary, repository warning or unexpected prompt
 /// makes the preview unavailable. Never use free-form progress text as a plan.
-fn summary(raw:&str)->Option<Plan>{
+fn summary(raw:&str)->Option<Plan>{parse_summary(raw,None)}
+fn parse_summary(raw:&str,trusted:Option<&BTreeSet<String>>)->Option<Plan>{
     if raw.len()>patch::MAX_PLAN_JSON{return None}
     let mut reader=Reader::from_str(raw);
     let mut path=Vec::<String>::new();
@@ -30,6 +31,8 @@ fn summary(raw:&str)->Option<Plan>{
     let mut complete=false;
     let mut prompted=false;
     let mut skipped_check=false;
+    let mut prompt_text=String::new();
+    let mut prompt_options=BTreeSet::new();
     let mut groups=BTreeSet::new();
     let mut rows=BTreeMap::<String,Update>::new();
     loop{
@@ -43,6 +46,9 @@ fn summary(raw:&str)->Option<Plan>{
                 continue
             }
             Event::DocType(_)=>return None,
+            Event::Text(t) if trusted.is_some()&&path.as_slice()==["stream","prompt","text"]=>{
+                prompt_text.push_str(std::str::from_utf8(t.as_ref()).ok()?);continue
+            }
             Event::Text(t) if path.is_empty()||path.as_slice()==["stream"]||path.iter().any(|x|x=="install-summary")&&path.last().is_none_or(|x|x!="description")=>{
                 if !t.as_ref().iter().all(|b|b.is_ascii_whitespace()){return None}
                 continue
@@ -68,7 +74,8 @@ fn summary(raw:&str)->Option<Plan>{
             let arch=a.get("arch")?;
             let key=format!("{}.{}",a.get("name")?,arch);
             let repository=a.get("repository")?;
-            if !patch::rpm_name(&key)||repository.is_empty()||repository=="@System"||repository.chars().any(char::is_control){return None}
+            if !patch::rpm_name(&key)||repository.is_empty()||repository=="@System"||repository.chars().any(char::is_control)
+                ||trusted.is_some_and(|repos|!repos.contains(repository)){return None}
             let target=patch::normalize_evr(a.get("edition")?)?;
             let installed=if path[2]=="to-upgrade"{
                 if a.get("arch-old")?!=arch{return None}
@@ -83,6 +90,16 @@ fn summary(raw:&str)->Option<Plan>{
         }else if path.iter().any(|x|x=="install-summary"){return None}
         if path.as_slice()==["stream"]&&!matches!(name.as_str(),"message"|"progress"|"prompt"|"install-summary"|"fileconflict-summary"){return None}
         if path.as_slice()==["stream","fileconflict-summary"]&&name!="message"{return None}
+        if trusted.is_some(){
+            if name=="fileconflict-summary"{return None}
+            if path.as_slice()==["stream","prompt"]{
+                match name.as_str(){
+                    "text" if !empty=>{},
+                    "option" if empty=>{if !prompt_options.insert(a.get("value")?.clone()){return None}},
+                    _=>return None,
+                }
+            }else if path.iter().any(|x|x=="prompt"){return None}
+        }
         if name=="message"&&a.get("type").map(String::as_str)!=Some("info"){
             // A cache-only dry-run cannot check files in undownloaded RPMs.
             // Permit ONLY this documented post-summary warning, never solver
@@ -112,6 +129,13 @@ fn summary(raw:&str)->Option<Plan>{
         if !empty{path.push(name)}
     }
     if !path.is_empty()||roots!=1||!complete||expected!=Some(rows.len()){return None}
+    if trusted.is_some(){
+        // The same id is also used for post-install notifications. Only the
+        // initial Continue prompt with the standard yes/no choices qualifies.
+        let lines:Vec<_>=prompt_text.lines().map(str::trim).collect();
+        if !prompted||!prompt_options.contains("y")||!prompt_options.contains("n")
+            ||!matches!(lines.as_slice(),["Continue?"]|["Backend:  classic_rpmtrans","Continue?"]|["Backend:  single_rpmtrans","Continue?"]){return None}
+    }
     let plan=Plan{updates:rows.into_values().collect()};
     patch::valid_plan(&plan).then_some(plan)
 }
@@ -145,9 +169,8 @@ pub(super) async fn preview(original:&Plan)->Result<Plan,Error>{
     if !id.status.success()||id.stdout!=b"0\n"{return Err("Zypper dry-run requires local administrator privileges".into())}
     let before=catalogue().await?;
     if !current(original,&before,true){return Err("Zypper plan no longer matches the complete cached inventory".into())}
-    let mut cmd=Command::new("/usr/bin/zypper");
-    cmd.env_clear().env("PATH","/usr/sbin:/usr/bin:/sbin:/bin").env("LC_ALL","C").env("LANG","C").env("HOME","/root").current_dir("/")
-        .args(["--non-interactive","--no-refresh","--xmlout","update","--dry-run","--no-recommends","--"])
+    let mut cmd=zypper_command();
+    cmd.args(["--non-interactive","--no-refresh","--xmlout","update","--dry-run","--no-recommends","--no-force-resolution","--no-allow-downgrade","--no-allow-name-change","--no-allow-arch-change","--no-allow-vendor-change","--"])
         .args(original.updates.iter().map(|u|format!("{}={}",u.name,u.target)))
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let mut child=cmd.spawn()?;
@@ -171,6 +194,122 @@ pub(super) async fn preview(original:&Plan)->Result<Plan,Error>{
     let after=catalogue().await?;
     if !current(original,&after,true)||!current(&plan,&after,false){return Err("Zypper RPM state changed during preview".into())}
     Ok(plan)
+}
+
+fn zypper_command()->Command{
+    let mut cmd=Command::new("/usr/bin/zypper");
+    cmd.env_clear().env("PATH","/usr/sbin:/usr/bin:/sbin:/bin").env("LC_ALL","C").env("LANG","C").env("HOME","/root").current_dir("/")
+        .stdin(Stdio::null()).kill_on_drop(true);
+    cmd
+}
+/// Refuse repositories with disabled signature checking. The normal libzypp
+/// trust policy is unchanged: signed metadata authenticates RPM checksums;
+/// without trusted metadata, packages need valid signatures. No trust
+/// questions or unsigned exceptions are accepted by the transaction gate.
+fn trusted_repos(raw:&str)->Option<BTreeSet<String>>{
+    if raw.len()>patch::MAX_PLAN_JSON{return None}
+    let mut reader=Reader::from_str(raw);
+    let mut path=Vec::<String>::new();
+    let mut roots=0;let mut lists=0;
+    let mut seen=BTreeSet::new();let mut trusted=BTreeSet::new();
+    loop{
+        let (e,empty)=match reader.read_event().ok()?{
+            Event::Start(e)=>(e,false),Event::Empty(e)=>(e,true),
+            Event::End(e)=>{if path.pop()?.as_bytes()!=e.name().as_ref(){return None}continue},
+            Event::DocType(_)=>return None,Event::Eof=>break,_=>continue
+        };
+        let name=std::str::from_utf8(e.name().as_ref()).ok()?.to_owned();
+        if path.len()>16{return None}
+        let a=attributes(&e,&reader)?;
+        match path.as_slice(){
+            []=>{if name!="stream"||roots!=0||empty{return None}roots+=1;},
+            [root] if root=="stream"=>{
+                if name=="repo-list"&&!empty{lists+=1}
+                else if name!="message"||a.get("type").map(String::as_str)!=Some("info"){return None}
+            },
+            [root,list] if root=="stream"&&list=="repo-list"=>{
+                if name!="repo"{return None}
+                let alias=a.get("alias")?.clone();
+                if alias.is_empty()||alias.chars().any(char::is_control)||!seen.insert(alias.clone()){return None}
+                match a.get("enabled")?.as_str(){
+                    "0"=>{},
+                    "1"=>{
+                        if a.get("gpgcheck")?=="1"&&a.get("repo_gpgcheck")?=="1"
+                            &&a.get("raw_repo_gpgcheck").is_none_or(|v|v!="0")
+                            &&a.get("raw_pkg_gpgcheck").is_none_or(|v|v!="0"){trusted.insert(alias);}
+                        else{return None}
+                    },
+                    _=>return None
+                }
+            },
+            [root,list,repo] if root=="stream"&&list=="repo-list"&&repo=="repo"=>{
+                if !matches!(name.as_str(),"url"|"extra"){return None}
+            },
+            _=>return None
+        }
+        if !empty{path.push(name)}
+    }
+    if roots!=1||lists!=1||!path.is_empty()||trusted.is_empty(){return None}
+    Some(trusted)
+}
+fn global_gpg_policy(raw:&str)->bool{
+    // Reject explicitly relaxed global policy, including INI inline comments.
+    // The configuration remains entirely under local administrator control.
+    raw.lines().all(|line|{
+        let line=line.trim();if line.starts_with('#')||line.starts_with(';'){return true}
+        let Some((key,value))=line.split_once('=')else{return true};
+        if !matches!(key.trim(),"gpgcheck"|"repo_gpgcheck"|"pkg_gpgcheck"){return true}
+        let v=value.split(['#',';']).next().unwrap_or("").trim().to_ascii_lowercase();
+        matches!(v.as_str(),"1"|"yes"|"true"|"on")
+    })
+}
+async fn verify_repos()->Result<BTreeSet<String>,Error>{
+    let conf=std::fs::read_to_string("/etc/zypp/zypp.conf")?;
+    if conf.len()>1024*1024||!global_gpg_policy(&conf){return Err("Zypper signature policy is relaxed; installation blocked".into())}
+    let out=tokio::time::timeout(Duration::from_secs(30),zypper_command().args(["--non-interactive","--no-refresh","--xmlout","repos"]).output()).await??;
+    if !out.status.success()||!out.stderr.iter().all(|b|b.is_ascii_whitespace()){return Err("Zypper repository trust could not be verified".into())}
+    trusted_repos(std::str::from_utf8(&out.stdout)?).ok_or_else(||"Zypper enabled repository signature policy could not be verified".into())
+}
+pub(super) async fn apply(original:&Plan,effective:&Plan)->Result<(),Error>{
+    use tokio::io::AsyncWriteExt;
+    if !original_valid(original)||(!patch::same_plan(original,effective)&&!patch::extends_plan(original,effective)){
+        return Err("invalid approved Zypper transaction".into())
+    }
+    let before=catalogue().await?;
+    if !current(original,&before,true)||!current(effective,&before,false){return Err("Zypper versions changed after consent".into())}
+    let trusted=verify_repos().await?;
+    let mut cmd=Command::new("/usr/bin/python3");
+    cmd.env_clear().env("PATH","/usr/sbin:/usr/bin:/sbin:/bin").env("LC_ALL","C").env("LANG","C").env("HOME","/root").current_dir("/")
+        .args(["-I","-c",include_str!("zypper_pty.py")])
+        .args(original.updates.iter().map(|u|format!("{}={}",u.name,u.target)))
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+    // The transport owns its child. On refusal/EOF it cancels before commit.
+    // Once approved it waits for the real transaction rather than killing RPM.
+    let mut child=cmd.spawn()?;
+    let mut input=child.stdin.take().ok_or("missing Zypper decision pipe")?;
+    let mut output=child.stdout.take().ok_or("missing Zypper summary pipe")?;
+    let resolved=tokio::time::timeout(Duration::from_secs(125),async{
+        let size=output.read_u32().await? as usize;
+        if size==0||size>patch::MAX_PLAN_JSON{return Err::<Plan,Error>("invalid Zypper confirmation size".into())}
+        let mut bytes=vec![0;size];output.read_exact(&mut bytes).await?;
+        let mut raw=String::from_utf8(bytes)?;
+        if !raw.trim_end().ends_with("</prompt>"){return Err("missing native confirmation".into())}
+        raw.push_str("</stream>");
+        let actual=parse_summary(&raw,Some(&trusted)).ok_or("unsafe or unexpected Zypper live transaction")?;
+        if !patch::same_plan(effective,&actual){return Err("Zypper live transaction differs from the consented exact plan".into())}
+        Ok(actual)
+    }).await;
+    let reason=match resolved{Ok(Ok(_))=>None,Ok(Err(e))=>Some(e),Err(_)=>Some("Zypper native confirmation timed out".into())};
+    if let Some(e)=reason{
+        drop(input);let _=child.wait().await;
+        return Err(e)
+    }
+    // Only the original update process is released, once, after comparison.
+    let sent=input.write_all(b"y").await;drop(input);
+    let status=child.wait().await?;
+    sent?;
+    if !status.success(){return Err(format!("Zypper transaction exited {}",status.code().unwrap_or(-1)).into())}
+    Ok(())
 }
 
 #[cfg(test)]
@@ -198,6 +337,19 @@ mod tests{
         assert!(summary(&with_warning).is_some());
         assert!(summary(&with_warning.replace("1 package had","2 package had")).is_none());
         assert!(summary(&with_warning.replace("because it is not yet download.","because repository was skipped.")).is_none());
+    }
+    #[test]fn interactive_prompt_trust_and_plan(){
+        let good=xml(&upgrade(),1).replace("<text>Continue?</text>","<text>Backend:  classic_rpmtrans\nContinue?</text><option value=\"y\"/><option value=\"n\"/>");
+        let repos=BTreeSet::from(["fixture".to_owned()]);
+        assert!(parse_summary(&good,Some(&repos)).is_some());
+        assert!(parse_summary(&good.replace("Continue?","View notifications?"),Some(&repos)).is_none());
+        assert!(parse_summary(&good.replace("repository=\"fixture\"","repository=\"untrusted\""),Some(&repos)).is_none());
+        assert!(parse_summary(&good.replace("<option value=\"y\"/>",""),Some(&repos)).is_none());
+        let signed=r#"<stream><repo-list><repo alias="fixture" enabled="1" gpgcheck="1" repo_gpgcheck="1" pkg_gpgcheck="1"><url>dir:/fixture</url></repo></repo-list></stream>"#;
+        assert_eq!(trusted_repos(signed),Some(repos));
+        assert!(trusted_repos(&signed.replace("gpgcheck=\"1\"","gpgcheck=\"0\"")).is_none());
+        assert!(global_gpg_policy("# gpgcheck=0\ngpgcheck = on"));
+        assert!(!global_gpg_policy("pkg_gpgcheck = off"));
     }
     #[test]fn rejects_unsafe_transactions(){
         let good=xml(&upgrade(),1);

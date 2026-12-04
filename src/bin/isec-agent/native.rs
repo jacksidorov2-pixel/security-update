@@ -39,7 +39,7 @@ fn apt_args(plan:&Plan,simulate:bool)->Vec<String>{
 fn display_plan(plan:&Plan)->String{
     let mut text=format!("Одобрено обновлений: {}\n\n",plan.updates.len());
     for u in &plan.updates{text.push_str(&format!("[{}] {}: {} → {}\n",u.source.as_str(),u.name,if u.installed.is_empty(){"новый пакет (зависимость)"}else{&u.installed},u.target));}
-    text.push_str("\nAPT, DNF и Flatpak при необходимости установят или обновят обязательные зависимости; точный список и результат будут переданы в ИБ. Если обнаружатся несовпадения плана, установка не начнётся. Удаление пакетов и принудительный переход на старые версии запрещены.\n\nСохраните работу. После установки может потребоваться перезагрузка.\n\nПодтвердите, что подключены к корпоративному VPN или офисной сети. Для установки может потребоваться пароль администратора.");
+    text.push_str("\nAPT, DNF, Zypper и Flatpak при необходимости установят или обновят обязательные зависимости; точный список и результат будут переданы в ИБ. Если обнаружатся несовпадения плана, установка не начнётся. Удаление пакетов и принудительный переход на старые версии запрещены.\n\nСохраните работу. После установки может потребоваться перезагрузка.\n\nПодтвердите, что подключены к корпоративному VPN или офисной сети. Для установки может потребоваться пароль администратора.");
     text
 }
 async fn prompt(plan:&Plan,ui:&LocalUi)->Result<Option<&'static str>,Error>{
@@ -99,7 +99,7 @@ async fn snap_inventory()->Inventory{
     inventory::collect_snap(&mut i).await;
     i
 }
-async fn preflight(plan:&Plan,resolve_rpm:bool)->Result<Plan,Error>{
+async fn preflight(plan:&Plan,resolve_rpm:bool,ui:Option<&LocalUi>)->Result<Plan,Error>{
     if !patch::valid_plan(plan){return Err("invalid approved plan".into())}
     let apt=patch::only_source(plan,PatchSource::Apt);
     let mut resolved=if apt.updates.is_empty(){Plan{updates:vec![]}}else{simulate(&apt).await?};
@@ -111,9 +111,14 @@ async fn preflight(plan:&Plan,resolve_rpm:bool)->Result<Plan,Error>{
     let rpm=patch::only_source(plan,PatchSource::Rpm);
     if !rpm.updates.is_empty(){
         let mut i=inventory::identity().await;inventory::collect_rpm(&mut i).await;
-        if !patch::matches_inventory(&rpm,&i){return Err("DNF installed or offered versions changed; re-scan and approve again".into())}
-        let rpm=if resolve_rpm{super::rpm_native::resolve(&rpm).await?}else{rpm};
-        if !patch::matches_installed(&rpm,&i){return Err("DNF dependency inventory differs from the resolved transaction".into())}
+        if !patch::matches_inventory(&rpm,&i){return Err("RPM installed or offered versions changed; re-scan and approve again".into())}
+        let rpm=if resolve_rpm{
+            if inventory::zypper_distro(i.distro_id.as_deref()){
+                let ui=ui.ok_or("Zypper must be resolved using the local administrator diagnostic")?;
+                preview_zypper_elevated(&rpm,ui).await?
+            }else{super::rpm_native::resolve(&rpm).await?}
+        }else{rpm};
+        if !patch::matches_installed(&rpm,&i){return Err("RPM dependency inventory differs from the resolved transaction".into())}
         resolved.updates.extend(rpm.updates);
     }
     for source in [PatchSource::FlatpakSystem,PatchSource::FlatpakUser]{
@@ -158,7 +163,7 @@ async fn install(original:&Plan,plan:&Plan,ui:&LocalUi)->Result<(i32,String),Err
     }
     Ok((0,String::new()))
 }
-async fn install_elevated(original:&Plan,plan:&Plan,ui:&LocalUi)->Result<(i32,String),Error>{
+fn elevated_command(ui:&LocalUi)->Result<Command,Error>{
     let binary=match ui{LocalUi::Terminal=>"/usr/bin/sudo",LocalUi::Desktop(_)=>"/usr/bin/pkexec"};
     if !Path::new(binary).is_file(){return Err("system elevation tool unavailable".into())}
     // Execute only the root-owned, installed native helper, never an arbitrary
@@ -171,7 +176,29 @@ async fn install_elevated(original:&Plan,plan:&Plan,ui:&LocalUi)->Result<(i32,St
         }
     }
     let mut cmd=Command::new(binary);ui_env(&mut cmd,ui);
-    cmd.arg(INSTALLED_AGENT).arg("apply-native-apt");
+    cmd.arg(INSTALLED_AGENT);Ok(cmd)
+}
+async fn preview_zypper_elevated(original:&Plan,ui:&LocalUi)->Result<Plan,Error>{
+    use tokio::io::AsyncWriteExt;
+    let raw=serde_json::to_vec(original)?;
+    if raw.len()>patch::MAX_PLAN_JSON{return Err("Zypper plan too large".into())}
+    let mut cmd=elevated_command(ui)?;
+    cmd.args(["plan-native-zypper","--stdin-plan"]).stdin(Stdio::piped()).stdout(Stdio::piped())
+        .stderr(if matches!(ui,LocalUi::Terminal){Stdio::inherit()}else{Stdio::piped()}).kill_on_drop(true);
+    let mut child=cmd.spawn()?;
+    let mut input=child.stdin.take().ok_or("Zypper plan input unavailable")?;
+    let (sent,out)=tokio::join!(async move{let result=input.write_all(&raw).await;drop(input);result},child.wait_with_output());
+    let out=out?;
+    if !out.status.success(){return Err(format!("Zypper preview/elevation failed: {}",diagnostic(&String::from_utf8_lossy(&out.stderr),250)).into())}
+    sent?;
+    if out.stdout.len()>patch::MAX_PLAN_JSON{return Err("Zypper preview too large".into())}
+    let p:Plan=serde_json::from_slice(&out.stdout)?;
+    if !patch::same_plan(original,&p)&&!patch::extends_plan(original,&p){return Err("Zypper preview failed exact plan validation".into())}
+    Ok(p)
+}
+async fn install_elevated(original:&Plan,plan:&Plan,ui:&LocalUi)->Result<(i32,String),Error>{
+    let mut cmd=elevated_command(ui)?;
+    cmd.arg("apply-native-apt");
     let raw=if plan.updates.iter().any(|u|u.source==PatchSource::Rpm||u.source.is_flatpak()){
         cmd.arg("--stdin-resolved-plan");serde_json::to_vec(&json!({"original":original,"effective":plan}))?
     }else{cmd.arg("--stdin-plan");serde_json::to_vec(plan)?};if raw.len()>patch::MAX_PLAN_JSON{return Err("update plan too large".into())}
@@ -196,7 +223,7 @@ pub(super) async fn plan_rpm(mut args:impl Iterator<Item=String>)->Result<(),Err
     if !cfg!(target_os="linux")||args.next().as_deref()!=Some("--stdin-plan")||args.next().is_some(){return Err("plan-native-rpm --stdin-plan (Linux only)".into())}
     let original:Plan=serde_json::from_slice(&read_plan_input()?)?;
     if original.updates.iter().any(|u|u.source!=PatchSource::Rpm||u.installed.is_empty()){return Err("RPM-only diagnostic".into())}
-    let resolved=preflight(&original,true).await?;
+    let resolved=preflight(&original,true,None).await?;
     if resolved.updates.iter().any(|u|u.source!=PatchSource::Rpm){return Err("RPM-only diagnostic".into())}
     println!("{}",serde_json::to_string(&resolved)?);Ok(())
 }
@@ -227,7 +254,7 @@ pub(super) async fn apply_native(mut args:impl Iterator<Item=String>)->Result<()
     let i=inventory::identity().await;
     if !patch::valid_plan(&plan)||plan.updates.iter().any(|u|match u.source{
         PatchSource::Apt|PatchSource::Snap=>!patch::apt_distro(i.distro_id.as_deref()),
-        PatchSource::Rpm=>!patch::rpm_distro(i.distro_id.as_deref()),
+        PatchSource::Rpm=>!patch::rpm_distro(i.distro_id.as_deref())&&!(is_resolved&&inventory::zypper_distro(i.distro_id.as_deref())),
         PatchSource::FlatpakSystem=>false,
         PatchSource::FlatpakUser=>true
     }){return Err("invalid plan or unsupported distribution".into())}
@@ -247,9 +274,12 @@ pub(super) async fn apply_native(mut args:impl Iterator<Item=String>)->Result<()
         if plan.updates.len()!=rpm.updates.len()||rpm_original.updates.is_empty(){return Err("invalid mixed RPM plan".into())}
         let mut i=inventory::identity().await;inventory::collect_rpm(&mut i).await;
         if !patch::matches_inventory(&rpm_original,&i)||!patch::matches_installed(&rpm,&i){return Err("RPM versions changed after consent; no installation started".into())}
+        if inventory::zypper_distro(i.distro_id.as_deref()){
+            return super::zypper_native::apply(&rpm_original,&rpm).await
+        }
         return super::rpm_native::apply(&rpm_original,&rpm).await
     }
-    let resolved=preflight(&plan,false).await?;
+    let resolved=preflight(&plan,false,None).await?;
     if !patch::same_plan(&resolved,&plan){return Err("APT dependency transaction changed after consent; no installation started".into())}
     let apt=patch::only_source(&plan,PatchSource::Apt);
     let mut failed=false;
@@ -320,8 +350,9 @@ impl Agent{
         if lease.id!=assignment.id||lease.plan!=assignment.plan||!valid_text(&lease.nonce,128){return Err("invalid patch lease".into())}
         let before=tokio::time::timeout(Duration::from_secs(600),inventory::collect()).await.ok();
         let preflight=if before.as_ref().is_some_and(|i|patch::matches_installed(&lease.plan,i)){
-            preflight(&lease.plan,true).await
+            preflight(&lease.plan,true,Some(&ui)).await
         }else{Err("installed package state changed or inventory unavailable; re-scan and approve again".into())};
+        let zypper=before.as_ref().is_some_and(|i|inventory::zypper_distro(i.distro_id.as_deref()))&&lease.plan.updates.iter().any(|u|u.source==PatchSource::Rpm);
         let mut effective=lease.plan.clone();
         let preflight=match preflight{
             Ok(resolved) if patch::extends_plan(&lease.plan,&resolved)=>{
@@ -329,6 +360,13 @@ impl Agent{
                 // Employee consent explicitly includes required dependencies.
                 // Persist the exact transaction for audit before elevation.
                 let result:Result<(),Error>=async {
+                    // Zypper needs elevation for dry-run. If it expands the
+                    // transaction, the employee must see and accept the exact
+                    // expanded list before it is recorded or applied.
+                    if zypper{
+                        println!("Zypper: подтверждение полного списка обязательных зависимостей.");
+                        if prompt(&resolved,&ui).await?.is_some(){return Err("Employee declined the expanded Zypper transaction".into())}
+                    }
                     let snapshot=before.as_ref().ok_or("inventory unavailable")?;
                     let _:Value=self.call(Method::POST,"/inventory",Some(snapshot)).await?;
                     let _:Value=self.call(Method::POST,&format!("/patches/{}/resolve",lease.id),Some(&json!({"nonce":lease.nonce,"plan":resolved}))).await?;
