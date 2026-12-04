@@ -10,6 +10,12 @@ concurrency:
   group: isec-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  rpm-source-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tests/rpm_feed_probe.py
   flatpak-fixture:
     runs-on: ubuntu-latest
     timeout-minutes: 7
