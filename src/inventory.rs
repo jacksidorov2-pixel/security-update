@@ -4,6 +4,9 @@ use std::{path::Path, time::Duration, collections::BTreeSet};
 use tokio::{process::Command, time::timeout};
 mod zypper;
 
+/// Shared distribution gate for the read-only local Zypper diagnostic.
+pub fn zypper_distro(id:Option<&str>)->bool{zypper::distro(id)}
+
 fn find(paths:&[&str])->Option<String>{paths.iter().find(|p|Path::new(p).is_file()).map(|p|p.to_string())}
 async fn run(path:&str,args:&[&str], seconds:u64)->Result<(i32,String),String>{
     let mut cmd=Command::new(path);cmd.args(args).env("LC_ALL","C").env("LANG","C").env("PATH","/usr/bin:/bin:/usr/sbin:/sbin").env("HOMEBREW_NO_AUTO_UPDATE","1").kill_on_drop(true).stdin(std::process::Stdio::null());
