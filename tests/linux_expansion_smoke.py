@@ -85,5 +85,35 @@ with tempfile.TemporaryDirectory() as work:
         assert call(d+'/view/updates')['eligible_updates'][0]['name']=='git:amd64'
         assert call(d+'/view/vulnerabilities')['assessment']['status']=='unsupported'
         assert call(d+'/patches/all',body={})['packages']==1
-        print('PASS: RPM and Debian exact approvals, version gate, DNF4/5 dependency auditing, Flatpak read-only, no false vendor CVEs, consent, reports')
+        # Exact Flatpak commits are installable only when libflatpak is ready
+        # and a recent agent reported the scoped native catalog.
+        app='flathub:app/org.example.App/x86_64/stable'
+        runtime='flathub:runtime/org.example.Platform/x86_64/2'
+        scopes=['flatpak_system','flatpak_user']
+        finv=dict(rpm,hostname='Flatpak',agent_version='0.7.2',native_rpm=False,
+            packages=[dict(source=s,name=app,version='a'*64) for s in scopes],
+            available=[dict(source=s,name=app,target='b'*64) for s in scopes],
+            sources=[dict(source=s+n,state='ok',detail='fixture') for s in scopes for n in ('','_updates')])
+        _,_,d=device('Old Flatpak agent',dict(finv,agent_version='0.7.1'))
+        assert call(d+'/view/updates')['eligible_updates']==[]
+        reg,agent,dev=device('Flatpak native',finv)
+        plan=call(dev+'/view/updates')['eligible_updates']
+        assert len(plan)==2 and {u['source'] for u in plan}==set(scopes)
+        call(dev+'/patches/all',body={})
+        pending=call(agent+'/patches/pending',reg['token'])
+        endpoint=agent+'/patches/'+pending['id']
+        lease=call(endpoint+'/claim',reg['token'],{'plan':pending['plan'],'consent':True,'network_confirmed':True})
+        original=lease['plan']['updates']
+        deps=[dict(source=s,name=runtime,installed='',target='c'*64) for s in scopes]
+        wrong=dict(deps[0],name='flathub:app/org.example.Unrelated/x86_64/stable')
+        call(endpoint+'/resolve',reg['token'],{'nonce':lease['nonce'],'plan':{'updates':original+[wrong]}},status=400)
+        changed=dict(original[0],target='d'*64)
+        call(endpoint+'/resolve',reg['token'],{'nonce':lease['nonce'],'plan':{'updates':[changed]+original[1:]+deps}},status=400)
+        request={'nonce':lease['nonce'],'plan':{'updates':original+deps}}
+        call(endpoint+'/propose',reg['token'],request,status=400)
+        assert call(endpoint+'/resolve',reg['token'],request)['additional']==2
+        report={'nonce':lease['nonce'],'exit_code':0,'message':'Flatpak transaction complete','inventory_verified':True,'reboot_required':None,
+                'packages':[dict(source=u['source'],name=u['name'],before=u['installed'],target=u['target'],after=u['target']) for u in original+deps]}
+        assert call(endpoint+'/report',reg['token'],report)['status']=='succeeded'
+        print('PASS: RPM/Debian/Flatpak exact approvals, version gates, scoped runtime and RPM dependency audit, no false vendor CVEs, consent, reports')
     finally:p.terminate();p.wait(timeout=10)

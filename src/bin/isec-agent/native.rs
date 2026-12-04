@@ -6,9 +6,9 @@ use std::process::Stdio;
 
 enum LocalUi{Terminal,Desktop(Vec<(String,String)>)}
 const DESKTOP_KEYS:&[&str]=&["DISPLAY","WAYLAND_DISPLAY","XAUTHORITY","DBUS_SESSION_BUS_ADDRESS","XDG_RUNTIME_DIR","XDG_SESSION_TYPE"];
-async fn desktop_environment()->Result<Vec<(String,String)>,&'static str>{
+async fn desktop_environment(needs_root:bool)->Result<Vec<(String,String)>,&'static str>{
     if !Path::new("/usr/bin/zenity").is_file(){return Err("missing_zenity")}
-    if !Path::new("/usr/bin/pkexec").is_file(){return Err("missing_pkexec")}
+    if needs_root&&!Path::new("/usr/bin/pkexec").is_file(){return Err("missing_pkexec")}
     let mut vars=std::collections::BTreeMap::new();
     for &key in DESKTOP_KEYS{if let Ok(v)=std::env::var(key){if !v.is_empty(){vars.insert(key.to_owned(),v);}}}
     // The user service can start before GNOME/KDE exports session variables.
@@ -39,7 +39,7 @@ fn apt_args(plan:&Plan,simulate:bool)->Vec<String>{
 fn display_plan(plan:&Plan)->String{
     let mut text=format!("Одобрено обновлений: {}\n\n",plan.updates.len());
     for u in &plan.updates{text.push_str(&format!("[{}] {}: {} → {}\n",u.source.as_str(),u.name,if u.installed.is_empty(){"новый пакет (зависимость)"}else{&u.installed},u.target));}
-    text.push_str("\nAPT и DNF при необходимости установят или обновят обязательные зависимости; точный список и результат будут переданы в ИБ. Если обнаружатся несовпадения плана, установка не начнётся. Удаление пакетов и понижение версий запрещены.\n\nСохраните работу. После установки может потребоваться перезагрузка.\n\nПодтвердите, что подключены к корпоративному VPN или офисной сети. Для установки может потребоваться пароль администратора.");
+    text.push_str("\nAPT, DNF и Flatpak при необходимости установят или обновят обязательные зависимости; точный список и результат будут переданы в ИБ. Если обнаружатся несовпадения плана, установка не начнётся. Удаление пакетов и принудительный переход на старые версии запрещены.\n\nСохраните работу. После установки может потребоваться перезагрузка.\n\nПодтвердите, что подключены к корпоративному VPN или офисной сети. Для установки может потребоваться пароль администратора.");
     text
 }
 async fn prompt(plan:&Plan,ui:&LocalUi)->Result<Option<&'static str>,Error>{
@@ -116,6 +116,13 @@ async fn preflight(plan:&Plan,resolve_rpm:bool)->Result<Plan,Error>{
         if !patch::matches_installed(&rpm,&i){return Err("DNF dependency inventory differs from the resolved transaction".into())}
         resolved.updates.extend(rpm.updates);
     }
+    for source in [PatchSource::FlatpakSystem,PatchSource::FlatpakUser]{
+        let selected=patch::only_source(plan,source);
+        if !selected.updates.is_empty(){
+            let expanded=super::flatpak_native::resolve(&selected).await?;
+            resolved.updates.extend(expanded.updates);
+        }
+    }
     if !patch::valid_plan(&resolved){return Err("resolved native plan is oversized or invalid".into())}
     Ok(resolved)
 }
@@ -134,6 +141,25 @@ async fn apply_snap(u:&Update)->Result<(),Error>{
 }
 const INSTALLED_AGENT:&str="/usr/local/bin/isec-agent";
 async fn install(original:&Plan,plan:&Plan,ui:&LocalUi)->Result<(i32,String),Error>{
+    // Execute system and user transactions in their correct security contexts.
+    // Preserve a partial result by collecting inventory after *all* scopes.
+    let system=Plan{updates:plan.updates.iter().filter(|u|!u.source.is_flatpak()||u.source==PatchSource::FlatpakSystem).cloned().collect()};
+    let system_original=Plan{updates:original.updates.iter().filter(|u|u.source!=PatchSource::FlatpakUser).cloned().collect()};
+    let user=patch::only_source(plan,PatchSource::FlatpakUser);
+    let mut code=0;let mut reasons=Vec::new();
+    if !system.updates.is_empty(){
+        match install_elevated(&system_original,&system,ui).await{
+            Ok((c,r))=>{code=c;if c!=0{reasons.push(r)}},
+            Err(e)=>{code=1;reasons.push(e.to_string())}
+        }
+    }
+    if !user.updates.is_empty(){
+        let user_original=patch::only_source(original,PatchSource::FlatpakUser);
+        if let Err(e)=super::flatpak_native::apply(&user_original,&user).await{code=1;reasons.push(e.to_string())}
+    }
+    Ok((code,reasons.join("; ")))
+}
+async fn install_elevated(original:&Plan,plan:&Plan,ui:&LocalUi)->Result<(i32,String),Error>{
     let binary=match ui{LocalUi::Terminal=>"/usr/bin/sudo",LocalUi::Desktop(_)=>"/usr/bin/pkexec"};
     if !Path::new(binary).is_file(){return Err("system elevation tool unavailable".into())}
     // Execute only the root-owned, installed native helper, never an arbitrary
@@ -147,7 +173,7 @@ async fn install(original:&Plan,plan:&Plan,ui:&LocalUi)->Result<(i32,String),Err
     }
     let mut cmd=Command::new(binary);ui_env(&mut cmd,ui);
     cmd.arg(INSTALLED_AGENT).arg("apply-native-apt");
-    let raw=if plan.updates.iter().any(|u|u.source==PatchSource::Rpm){
+    let raw=if plan.updates.iter().any(|u|u.source==PatchSource::Rpm||u.source.is_flatpak()){
         cmd.arg("--stdin-resolved-plan");serde_json::to_vec(&json!({"original":original,"effective":plan}))?
     }else{cmd.arg("--stdin-plan");serde_json::to_vec(plan)?};if raw.len()>patch::MAX_PLAN_JSON{return Err("update plan too large".into())}
     cmd.stdin(Stdio::piped()).stdout(Stdio::inherit()).stderr(if matches!(ui,LocalUi::Terminal){Stdio::inherit()}else{Stdio::piped()});
@@ -175,6 +201,12 @@ pub(super) async fn plan_rpm(mut args:impl Iterator<Item=String>)->Result<(),Err
     if resolved.updates.iter().any(|u|u.source!=PatchSource::Rpm){return Err("RPM-only diagnostic".into())}
     println!("{}",serde_json::to_string(&resolved)?);Ok(())
 }
+pub(super) async fn plan_flatpak(mut args:impl Iterator<Item=String>)->Result<(),Error>{
+    if !cfg!(target_os="linux")||args.next().as_deref()!=Some("--stdin-plan")||args.next().is_some(){return Err("plan-native-flatpak --stdin-plan (Linux only)".into())}
+    let original:Plan=serde_json::from_slice(&read_plan_input()?)?;
+    let p=super::flatpak_native::resolve(&original).await?;
+    println!("{}",serde_json::to_string(&p)?);Ok(())
+}
 pub(super) async fn apply_native(mut args:impl Iterator<Item=String>)->Result<(),Error>{
     if !cfg!(target_os="linux"){return Err("Linux only".into())}
     let id=Command::new("/usr/bin/id").arg("-u").output().await?;
@@ -189,8 +221,20 @@ pub(super) async fn apply_native(mut args:impl Iterator<Item=String>)->Result<()
     let i=inventory::identity().await;
     if !patch::valid_plan(&plan)||plan.updates.iter().any(|u|match u.source{
         PatchSource::Apt|PatchSource::Snap=>!patch::apt_distro(i.distro_id.as_deref()),
-        PatchSource::Rpm=>!patch::rpm_distro(i.distro_id.as_deref())
+        PatchSource::Rpm=>!patch::rpm_distro(i.distro_id.as_deref()),
+        PatchSource::FlatpakSystem=>false,
+        PatchSource::FlatpakUser=>true
     }){return Err("invalid plan or unsupported distribution".into())}
+    // Keep Flatpak separate from native OS package manager transactions.
+    let flatpak=patch::only_source(&plan,PatchSource::FlatpakSystem);
+    let flatpak_original=patch::only_source(&original,PatchSource::FlatpakSystem);
+    let plan=Plan{updates:plan.updates.into_iter().filter(|u|!u.source.is_flatpak()).collect()};
+    let original=Plan{updates:original.updates.into_iter().filter(|u|!u.source.is_flatpak()).collect()};
+    if !flatpak.updates.is_empty(){
+        // Resolve/compare once more immediately before installing Flatpak.
+        super::flatpak_native::apply(&flatpak_original,&flatpak).await?;
+    }
+    if plan.updates.is_empty(){return Ok(())}
     let rpm=patch::only_source(&plan,PatchSource::Rpm);
     let rpm_original=patch::only_source(&original,PatchSource::Rpm);
     if !rpm.updates.is_empty(){
@@ -245,7 +289,7 @@ impl Agent{
             if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("interactive terminal required".into())}
             LocalUi::Terminal
         }else{
-            match desktop_environment().await{
+            match desktop_environment(assignment.plan.updates.iter().any(|u|u.source!=PatchSource::FlatpakUser)).await{
                 Ok(env)=>LocalUi::Desktop(env),
                 Err(reason)=>{self.patch_delivery(&assignment.id,reason).await?;println!("Ожидается возможность показать уведомление: {reason}");return Ok(())}
             }

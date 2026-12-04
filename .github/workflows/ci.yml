@@ -62,6 +62,10 @@ jobs:
         run: |
           docker run --rm -v "$PWD/target/release/isec-agent:/isec-agent:ro" -v "$PWD/tests/dnf5_fixture.sh:/dnf5_fixture.sh:ro" rockylinux:9 bash /dnf5_fixture.sh dnf4
         timeout-minutes: 7
+      - name: Verify real signed Flatpak user and system transactions
+        run: |
+          docker run --rm -v "$PWD/target/release/isec-agent:/isec-agent:ro" -v "$PWD/src/adapters/flatpak.py:/flatpak.py:ro" -v "$PWD/tests/flatpak_fixture.sh:/fixture.sh:ro" ubuntu:24.04 bash /fixture.sh
+        timeout-minutes: 7
       - name: Stage and verify versioned pilot bundle
         id: bundle
         run: |

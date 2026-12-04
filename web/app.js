@@ -69,9 +69,10 @@ function drawUpdates(c,d,inv){
   const allowed=new Map(eligible.map(u=>[key(u),u]));
   const candidates=inv.available.filter(p=>allowed.get(key(p))?.target===p.target);
   for(const [name,v] of checked){const current=allowed.get(name);if(!current||current.target!==v.target||current.installed!==v.installed)checked.delete(name)}
-  c.append(el('p','muted','Одобряются точные версии APT, Snap и RPM (DNF4/DNF5). Обязательные зависимости APT и DNF учитываются в отчёте; повторного одобрения не требуется. Прочие источники доступны для обзора.'));
+  c.append(el('p','muted','Одобряются точные версии APT, Snap, RPM (DNF4/DNF5) и Flatpak (системный/пользовательский). Обязательные зависимости APT, DNF и Flatpak учитываются в отчёте; повторного одобрения не требуется. Прочие источники доступны для обзора.'));
   if(!inv.native_snap&&inv.available.some(p=>p.source==='snap'))c.append(el('p','warning','Обновления Snap найдены, но для установки требуется агент 0.4.1 и успешное сканирование Snap.'));
   if(!inv.native_rpm&&inv.available.some(p=>p.source==='rpm'))c.append(el('p','warning','RPM: для выполнения плана требуется DNF4 с системным Python API или DNF5 и актуальный агент. Zypper пока только обзор.'));
+  if(inv.available.some(p=>p.source.startsWith('flatpak_')&&!allowed.has(key(p))))c.append(el('p','muted','Flatpak: для установки требуется агент 0.7.2+, штатный libflatpak GI и подписанный доступный репозиторий. Пользовательская и системная области обрабатываются отдельно.'));
   if(!candidates.length)c.append(el('p','muted','Нет доступных для одобрения обновлений. Источники только для обзора не включаются в задание.'));
   const actions=el('div','actions'),count=el('span','muted');
   const approve=button('Одобрить выбранные',()=>approveUpdates(d,Array.from(checked.values())),'primary');

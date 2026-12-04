@@ -110,14 +110,33 @@ fn flatpak_rows(t:&str)->Option<Vec<(String,String,String)>>{
         rows.push((r.to_owned(),commit.to_ascii_lowercase(),origin.to_owned()))
     }Some(rows)
 }
-async fn collect_flatpak(i:&mut Inventory){
+pub const FLATPAK_ADAPTER:&str=include_str!("adapters/flatpak.py");
+#[derive(serde::Deserialize)]
+struct FlatpakCatalog{installed:Vec<FlatpakInstalled>,available:Vec<FlatpakAvailable>,updates_ok:bool}
+#[derive(serde::Deserialize)]
+struct FlatpakInstalled{name:String,version:String}
+#[derive(serde::Deserialize)]
+struct FlatpakAvailable{name:String,target:String}
+pub async fn collect_flatpak(i:&mut Inventory){
     let Some(p)=find(&["/usr/bin/flatpak","/bin/flatpak"])else{return};
     for (scope,source) in [("--system","flatpak_system"),("--user","flatpak_user")]{
+        let updates=format!("{source}_updates");
+        if let Ok((0,raw))=run("/usr/bin/python3",&["-I","-c",FLATPAK_ADAPTER,"catalog",source],90).await{
+            if let Ok(c)=serde_json::from_str::<FlatpakCatalog>(&raw){
+                if c.installed.iter().all(|r|crate::patch::flatpak_name(&r.name)&&crate::patch::flatpak_commit(&r.version))
+                    &&c.available.iter().all(|r|crate::patch::flatpak_name(&r.name)&&crate::patch::flatpak_commit(&r.target)){
+                    for r in c.installed{add(i,source,&r.name,&r.version)}
+                    status(i,source,"ok","Installed exact Flatpak ref and commit via libflatpak");
+                    for r in c.available{candidate(i,source,&r.name,&r.target)}
+                    status(i,&updates,if c.updates_ok{"ok"}else{"unavailable"},if c.updates_ok{"Signed remote commits; native transactions available"}else{"Flatpak update query failed"});
+                    continue
+                }
+            }
+        }
         match run(&p,&["list",scope,"--columns=ref:full,active:full,origin:full"],30).await{
             Ok((0,t))=>match flatpak_rows(&t){Some(rows)=>{for (r,v,origin) in rows{add(i,source,&format!("{origin}:{r}"),&v)}status(i,source,"ok","Installed exact Flatpak ref and commit")},None=>status(i,source,"unavailable","Unrecognized installed Flatpak refs")},_=>status(i,source,"unavailable","Flatpak list failed")}
-        let updates=format!("{source}_updates");
         match run(&p,&["remote-ls",scope,"--cached","--updates","--columns=ref:full,commit:full,origin:full"],45).await{
-            Ok((0,t))=>match flatpak_rows(&t){Some(rows)=>{for(r,v,origin)in rows{candidate(i,source,&format!("{origin}:{r}"),&v)}status(i,&updates,"cached","Exact remote commit; catalog only")},None=>status(i,&updates,"unavailable","Unrecognized Flatpak update list")},_=>status(i,&updates,"unavailable","Cached Flatpak query failed")}
+            Ok((0,t))=>match flatpak_rows(&t){Some(rows)=>{for(r,v,origin)in rows{candidate(i,source,&format!("{origin}:{r}"),&v)}status(i,&updates,"cached","Exact remote commit; read-only (libflatpak API unavailable)")},None=>status(i,&updates,"unavailable","Unrecognized Flatpak update list")},_=>status(i,&updates,"unavailable","Cached Flatpak query failed")}
     }
 }
 async fn linux(i:&mut Inventory){

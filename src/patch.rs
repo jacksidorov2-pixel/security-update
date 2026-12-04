@@ -13,10 +13,11 @@ pub const MAX_INVENTORY_AGE: i64 = 86400;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all="lowercase")]
-pub enum PatchSource { #[default] Apt, Snap, Rpm }
+pub enum PatchSource { #[default] Apt, Snap, Rpm, #[serde(rename="flatpak_system")] FlatpakSystem, #[serde(rename="flatpak_user")] FlatpakUser }
 impl PatchSource {
-    pub fn as_str(self)->&'static str{match self{Self::Apt=>"apt",Self::Snap=>"snap",Self::Rpm=>"rpm"}}
-    pub fn from_name(name:&str)->Option<Self>{match name{"apt"=>Some(Self::Apt),"snap"=>Some(Self::Snap),"rpm"=>Some(Self::Rpm),_=>None}}
+    pub fn as_str(self)->&'static str{match self{Self::Apt=>"apt",Self::Snap=>"snap",Self::Rpm=>"rpm",Self::FlatpakSystem=>"flatpak_system",Self::FlatpakUser=>"flatpak_user"}}
+    pub fn from_name(name:&str)->Option<Self>{match name{"apt"=>Some(Self::Apt),"snap"=>Some(Self::Snap),"rpm"=>Some(Self::Rpm),"flatpak_system"=>Some(Self::FlatpakSystem),"flatpak_user"=>Some(Self::FlatpakUser),_=>None}}
+    pub fn is_flatpak(self)->bool{matches!(self,Self::FlatpakSystem|Self::FlatpakUser)}
     fn is_apt(&self)->bool{*self==Self::Apt}
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -147,18 +148,28 @@ pub fn rpm_upgrade_name(name:&str)->bool{
     // Install-only kernels use a different model (multiple installed NEVRAs).
     !["kernel","kernel-core","kernel-modules","kernel-modules-core","kernel-modules-extra","kernel-devel","kernel-debug","kernel-debug-core","kernel-debug-devel","kernel-debug-modules","kernel-debug-modules-extra","kernel-uki-virt","kernel-uki-virt-addons","kmod","gpg-pubkey"].iter().any(|k|n==*k||n.starts_with(&format!("{k}-")))
 }
-fn source_version(s:PatchSource,v:&str)->bool{match s{PatchSource::Apt=>version(v),PatchSource::Snap=>snap_revision(v).is_some(),PatchSource::Rpm=>rpm_evr(v)}}
+pub fn flatpak_commit(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}
+pub fn flatpak_name(s:&str)->bool{
+    let Some((origin,r))=s.split_once(':')else{return false};
+    let fields:Vec<_>=r.split('/').collect();
+    s.len()<=300&&rpm_token(origin,120,"._-")&&fields.len()==4&&matches!(fields[0],"app"|"runtime")
+        &&fields[1].contains('.')&&fields[1..].iter().all(|f|rpm_token(f,200,"._-"))
+}
+fn runtime_name(s:&str)->bool{s.split_once(':').is_some_and(|(_,r)|r.starts_with("runtime/"))}
+fn can_add_dependency(u:&Update)->bool{matches!(u.source,PatchSource::Apt|PatchSource::Rpm)||(u.source.is_flatpak()&&runtime_name(&u.name))}
+fn source_version(s:PatchSource,v:&str)->bool{match s{PatchSource::Apt=>version(v),PatchSource::Snap=>snap_revision(v).is_some(),PatchSource::Rpm=>rpm_evr(v),PatchSource::FlatpakSystem|PatchSource::FlatpakUser=>flatpak_commit(v)}}
 pub fn valid_update(u:&Update)->bool{
     u.installed!=u.target && match u.source{
         PatchSource::Apt=>package_name(&u.name)&&(u.installed.is_empty()||matches!(debian_cmp(&u.target,&u.installed),Some(Ordering::Greater)))&&version(&u.target),
         PatchSource::Snap=>snap_name(&u.name)&&snap_revision(&u.installed).is_some()&&snap_revision(&u.target).is_some()
             &&snap_revision(&u.installed)!=snap_revision(&u.target),
-        PatchSource::Rpm=>rpm_upgrade_name(&u.name)&&rpm_evr(&u.target)&&(u.installed.is_empty()||rpm_cmp(&u.target,&u.installed)==Some(Ordering::Greater))
+        PatchSource::Rpm=>rpm_upgrade_name(&u.name)&&rpm_evr(&u.target)&&(u.installed.is_empty()||rpm_cmp(&u.target,&u.installed)==Some(Ordering::Greater)),
+        PatchSource::FlatpakSystem|PatchSource::FlatpakUser=>flatpak_name(&u.name)&&flatpak_commit(&u.target)&&(flatpak_commit(&u.installed)||(u.installed.is_empty()&&runtime_name(&u.name)))
     }
 }
 pub fn valid_plan(p: &Plan) -> bool {
     let mut names=BTreeSet::new();
-    !p.updates.is_empty() && p.updates.len()<=MAX_PLAN && p.updates.iter().all(|u|valid_update(u)&&names.insert((u.source,&u.name)))
+    !p.updates.is_empty() && p.updates.len()<=MAX_PLAN && p.updates.iter().all(|u|valid_update(u)&&names.insert((u.source,if u.source.is_flatpak(){u.name.split_once(':').unwrap().1}else{u.name.as_str()})))
         && p.updates.iter().filter(|u|matches!(u.source,PatchSource::Apt|PatchSource::Rpm)).map(|u|u.name.len()+u.target.len()+16).sum::<usize>()<=MAX_APT_ARG_BYTES
 }
 pub fn source_verified(i:&Inventory,source:PatchSource)->bool{
@@ -169,14 +180,16 @@ fn distro_allowed(i:&Inventory,source:PatchSource)->bool{
     let id=i.distro_id.as_deref();
     match source{
         PatchSource::Apt|PatchSource::Snap=>id==Some("ubuntu")||(modern(i)&&apt_distro(id)),
-        PatchSource::Rpm=>modern(i)&&rpm_distro(id)
+        PatchSource::Rpm=>modern(i)&&rpm_distro(id),
+        PatchSource::FlatpakSystem|PatchSource::FlatpakUser=>crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,7,2))
     }
 }
 pub fn supported_source(i:&Inventory,source:PatchSource)->bool{
     distro_allowed(i,source)&&source_verified(i,source)&&match source{
         PatchSource::Apt=>i.native_apt&&i.sources.iter().any(|s|s.source=="apt_updates"&&matches!(s.state.as_str(),"cached"|"ok")),
         PatchSource::Snap=>i.native_snap&&i.sources.iter().any(|s|s.source=="snap_updates"&&s.state=="ok"),
-        PatchSource::Rpm=>i.native_rpm&&i.sources.iter().any(|s|s.source=="rpm_updates"&&matches!(s.state.as_str(),"cached"|"ok"))
+        PatchSource::Rpm=>i.native_rpm&&i.sources.iter().any(|s|s.source=="rpm_updates"&&matches!(s.state.as_str(),"cached"|"ok")),
+        PatchSource::FlatpakSystem|PatchSource::FlatpakUser=>i.sources.iter().any(|s|s.source==format!("{}_updates",source.as_str())&&s.state=="ok")
     }
 }
 // Debian version ordering: epoch, upstream, revision; tilde precedes every
@@ -205,7 +218,7 @@ fn installed_map(i:&Inventory)->BTreeMap<(&str,&str),Option<&str>>{
 }
 pub fn available_plan(i:&Inventory)->Plan{
     let installed=installed_map(i);let mut offered=BTreeMap::<(PatchSource,&str),Option<&str>>::new();
-    let supported:BTreeSet<_>=[PatchSource::Apt,PatchSource::Snap,PatchSource::Rpm].into_iter().filter(|s|supported_source(i,*s)).collect();
+    let supported:BTreeSet<_>=[PatchSource::Apt,PatchSource::Snap,PatchSource::Rpm,PatchSource::FlatpakSystem,PatchSource::FlatpakUser].into_iter().filter(|s|supported_source(i,*s)).collect();
     for p in &i.available{let Some(source)=PatchSource::from_name(&p.source).filter(|s|supported.contains(s))else{continue};let target=p.target.as_str();offered.entry((source,&p.name)).and_modify(|v|if *v!=Some(target){*v=None}).or_insert(Some(target));}
     Plan{updates:offered.into_iter().filter_map(|((source,name),target)|{
         let installed=installed.get(&(source.as_str(),name)).copied().flatten()?;let target=target?;
@@ -246,7 +259,9 @@ pub fn matches_installed(p:&Plan,i:&Inventory)->bool{
     let installed=installed_map(i);
     p.updates.iter().all(|u|source_verified(i,u.source)&&{
         let current=installed.get(&(u.source.as_str(),u.name.as_str()));
-        if matches!(u.source,PatchSource::Apt|PatchSource::Rpm)&&u.installed.is_empty(){current.is_none()}
+        if can_add_dependency(u)&&u.installed.is_empty(){
+            current.is_none()&&(!u.source.is_flatpak()||!i.packages.iter().any(|p|p.source==u.source.as_str()&&p.name.split_once(':').map(|x|x.1)==u.name.split_once(':').map(|x|x.1)))
+        }
         else{current.is_some_and(|v|*v==Some(u.installed.as_str()))}
     })
 }
@@ -259,7 +274,7 @@ pub fn extends_plan(original:&Plan,expanded:&Plan)->bool{
     if !valid_plan(original)||!valid_plan(expanded)||expanded.updates.len()<=original.updates.len(){return false}
     let old:BTreeMap<_,_>=original.updates.iter().map(|u|((u.source,u.name.as_str()),u)).collect();
     let new:BTreeMap<_,_>=expanded.updates.iter().map(|u|((u.source,u.name.as_str()),u)).collect();
-    old.iter().all(|(k,u)|new.get(k)==Some(u))&&new.iter().all(|(k,u)|old.contains_key(k)||(matches!(u.source,PatchSource::Apt|PatchSource::Rpm)&&original.updates.iter().any(|o|o.source==u.source)))
+    old.iter().all(|(k,u)|new.get(k)==Some(u))&&new.iter().all(|(k,u)|old.contains_key(k)||(can_add_dependency(u)&&original.updates.iter().any(|o|o.source==u.source)))
 }
 // APT's C-locale simulation has both a traditional one-line summary and
 // newer styled summaries. Count actual Inst actions, not package-list prose.
