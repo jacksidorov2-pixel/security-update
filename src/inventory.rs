@@ -4,6 +4,7 @@ use std::{path::Path, time::Duration, collections::BTreeSet};
 use tokio::{process::Command, time::timeout};
 mod zypper;
 pub mod apple;
+pub mod homebrew;
 
 /// Shared distribution gate for the read-only local Zypper diagnostic.
 pub fn zypper_distro(id:Option<&str>)->bool{zypper::distro(id)}
@@ -333,7 +334,7 @@ async fn macos(i:&mut Inventory){
         status(i,"app_bundle","unavailable","Application scan timed out; partial records only");
     }
     apple::collect_updates(i).await;
-    if let Some(p)=find(&["/opt/homebrew/bin/brew","/usr/local/bin/brew"]){match run(&p,&["list","--versions"],45).await{Ok((0,t))=>{for l in t.lines(){let mut f=l.split_whitespace();if let Some(n)=f.next(){for v in f{add(i,"homebrew",n,v)}}}status(i,"homebrew","ok","Installed Homebrew packages")},_=>status(i,"homebrew","unavailable","Homebrew query failed")}}
+    homebrew::collect(i).await;
 }
 pub async fn identity()->Inventory{
     let platform=if cfg!(target_os="macos"){Platform::Macos}else{Platform::Linux};

@@ -90,7 +90,11 @@ fn parse_article(raw:&str,a:&Advisory)->Result<BTreeSet<Row>,Error>{
     if raw.len()>MAX_PAGE{return Err("Apple advisory too large".into())}
     let doc=Html::parse_document(raw);
     let expected=format!("About the security content of {}",a.title);
-    if !doc.select(&selector("h1")).any(|e|compact(&content(e))==compact(&expected)){return Err(format!("Apple article {} title mismatch",a.article).into())}
+    if !doc.select(&selector("h1")).any(|e|compact(&content(e))==compact(&expected)){
+        let observed=doc.select(&selector("h1")).next().map(content).unwrap_or_else(||"[no h1]".into());
+        let observed:String=observed.chars().filter(|c|!c.is_control()).take(120).collect();
+        return Err(format!("Apple article {} title mismatch (expected {}; observed {})",a.article,expected,observed).into())
+    }
     let mut active=false;
     let mut saw_release=false;
     let mut rows=BTreeSet::new();
@@ -179,8 +183,22 @@ async fn fetch(client:&reqwest::Client,url:&str)->Result<String,Error>{
     Ok(String::from_utf8(buf)?)
 }
 async fn fetch_article(client:reqwest::Client,a:Advisory)->Result<(usize,BTreeSet<Row>),Error>{
-    let raw=fetch(&client,&format!("{HOST}{}",a.article)).await?;
-    let size=raw.len();Ok((size,parse_article(&raw,&a)?))
+    // Apple can serve an error/placeholder in one English region while the
+    // same numbered advisory is still available in another. Never follow a
+    // redirect or accept a different article ID, product, version or heading.
+    // Any failure in all locales still aborts publication of the snapshot.
+    let mut first_error=None;
+    for host in [HOST,"https://support.apple.com/en-euro/","https://support.apple.com/en-gb/","https://support.apple.com/en-ca/"]{
+        let result=async{
+            let raw=fetch(&client,&format!("{host}{}",a.article)).await?;
+            let size=raw.len();Ok::<_,Error>((size,parse_article(&raw,&a)?))
+        }.await;
+        match result{
+            Ok(found)=>{if host!=HOST{eprintln!("Apple article {} verified using official alternate English region",a.article)}return Ok(found)},
+            Err(e)=>{if first_error.is_none(){first_error=Some(e)}}
+        }
+    }
+    Err(first_error.unwrap_or_else(||"Apple advisory unavailable in all English regions".into()))
 }
 async fn refresh_inner(path:PathBuf,state:&SyncState)->Result<usize,Error>{
     let client=client()?;

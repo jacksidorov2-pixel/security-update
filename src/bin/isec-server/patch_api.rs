@@ -35,7 +35,7 @@ pub(super) fn reconcile_apple(c:&Connection,id:&str,i:&Inventory)->Result<(),Api
     drop(q);
     for (job,raw,report) in rows{
         let Ok(plan)=serde_json::from_str::<Plan>(&raw)else{continue};
-        if !patch::valid_plan(&plan)||!plan.updates.iter().all(|u|u.source==patch::PatchSource::Apple)||!patch::plan_verified(&plan,i){continue}
+        if !patch::valid_plan(&plan)||!plan.updates.iter().any(|u|u.source==patch::PatchSource::Apple)||!patch::plan_verified(&plan,i){continue}
         let Ok(mut r)=serde_json::from_str::<Report>(&report)else{continue};
         if r.exit_code!=Some(0)||patch::report_status(&plan,&r)!=Some("reboot_required"){continue}
         let packages=patch::results(&plan,Some(i));

@@ -43,6 +43,7 @@ jobs:
       - run: python3 tests/risk_smoke.py
       - run: python3 tests/linux_expansion_smoke.py
       - run: python3 tests/macos_smoke.py
+      - run: python3 tests/homebrew_smoke.py
       - run: python3 tests/apple_advisory_smoke.py
       - run: python3 tests/release_targets_smoke.py
       - run: python3 tests/macos_linkage.py --self-test
@@ -173,6 +174,7 @@ jobs:
       - run: cargo test --all-targets
       - run: cargo build --bins
       - run: python3 tests/macos_smoke.py
+      - run: python3 tests/homebrew_smoke.py
       - run: python3 tests/apple_advisory_smoke.py
       - run: python3 tests/release_targets_smoke.py
       - name: Enforce portable Mach-O linkage and reject real Homebrew dylib fixture
@@ -205,11 +207,15 @@ jobs:
           build=subprocess.check_output(['/usr/bin/sw_vers','-buildVersion'],text=True).strip()
           assert any(p['source']=='apple' and p['name']=='macOS' and p['version']==ver+'@'+build for p in i['packages']),i['sources']
           assert any(s['source']=='apple_updates' and s['state'] in ('ok','unavailable') for s in i['sources']),i['sources']
+          assert any(s['source']=='homebrew_formula' and s['state']=='ok' for s in i['sources']),i['sources']
+          assert any(p['source']=='homebrew_formula' for p in i['packages']),i['sources']
+          assert any(s['source']=='homebrew_cask' and s['state']=='ok' for s in i['sources']),i['sources']
+          assert any(s['source']=='homebrew_formula_updates' and s['state'] in ('ok','unavailable') for s in i['sources']),i['sources']
           print('Mac inventory:',i['os_version'],i['arch'],[(s['source'],s['state']) for s in i['sources']])
           PY
       - name: Verify real launchd startup, legacy arguments and automatic macOS inventory delivery
         run: python3 tests/macos_inventory_delivery.py
-        timeout-minutes: 9
+        timeout-minutes: 12
       - name: Build, ad-hoc sign and stage both macOS pilot bundles
         id: macbundle
         run: |
