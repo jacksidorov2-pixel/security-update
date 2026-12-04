@@ -1,0 +1,13 @@
+name: Zypper transaction XML diagnostic
+on:
+  push:
+    branches: [diagnostic/zypper-preview]
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker run --rm -v "$PWD/tests/zypper_preview_probe.sh:/probe.sh:ro" opensuse/tumbleweed:latest bash /probe.sh
