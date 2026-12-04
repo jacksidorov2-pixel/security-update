@@ -25,6 +25,29 @@ pub(super) fn expire(c:&Connection)->Result<(),ApiError>{
     c.execute("UPDATE patch_assignments SET status='manual_review',message='Lease expired: verify device before retry',updated_at=?1 WHERE status='running' AND lease_until<?1",[now()])?;
     Ok(())
 }
+/// Complete staged Apple jobs only after authenticated inventory observes
+/// every exact target (including OS build). Retain the successful native
+/// exit code and record the separate later verification in the audit.
+pub(super) fn reconcile_apple(c:&Connection,id:&str,i:&Inventory)->Result<(),ApiError>{
+    if i.platform!=Platform::Macos||!release::version(&i.agent_version).is_some_and(|v|v>=(0,8,0)){return Ok(())}
+    let mut q=c.prepare("SELECT id,plan,report FROM patch_assignments WHERE device_id=?1 AND status='reboot_required' AND report IS NOT NULL")?;
+    let rows=q.query_map([id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<Result<Vec<_>,_>>()?;
+    drop(q);
+    for (job,raw,report) in rows{
+        let Ok(plan)=serde_json::from_str::<Plan>(&raw)else{continue};
+        if !patch::valid_plan(&plan)||!plan.updates.iter().all(|u|u.source==patch::PatchSource::Apple)||!patch::plan_verified(&plan,i){continue}
+        let Ok(mut r)=serde_json::from_str::<Report>(&report)else{continue};
+        if r.exit_code!=Some(0)||patch::report_status(&plan,&r)!=Some("reboot_required"){continue}
+        let packages=patch::results(&plan,Some(i));
+        if !packages.iter().all(|p|p.after.as_ref()==Some(&p.target)){continue}
+        r.packages=packages;r.inventory_verified=true;r.reboot_required=Some(false);
+        r.message="Approved Apple target versions verified in later inventory".into();
+        if patch::report_status(&plan,&r)!=Some("succeeded"){continue}
+        c.execute("UPDATE patch_assignments SET status='succeeded',updated_at=?3,report=?4,message=?5 WHERE device_id=?1 AND id=?2 AND status='reboot_required'",params![id,job,now(),serde_json::to_string(&r).map_err(|_|bad("invalid Apple report"))?,r.message])?;
+        audit(c,"agent","patch.apple.verified",id,&job)?;
+    }
+    Ok(())
+}
 pub(super) fn cancel_device(c:&Connection,id:&str)->Result<(),ApiError>{
     c.execute("UPDATE patch_assignments SET status='cancelled',message='Device revoked',updated_at=?2 WHERE device_id=?1 AND status IN ('awaiting_user','awaiting_operator')",params![id,now()])?;Ok(())
 }
@@ -52,7 +75,7 @@ fn latest(c:&Connection,id:&str)->Result<(Inventory,i64),ApiError>{
 fn verify_plan(plan:&Plan,inv:&Inventory)->Result<(),ApiError>{
     if !patch::valid_plan(plan){return Err(bad("invalid, empty or oversized exact package update plan"))}
     if plan.updates.len()>100&&!release::version(&inv.agent_version).is_some_and(|v|v>=(0,4,7)){return Err(conflict("agent 0.4.7 or newer required for more than 100 packages"))}
-    if !patch::matches_inventory(plan,inv){return Err(conflict("updates are not in the latest supported Linux inventory"))}
+    if !patch::matches_inventory(plan,inv){return Err(conflict("updates are not in the latest supported platform inventory"))}
     Ok(())
 }
 // All approval paths own the same validation and transaction. Bulk operations
@@ -72,6 +95,7 @@ pub(super) fn approve_in(tx:&Connection,id:&str,plan:Option<Plan>,expected_revis
     if plan.updates.is_empty(){return Err(conflict("no eligible exact update candidates"))}
     verify_plan(&plan,&inv)?;
     if super::release_api::active(&tx,id)?{return Err(conflict("agent upgrade is active; finish or close it first"))}
+    if inv.platform==Platform::Macos&&tx.query_row("SELECT count(*) FROM patch_assignments WHERE device_id=?1 AND status='reboot_required'",[id],|r|r.get::<_,i64>(0))?!=0{return Err(conflict("Apple update awaits restart/verification; finish or close the record first"))}
     let blocked:i64=tx.query_row("SELECT count(*) FROM patch_assignments WHERE device_id=?1 AND (status IN ('running','awaiting_operator') OR (status='manual_review' AND message LIKE 'Lease expired%'))",[id],|r|r.get(0))?;
     let legacy:i64=tx.query_row("SELECT count(*) FROM jobs WHERE device_id=?1 AND kind='request_update' AND (status='running' OR (status='manual_review' AND message LIKE 'Lease expired%'))",[id],|r|r.get(0))?;
     if blocked+legacy>0{return Err(conflict("another update assignment is active or unresolved"))}
@@ -113,7 +137,7 @@ pub(super) async fn approve_all_device(State(s):State<App>,h:HeaderMap,Path(id):
 }
 pub(super) async fn cancel(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>)->Api{
     admin(&s,&h)?;let mut c=db(&s)?;let tx=c.transaction()?;expire(&tx)?;
-    if tx.execute("UPDATE patch_assignments SET status='cancelled',updated_at=?3,message='Closed by operator' WHERE device_id=?1 AND id=?2 AND (status IN ('awaiting_user','awaiting_operator') OR (status='manual_review' AND message LIKE 'Lease expired%'))",params![id,job,now()])?!=1{return Err(conflict("assignment cannot be cancelled"))}
+    if tx.execute("UPDATE patch_assignments SET status='cancelled',updated_at=?3,message=CASE WHEN status='reboot_required' THEN 'Closed by operator; staged Apple update is not cancelled' ELSE 'Closed by operator' END WHERE device_id=?1 AND id=?2 AND (status IN ('awaiting_user','awaiting_operator') OR (status='manual_review' AND message LIKE 'Lease expired%') OR (status='reboot_required' AND EXISTS (SELECT 1 FROM devices WHERE devices.id=?1 AND platform='macos')))",params![id,job,now()])?!=1{return Err(conflict("assignment cannot be cancelled"))}
     audit(&tx,"admin","patch.cancel",&id,&job)?;tx.commit()?;Ok(Json(json!({"ok":true})))
 }
 pub(super) async fn pending(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api<Option<Assignment>>{
@@ -123,10 +147,11 @@ pub(super) async fn pending(State(s):State<App>,h:HeaderMap,Path(id):Path<String
 }
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct Delivery{pub state:String}
 pub(super) async fn delivery(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>,Json(d):Json<Delivery>)->Api{
-    if !matches!(d.state.as_str(),"received"|"missing_zenity"|"missing_pkexec"|"waiting_session"|"presenting"|"dialog_error"|"consent_waiting_scan"){return Err(bad("invalid delivery state"))}
-    let c=db(&s)?;device_auth(&c,&id,&h)?;
+    if !matches!(d.state.as_str(),"received"|"missing_zenity"|"missing_pkexec"|"waiting_session"|"presenting"|"dialog_error"|"consent_waiting_scan"|"waiting_terminal"){return Err(bad("invalid delivery state"))}
+    let c=db(&s)?;let platform=device_auth(&c,&id,&h)?;
+    if d.state=="waiting_terminal"&&platform!="macos"{return Err(bad("Terminal handoff is macOS only"))}
     let t=now();
-    if c.execute("UPDATE patch_assignments SET received_at=COALESCE(received_at,?3),delivery_at=?3,delivery_state=?4 WHERE device_id=?1 AND id=?2 AND status='awaiting_user'",params![id,job,t,d.state])?!=1{return Err(conflict("assignment no longer pending"))}
+    if c.execute("UPDATE patch_assignments SET received_at=COALESCE(received_at,?3),delivery_at=?3,delivery_state=?4,next_reminder=CASE WHEN ?4='waiting_terminal' AND next_reminder<=?3 THEN ?5 ELSE next_reminder END WHERE device_id=?1 AND id=?2 AND status='awaiting_user'",params![id,job,t,d.state,t+patch::REMINDER_SECONDS])?!=1{return Err(conflict("assignment no longer pending"))}
     Ok(Json(json!({"ok":true})))
 }
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct Defer{pub choice:String}

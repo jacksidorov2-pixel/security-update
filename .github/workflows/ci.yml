@@ -42,6 +42,7 @@ jobs:
       - run: python3 tests/policy_smoke.py
       - run: python3 tests/risk_smoke.py
       - run: python3 tests/linux_expansion_smoke.py
+      - run: python3 tests/macos_smoke.py
       - run: python3 tests/debian_smoke.py
       - run: python3 tests/rpm_cve_smoke.py
       - name: Probe live Fedora, AlmaLinux and Rocky updateinfo metadata
@@ -96,7 +97,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD/target/release/isec-agent:/isec-agent:ro" -v "$PWD/tests/dnf5_fixture.sh:/dnf5_fixture.sh:ro" rockylinux:9 bash /dnf5_fixture.sh dnf4
         timeout-minutes: 7
-      - name: Verify native read-only Zypper catalogue in openSUSE Tumbleweed
+      - name: Verify native signed Zypper transaction in openSUSE Tumbleweed
         run: docker run --rm -v "$PWD/target/release/isec-agent:/isec-agent:ro" -v "$PWD/tests/zypper_fixture.sh:/fixture.sh:ro" opensuse/tumbleweed:latest bash /fixture.sh
         timeout-minutes: 7
       - name: Verify real signed Flatpak user and system transactions
@@ -132,22 +133,60 @@ jobs:
         run: python3 tests/osv_live_smoke.py
         timeout-minutes: 10
   macos:
-    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - run: rustup default stable
       - run: cargo test --all-targets
-      - run: |
+      - run: cargo build --bins
+      - run: python3 tests/macos_smoke.py
+      - name: Verify native macOS read-only inventory and installer plist
+        run: |
+          bash -n deploy/install-macos-agent.sh
+          plutil -lint deploy/ru.isec.update.agent.plist
+          cp deploy/ru.isec.update.agent.plist /tmp/isec-test.plist
+          plutil -replace ProgramArguments.3 -string "$HOME/.config/isec-update/agent.json" /tmp/isec-test.plist
+          plutil -lint /tmp/isec-test.plist
+          target/debug/isec-agent inventory-json > /tmp/isec-macos-inventory.json
+          python3 - <<'PY'
+          import json,subprocess
+          i=json.load(open('/tmp/isec-macos-inventory.json'))
+          assert i['platform']=='macos',i['platform']
+          ver=subprocess.check_output(['/usr/bin/sw_vers','-productVersion'],text=True).strip()
+          build=subprocess.check_output(['/usr/bin/sw_vers','-buildVersion'],text=True).strip()
+          assert any(p['source']=='apple' and p['name']=='macOS' and p['version']==ver+'@'+build for p in i['packages']),i['sources']
+          assert any(s['source']=='apple_updates' and s['state'] in ('ok','unavailable') for s in i['sources']),i['sources']
+          print('Mac inventory:',i['os_version'],i['arch'],[(s['source'],s['state']) for s in i['sources']])
+          PY
+      - name: Build, ad-hoc sign and stage both macOS pilot bundles
+        id: macbundle
+        run: |
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           cargo build --release --bin isec-agent --target aarch64-apple-darwin
           cargo build --release --bin isec-agent --target x86_64-apple-darwin
+          version="$(target/debug/isec-agent --version)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          for arch in arm64 x86_64; do
+            target_arch="$arch"
+            if [ "$arch" = arm64 ]; then target_arch=aarch64; fi
+            out="dist-macos-$arch"
+            mkdir -p "$out"
+            cp "target/$target_arch-apple-darwin/release/isec-agent" "$out/"
+            test "$(lipo -archs "$out/isec-agent")" = "$arch"
+            codesign --force --sign - "$out/isec-agent"
+            codesign --verify --strict "$out/isec-agent"
+            cp deploy/ru.isec.update.agent.plist deploy/install-macos-agent.sh README.md "$out/"
+            printf '%s\n' "$version" > "$out/VERSION"
+            printf '%s\n' "$arch" > "$out/ARCH"
+            (cd "$out" && shasum -a 256 isec-agent ru.isec.update.agent.plist install-macos-agent.sh VERSION ARCH > SHA256SUMS)
+            if [ "$arch" = "$(uname -m)" ]; then test "$("$out/isec-agent" --version)" = "$version"; fi
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: isec-macos-agent-arm64
-          path: target/aarch64-apple-darwin/release/isec-agent
+          name: isec-macos-arm64-${{ steps.macbundle.outputs.version }}
+          path: dist-macos-arm64/
       - uses: actions/upload-artifact@v4
         with:
-          name: isec-macos-agent-x86_64
-          path: target/x86_64-apple-darwin/release/isec-agent
+          name: isec-macos-x86_64-${{ steps.macbundle.outputs.version }}
+          path: dist-macos-x86_64/

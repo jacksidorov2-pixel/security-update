@@ -39,6 +39,10 @@ fn apt_args(plan:&Plan,simulate:bool)->Vec<String>{
 fn display_plan(plan:&Plan)->String{
     let mut text=format!("Одобрено обновлений: {}\n\n",plan.updates.len());
     for u in &plan.updates{text.push_str(&format!("[{}] {}: {} → {}\n",u.source.as_str(),u.name,if u.installed.is_empty(){"новый пакет (зависимость)"}else{&u.installed},u.target));}
+    if super::macos_native::apple_plan(plan){
+        text.push_str("\nПеред установкой будут повторно проверены точные версии Apple. Для macOS номер после @ — номер сборки. Обновление ОС может потребовать перезагрузку: агент не вызывает автоматический restart. Сохраните работу. Для установки может потребоваться пароль администратора и владельца тома.\n\nПодтвердите подключение к корпоративному VPN или офисной сети.");
+        return text
+    }
     text.push_str("\nAPT, DNF, Zypper и Flatpak при необходимости установят или обновят обязательные зависимости; точный список и результат будут переданы в ИБ. Если обнаружатся несовпадения плана, установка не начнётся. Удаление пакетов и принудительный переход на старые версии запрещены.\n\nСохраните работу. После установки может потребоваться перезагрузка.\n\nПодтвердите, что подключены к корпоративному VPN или офисной сети. Для установки может потребоваться пароль администратора.");
     text
 }
@@ -101,6 +105,10 @@ async fn snap_inventory()->Inventory{
 }
 async fn preflight(plan:&Plan,resolve_rpm:bool,ui:Option<&LocalUi>)->Result<Plan,Error>{
     if !patch::valid_plan(plan){return Err("invalid approved plan".into())}
+    if plan.updates.iter().any(|u|u.source==PatchSource::Apple){
+        super::macos_native::preflight(plan).await?;
+        return Ok(plan.clone())
+    }
     let apt=patch::only_source(plan,PatchSource::Apt);
     let mut resolved=if apt.updates.is_empty(){Plan{updates:vec![]}}else{simulate(&apt).await?};
     let snap=patch::only_source(plan,PatchSource::Snap);
@@ -146,6 +154,10 @@ async fn apply_snap(u:&Update)->Result<(),Error>{
 }
 const INSTALLED_AGENT:&str="/usr/local/bin/isec-agent";
 async fn install(original:&Plan,plan:&Plan,ui:&LocalUi)->Result<(i32,String),Error>{
+    if super::macos_native::apple_plan(plan){
+        if !patch::same_plan(original,plan)||!matches!(ui,LocalUi::Terminal){return Err("Apple installation requires the exact consented terminal plan".into())}
+        return super::macos_native::elevate(plan).await
+    }
     // Execute system and user transactions in their correct security contexts.
     // Preserve a partial result by collecting inventory after the attempt.
     let system=Plan{updates:plan.updates.iter().filter(|u|!u.source.is_flatpak()||u.source==PatchSource::FlatpakSystem).cloned().collect()};
@@ -256,7 +268,7 @@ pub(super) async fn apply_native(mut args:impl Iterator<Item=String>)->Result<()
         PatchSource::Apt|PatchSource::Snap=>!patch::apt_distro(i.distro_id.as_deref()),
         PatchSource::Rpm=>!patch::rpm_distro(i.distro_id.as_deref())&&!(is_resolved&&inventory::zypper_distro(i.distro_id.as_deref())),
         PatchSource::FlatpakSystem=>false,
-        PatchSource::FlatpakUser=>true
+        PatchSource::FlatpakUser|PatchSource::Apple=>true
     }){return Err("invalid plan or unsupported distribution".into())}
     // Keep Flatpak separate from native OS package manager transactions.
     let flatpak=patch::only_source(&plan,PatchSource::FlatpakSystem);
@@ -314,13 +326,32 @@ impl Agent{
         }
         Err(last.unwrap_or_else(||"patch report delivery failed".into()))
     }
-    pub(super) async fn local_patch(&self,manual:bool)->Result<(),Error>{
-        if !cfg!(target_os="linux"){if manual{println!("Нативное обновление macOS будет добавлено позже.");}return Ok(())}
+    pub(super) async fn local_patch(&self,manual:bool,config:&Path)->Result<(),Error>{
+        if !cfg!(any(target_os="linux",target_os="macos")){return Err("unsupported platform".into())}
         let Some(assignment)=self.patch_pending().await?else{if manual{println!("Одобренных обновлений нет.");}return Ok(())};
         if !manual&&assignment.next_reminder>now(){return Ok(())}
         Uuid::parse_str(&assignment.id)?;
-        if !patch::valid_plan(&assignment.plan){return Err("invalid assignment from server".into())}
+        if !patch::valid_plan(&assignment.plan)||cfg!(target_os="macos")!=super::macos_native::apple_plan(&assignment.plan){return Err("invalid assignment for local platform".into())}
         println!("Задание {} получено: {} пакетов",assignment.id,assignment.plan.updates.len());
+        // LaunchAgent never performs privileged work or claims a lease.
+        // A notification opens a real Terminal where the employee sees the
+        // latest exact plan and explicitly confirms the network and consent.
+        if cfg!(target_os="macos")&&!manual{
+            if !super::macos_native::active_session().await{
+                self.patch_delivery(&assignment.id,"waiting_session").await?;return Ok(())
+            }
+            self.patch_delivery(&assignment.id,"presenting").await?;
+            let msg=format!("{}\n\nОткройте Терминал для подтверждения и системной авторизации.",display_plan(&assignment.plan));
+            match super::macos_native::notify(&msg).await{
+                Ok("open")=>{
+                    self.patch_delivery(&assignment.id,"waiting_terminal").await?;
+                    super::macos_native::open_terminal(config).await?;
+                },
+                Ok(choice)=>{let _:Value=self.call(Method::POST,&format!("/patches/{}/defer",assignment.id),Some(&json!({"choice":choice}))).await?;},
+                Err(e)=>{let _=self.patch_delivery(&assignment.id,"dialog_error").await;return Err(e)}
+            }
+            return Ok(())
+        }
         let ui=if manual{
             if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("interactive terminal required".into())}
             LocalUi::Terminal
@@ -404,8 +435,15 @@ impl Agent{
         if let Some(snapshot)=&after{
             if let Err(e)=self.call::<Value,_>(Method::POST,"/inventory",Some(snapshot)).await{eprintln!("Post-install inventory delivery failed: {e}")}
         }
-        let report=Report{nonce:lease.nonce,exit_code,message:diagnostic(&message,480),reboot_required:after.as_ref().and_then(|i|i.reboot_required),inventory_verified:verified,
-            packages:patch::results(&effective,after.as_ref())};
+        let packages=patch::results(&effective,after.as_ref());
+        // A successful CLI result is not proof of installation. A macOS
+        // upgrade offered with Action: restart can be staged before reboot;
+        // record the old version and wait for a later verified inventory.
+        let apple_pending=super::macos_native::apple_plan(&effective)&&exit_code==Some(0)&&verified
+            &&packages.iter().any(|x|x.name=="macOS"&&x.after.as_ref()==Some(&x.before))
+            &&packages.iter().all(|x|x.after.as_ref()==Some(&x.target)||(x.name=="macOS"&&x.after.as_ref()==Some(&x.before)));
+        let message=if apple_pending{"Apple updater returned success; target version not yet observed. Restart or check Software Update, then re-scan.".into()}else{message};
+        let report=Report{nonce:lease.nonce,exit_code,message:diagnostic(&message,480),reboot_required:if apple_pending{Some(true)}else{after.as_ref().and_then(|i|i.reboot_required)},inventory_verified:verified,packages};
         let done=report.packages.iter().filter(|p|p.after.as_ref()==Some(&p.target)).count();
         let state=self.patch_report(&lease.id,&report).await?;
         let heading=if message.starts_with("Installation not started:")||message.starts_with("Installation could not start:"){"Установка не началась."}else{"Обновление завершилось."};
@@ -417,6 +455,12 @@ impl Agent{
     }
     pub(super) async fn refresh_indexes(&self)->Result<(),Error>{
         if !io::stdin().is_terminal()||!io::stdout().is_terminal(){return Err("interactive terminal required".into())}
+        if cfg!(target_os="macos"){
+            print!("Подключены к VPN или офисной сети? Проверить каталог Apple без установки? [да/нет]: ");io::stdout().flush()?;
+            let mut answer=String::new();io::stdin().read_line(&mut answer)?;
+            if matches!(answer.trim(),"да"|"Да"|"y"|"Y"|"yes"){self.send_inventory().await?}
+            return Ok(())
+        }
         if !patch::apt_distro(inventory::identity().await.distro_id.as_deref()){return Err("APT-based Linux only".into())}
         print!("Подключены к корпоративному VPN или офисной сети? Обновить индексы APT (без установки ПО)? [да/нет]: ");io::stdout().flush()?;
         let mut answer=String::new();io::stdin().read_line(&mut answer)?;
