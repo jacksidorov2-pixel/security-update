@@ -3,6 +3,7 @@ use crate::{Available, Inventory, Package, Platform, SourceStatus, AGENT_VERSION
 use std::{path::Path, time::Duration, collections::BTreeSet};
 use tokio::{process::Command, time::timeout};
 mod zypper;
+pub mod apple;
 
 /// Shared distribution gate for the read-only local Zypper diagnostic.
 pub fn zypper_distro(id:Option<&str>)->bool{zypper::distro(id)}
@@ -12,7 +13,7 @@ async fn run(path:&str,args:&[&str], seconds:u64)->Result<(i32,String),String>{
     let mut cmd=Command::new(path);cmd.args(args).env("LC_ALL","C").env("LANG","C").env("PATH","/usr/bin:/bin:/usr/sbin:/sbin").env("HOMEBREW_NO_AUTO_UPDATE","1").kill_on_drop(true).stdin(std::process::Stdio::null());
     let result=timeout(Duration::from_secs(seconds),cmd.output()).await.map_err(|_|"timeout".to_string())?.map_err(|_|"command unavailable".to_string())?;
     if result.stdout.len()>16*1024*1024{return Err("output limit exceeded".into())}
-    let mut text=String::from_utf8(result.stdout).map_err(|_|"non-UTF8 output".to_string())?;if path=="/usr/sbin/softwareupdate"&&result.stderr.len()<1024*1024{text.push_str(&String::from_utf8_lossy(&result.stderr));}
+    let mut text=String::from_utf8(result.stdout).map_err(|_|"non-UTF8 output".to_string())?;if path=="/usr/sbin/softwareupdate"{if result.stderr.len()>=1024*1024{return Err("output limit exceeded".into())}text.push('\n');text.push_str(&String::from_utf8_lossy(&result.stderr));}
     if path.ends_with("/snap")&&result.status.success()&&text.trim().is_empty(){
         let message=String::from_utf8_lossy(&result.stderr);let message=message.trim();
         if matches!(message,"All snaps up to date."|"All snaps up to date"|"No updates available"|"No snaps installed"){text=message.to_owned()}
@@ -323,7 +324,7 @@ async fn macos(i:&mut Inventory){
     let mut files=Vec::new();let mut complete=true;for root in roots{match std::fs::read_dir(root){Ok(entries)=>{for entry in entries{match entry{Ok(entry)=>match entry.file_type(){Ok(ty)=>{if ty.is_dir()&&!ty.is_symlink()&&entry.path().extension().is_some_and(|x|x=="app"){files.push(entry.path())}},Err(_)=>complete=false},Err(_)=>complete=false}}},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(_)=>complete=false}}if files.len()>2000{complete=false}
     for path in files.into_iter().take(2000){let plist=path.join("Contents/Info.plist");let Some(plist)=plist.to_str()else{complete=false;continue};let name=path.file_stem().and_then(|v|v.to_str()).unwrap_or("Unknown");if let Ok((0,v))=run("/usr/bin/plutil",&["-extract","CFBundleShortVersionString","raw","-o","-",plist],4).await{add(i,"app_bundle",name,v.trim())}else if let Ok((0,v))=run("/usr/bin/plutil",&["-extract","CFBundleVersion","raw","-o","-",plist],4).await{add(i,"app_bundle",name,v.trim())}else{complete=false}}
     status(i,"app_bundle",if i.packages.is_empty()||!complete{"unavailable"}else{"ok"},"Top-level applications in standard locations; not exhaustive");
-    match run("/usr/sbin/softwareupdate",&["--list"],120).await{Ok((0,t))=>{let mut count=0;for l in t.lines(){if let Some(label)=l.trim().strip_prefix("* Label: "){candidate(i,"apple",label,"offered");count+=1}}if count>0||t.contains("No new software available"){status(i,"apple_updates","ok","Apple update list; no installation")}else{status(i,"apple_updates","unavailable","Unrecognized Apple listing")}},_=>status(i,"apple_updates","unavailable","softwareupdate list failed")}
+    apple::collect(i).await;
     if let Some(p)=find(&["/opt/homebrew/bin/brew","/usr/local/bin/brew"]){match run(&p,&["list","--versions"],45).await{Ok((0,t))=>{for l in t.lines(){let mut f=l.split_whitespace();if let Some(n)=f.next(){for v in f{add(i,"homebrew",n,v)}}}status(i,"homebrew","ok","Installed Homebrew packages")},_=>status(i,"homebrew","unavailable","Homebrew query failed")}}
 }
 pub async fn identity()->Inventory{
