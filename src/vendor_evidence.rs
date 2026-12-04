@@ -49,6 +49,7 @@ pub fn rpm_repos(i:&Inventory)->Vec<String>{
     if major.is_empty()||major.len()>2||!major.bytes().all(|b|b.is_ascii_digit()){return vec![]}
     match id{
         "fedora" if release==major=>vec!["fedora".into(),"updates".into()],
+        "rocky"|"almalinux" if matches!(major,"8"|"9"|"10")=>vec!["baseos".into(),"appstream".into()],
         "rhel" if matches!(major,"8"|"9"|"10")&&matches!(i.arch.as_str(),"x86_64"|"aarch64"|"ppc64le"|"s390x")=>
             ["baseos","appstream"].iter().map(|r|format!("rhel-{major}-for-{}-{r}-rpms",i.arch)).collect(),
         _=>vec![]
@@ -81,7 +82,7 @@ pub fn parse_dnf5(raw:&str,repo:&str,id:&str)->Option<Vec<RpmAdvisory>>{
     let mut out=BTreeSet::new();
     for a in data{
         if a.advisory_type!="security"{continue}
-        if !(id=="fedora"&&a.advisory_name.starts_with("FEDORA-")||id=="rhel"&&a.advisory_name.starts_with("RHSA-")){continue}
+        if !(id=="fedora"&&a.advisory_name.starts_with("FEDORA-")||id=="rhel"&&a.advisory_name.starts_with("RHSA-")||id=="rocky"&&a.advisory_name.starts_with("RLSA-")||id=="almalinux"&&a.advisory_name.starts_with("ALSA-")){continue}
         for r in a.references{
             if r.reference_type!="cve"{continue}
             // Invalid CVEs or NEVRAs fail the affected repository as a whole.
@@ -94,9 +95,10 @@ pub fn parse_dnf5(raw:&str,repo:&str,id:&str)->Option<Vec<RpmAdvisory>>{
 pub fn rpm_assess(i:&Inventory,limit:usize)->Value{
     let repos=rpm_repos(i);
     if repos.is_empty(){return json!({"status":"unsupported","items":[]})}
-    let vendor=if i.distro_id.as_deref()==Some("fedora"){"fedora"}else{"rhel"};
+    let vendor=i.distro_id.as_deref().unwrap_or("unknown");
     let base=|status:&str|json!({"status":status,"vendor":vendor,"items":[],"coverage":"available_advisories"});
-    if !crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,7,4)){return base("agent_upgrade_required")}
+    let minimum=if matches!(vendor,"rocky"|"almalinux"){(0,7,5)}else{(0,7,4)};
+    if !crate::release::version(&i.agent_version).is_some_and(|v|v>=minimum){return base("agent_upgrade_required")}
     if !patch::source_verified(i,patch::PatchSource::Rpm)||!i.sources.iter().any(|s|s.source=="rpm_advisories"&&s.state=="ok"){return base("incomplete_inventory")}
     let Some(at)=i.rpm_advisory_at.filter(|t|*t<=now()+300)else{return base("incomplete_inventory")};
     // Require one installed version of the exact binary + arch. Install-only

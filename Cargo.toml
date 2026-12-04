@@ -1,6 +1,6 @@
 [package]
 name = "isec-update-center"
-version = "0.7.4"
+version = "0.7.5"
 edition = "2021"
 license = "UNLICENSED"
 publish = false
@@ -25,6 +25,7 @@ tempfile = "3"
 tar = "0.4"
 xz2 = "0.1"
 flate2 = "1"
+zstd = "0.13"
 
 [profile.release]
 strip = true

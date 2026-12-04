@@ -1,5 +1,5 @@
 use axum::{Router, Json, extract::{State,Path,DefaultBodyLimit}, http::{HeaderMap,StatusCode,header,HeaderValue,Request}, middleware::{self,Next}, response::{IntoResponse,Response,Html}, routing::{get,post}};
-use isec_update_center::{Inventory,Platform,JobKind,NewJob,Lease,JobResult,Outcome,now,valid_text,valid_inventory,EnrollmentRequest,vulnerability,debian,vendor_evidence,release};
+use isec_update_center::{Inventory,Platform,JobKind,NewJob,Lease,JobResult,Outcome,now,valid_text,valid_inventory,EnrollmentRequest,vulnerability,debian,rhel_vex,vendor_evidence,release};
 use rusqlite::{Connection,params,OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json,Value};
@@ -16,12 +16,13 @@ use uuid::Uuid;
 #[path="isec-server/risk.rs"] mod risk;
 #[path="isec-server/sources.rs"] mod sources;
 
-#[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,debian_cache:std::path::PathBuf,debian_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache,assessment_cache:view_api::AssessmentCache,registry:registry::Registry,risk:risk::StateHandle}
+#[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,debian_cache:std::path::PathBuf,debian_sync:vulnerability::SyncState,rhel_cache:std::path::PathBuf,rhel_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache,assessment_cache:view_api::AssessmentCache,registry:registry::Registry,risk:risk::StateHandle}
 fn vendor_assessment(s:&App,i:Option<&Inventory>,full:bool)->Value{
     if let Some(i)=i.filter(|i|i.platform==Platform::Linux&&i.distro_id.as_deref()==Some("debian")){
         return debian::assess(&s.debian_cache,i,if full{usize::MAX}else{2000})
     }
-    if let Some(i)=i.filter(|i|i.platform==Platform::Linux&&matches!(i.distro_id.as_deref(),Some("fedora"|"rhel"))){
+    if let Some(i)=i.filter(|i|rhel_vex::major(i).is_some()){return rhel_vex::assess(&s.rhel_cache,i,if full{usize::MAX}else{2000})}
+    if let Some(i)=i.filter(|i|i.platform==Platform::Linux&&matches!(i.distro_id.as_deref(),Some("fedora"|"rhel"|"rocky"|"almalinux"))){
         return vendor_evidence::rpm_assess(i,if full{usize::MAX}else{2000})
     }
     let mut a=if full{vulnerability::assess_full(&s.vulnerability_cache,i)}else{vulnerability::assess(&s.vulnerability_cache,i)};
@@ -31,7 +32,7 @@ fn vendor_assessment(s:&App,i:Option<&Inventory>,full:bool)->Value{
     }
     a
 }
-fn assessment_sync(s:&App,a:&Value)->Value{match a["vendor"].as_str(){Some("canonical")=>s.feed_sync.status(),Some("debian")=>s.debian_sync.status(),_=>Value::Null}}
+fn assessment_sync(s:&App,a:&Value)->Value{match a["vendor"].as_str(){Some("canonical")=>s.feed_sync.status(),Some("debian")=>s.debian_sync.status(),Some("rhel")=>s.rhel_sync.status(),_=>Value::Null}}
 #[derive(Debug)]struct ApiError(StatusCode,&'static str);
 type Api<T=Value>=Result<Json<T>,ApiError>;
 impl IntoResponse for ApiError{fn into_response(self)->Response{(self.0,Json(json!({"error":self.1}))).into_response()}}
@@ -277,6 +278,8 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
             "release-keygen"=>{let dir=args.next().ok_or("release-keygen DIRECTORY")?;if args.next().is_some(){return Err("unexpected arguments".into())}release::keygen(std::path::Path::new(&dir)).map_err(|e|e.to_string())?;return Ok(())},
             "sign-agent-release"=>{let a:Vec<_>=args.collect();if a.len()!=5{return Err("sign-agent-release KEY BINARY VERSION ARCH OUTPUT_DIR".into())}let m=release::sign(std::path::Path::new(&a[0]),std::path::Path::new(&a[1]),&a[2],&a[3],std::path::Path::new(&a[4])).map_err(|e|e.to_string())?;println!("{}",serde_json::to_string_pretty(&m)?);return Ok(())},
             "sync-osv"=>{if args.next().is_some(){return Err("unexpected arguments".into())}vulnerability::refresh(cache,&vulnerability::SyncState::new(true)).await.map_err(|e|e.to_string())?;return Ok(())},
+            "sync-rhel-vex"=>{if args.next().is_some(){return Err("unexpected arguments".into())}rhel_vex::refresh(rhel_vex::cache_path(std::path::Path::new(&path)),&vulnerability::SyncState::new(true)).await.map_err(|e|e.to_string())?;return Ok(())},
+            "import-rhel-vex"=>{let file=args.next().ok_or("archive required")?;let name=args.next().ok_or("snapshot name required")?;if args.next().is_some(){return Err("unexpected arguments".into())}rhel_vex::import_archive(std::path::Path::new(&file),&rhel_vex::cache_path(std::path::Path::new(&path)),&name).map_err(|e|e.to_string())?;return Ok(())},
             "sync-debian"=>{if args.next().is_some(){return Err("unexpected arguments".into())}debian::refresh(debian::cache_path(std::path::Path::new(&path)),&vulnerability::SyncState::new(true)).await.map_err(|e|e.to_string())?;return Ok(())},
             "import-debian"=>{let file=args.next().ok_or("JSON file required")?;if args.next().is_some(){return Err("unexpected arguments".into())}debian::import_json(std::path::Path::new(&file),&debian::cache_path(std::path::Path::new(&path))).map_err(|e|e.to_string())?;return Ok(())},
             "sync-risk"=>{let key=args.next().ok_or("sync-risk kev|epss|nvd:modified|nvd:YEAR")?;if args.next().is_some(){return Err("unexpected arguments".into())}let n=risk::sync_now(risk::cache_path(std::path::Path::new(&path)),&key).await.map_err(|e|e.to_string())?;println!("Synchronized {n} records for {key}");return Ok(())},
@@ -298,13 +301,20 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     let debian_cache=debian::cache_path(std::path::Path::new(&path));
     let debian_enabled=enabled&&std::env::var("ISEC_DEBIAN_SYNC").as_deref()!=Ok("0");
     let debian_sync=vulnerability::SyncState::new(debian_enabled);
+    let rhel_cache=rhel_vex::cache_path(std::path::Path::new(&path));
+    let rhel_enabled=enabled&&std::env::var("ISEC_RHEL_SYNC").as_deref()!=Ok("0");
+    let rhel_sync=vulnerability::SyncState::new(rhel_enabled);
     let risk_enabled=std::env::var("ISEC_RISK_SYNC").map(|v|v!="0").unwrap_or(enabled);
     let risk=risk::StateHandle::new(risk::cache_path(std::path::Path::new(&path)),risk_enabled);
-    sources::apply(&c,&feed_sync,&debian_sync,&risk)?;
+    sources::apply(&c,&feed_sync,&debian_sync,&rhel_sync,&risk)?;
     if risk_enabled{tokio::spawn(risk::maintain(risk.clone()));}
-    let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),debian_cache:debian_cache.clone(),debian_sync:debian_sync.clone(),release_dir,install_cache:Default::default(),assessment_cache:Default::default(),registry:Default::default(),risk};
+    let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),debian_cache:debian_cache.clone(),debian_sync:debian_sync.clone(),rhel_cache:rhel_cache.clone(),rhel_sync:rhel_sync.clone(),release_dir,install_cache:Default::default(),assessment_cache:Default::default(),registry:Default::default(),risk};
     if enabled{tokio::spawn(vulnerability::maintain(vulnerability_cache,feed_sync));}
     if debian_enabled{tokio::spawn(debian::maintain(debian_cache,debian_sync));}
+    if rhel_enabled{let app=s.clone();tokio::spawn(rhel_vex::maintain(rhel_cache,rhel_sync,move||{
+        // Only enrolled active RHEL inventories trigger the large first sync.
+        db(&app).ok().and_then(|c|c.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE revoked=0 AND json_valid(inventory_json) AND json_extract(inventory_json,'$.distro_id')='rhel' AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved')",[],|r|r.get::<_,bool>(0)).ok()).unwrap_or(false)
+    }));}
     tokio::spawn(registry::maintain(s.clone()));
     tokio::spawn(policy::maintain(s.clone()));
     let listener=tokio::net::TcpListener::bind(listen).await?;

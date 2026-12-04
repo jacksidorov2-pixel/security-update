@@ -19,11 +19,12 @@ rpm --import /tmp/isec-pubkey.asc
 TOP=/tmp/isec-rpmbuild
 mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS,BUILDROOT} /tmp/isec-repo
 build_rpm() {
-  local name="$1" version="$2" requirements="$3"
+  local name="$1" version="$2" requirements="$3" release="${4:-1}" vendor="${5:-ISEC CI}"
   cat > "$TOP/SPECS/demo.spec" <<SPEC
 Name: $name
 Version: $version
-Release: 1
+Release: $release
+Vendor: $vendor
 Summary: Disposable ISEC fixture
 License: MIT
 BuildArch: noarch
@@ -37,7 +38,7 @@ echo $version > %{buildroot}/usr/share/$name/version
 /usr/share/$name/version
 SPEC
   rpmbuild -bb --define "_topdir $TOP" "$TOP/SPECS/demo.spec"
-  local rpmfile="$TOP/RPMS/noarch/$name-$version-1.noarch.rpm"
+  local rpmfile="$TOP/RPMS/noarch/$name-$version-$release.noarch.rpm"
   rpmsign --define "_openpgp_sign gpg" --define "_openpgp_sign_id $FPR" --define "_gpg_name $FPR" --addsign "$rpmfile"
   rpm -K "$rpmfile"
 }
@@ -64,6 +65,8 @@ modifyrepo_c --mdtype=updateinfo /tmp/updateinfo.xml /tmp/isec-repo/repodata
 if [ "$MODE" = dnf4 ]; then
   # Only the disposable container: emulate the RHEL repo naming/identity
   # used by DNF4, without claiming external Red Hat service verification.
+  build_rpm isec-ci-vendor 1.0 '' 1.el9 'Red Hat, Inc.'
+  rpm -i "$TOP/RPMS/noarch/isec-ci-vendor-1.0-1.el9.noarch.rpm"
   rm -f /etc/os-release
   printf 'ID=rhel\nVERSION_ID="9"\nPRETTY_NAME="RHEL fixture"\n' >/etc/os-release
 fi
@@ -112,6 +115,9 @@ else:
 expected={'critical':'critical','important':'high','high':'high','moderate':'medium','medium':'medium','low':'low'}.get(severity.strip().lower(),'unknown')
 assert any(s['source']=='rpm_advisories' and s['state']=='ok' for s in data['sources']),data['sources']
 assert data['rpm_advisories']==[dict(cve='CVE-2026-1234',name='isec-ci-fixture.noarch',fixed='0:2.0-1',severity=expected,repo=sys.argv[1])],data.get('rpm_advisories')
+if sys.argv[2]=='dnf4':
+    assert any(s['source']=='rpm_vendor_identity' and s['state']=='ok' for s in data['sources']),data['sources']
+    assert any(p['name']=='isec-ci-vendor.noarch' and p.get('source_package')=='isec-ci-vendor' for p in data['packages']),data['packages']
 print('PASS: native DNF security advisory discovered from actual updateinfo.xml; severity:',repr(severity),'->',expected)
 PYCODE
 original='{"updates":[{"source":"rpm","name":"isec-ci-fixture.noarch","installed":"0:1.0-1","target":"0:2.0-1"}]}'

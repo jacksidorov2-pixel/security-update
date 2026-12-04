@@ -49,7 +49,9 @@ with tempfile.TemporaryDirectory() as work:
             ('Missing metadata',dict(raw,sources=raw['sources'][:2]),'incomplete_inventory',None),
             ('RHEL no cross-match',dict(raw,distro_id='rhel',distro_version='9'),'partial',0),
             ('RHEL valid',dict(raw,distro_id='rhel',distro_version='9',rpm_advisories=[dict(a,repo='rhel-9-for-x86_64-baseos-rpms')]),'partial',1),
-            ('Rocky',dict(raw,distro_id='rocky',distro_version='9'),'unsupported',None),
+            ('Rocky old',dict(raw,distro_id='rocky',distro_version='9'),'agent_upgrade_required',None),
+            ('Rocky',dict(raw,agent_version='0.7.5',distro_id='rocky',distro_version='9'),'partial',0),
+            ('AlmaLinux',dict(raw,agent_version='0.7.5',distro_id='almalinux',distro_version='9'),'partial',0),
         ]:
             _,_,other=device(label,inv);result=call(other+'/view/vulnerabilities')['assessment']
             assert result['status']==status and result.get('cve_count')==count,(label,result)

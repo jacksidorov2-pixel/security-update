@@ -37,6 +37,13 @@ jobs:
       - run: python3 tests/linux_expansion_smoke.py
       - run: python3 tests/debian_smoke.py
       - run: python3 tests/rpm_cve_smoke.py
+      - name: Verify central Red Hat VEX snapshot and product isolation
+        run: |
+          sudo apt-get install -y zstd
+          python3 tests/rhel_vex_smoke.py
+      - name: Verify real Red Hat archive metadata and VEX documents
+        run: python3 tests/rhel_vex_live.py
+        timeout-minutes: 5
       - name: Verify live Debian Security Tracker
         run: python3 tests/debian_live_smoke.py
         timeout-minutes: 12

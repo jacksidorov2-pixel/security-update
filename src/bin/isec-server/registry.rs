@@ -4,9 +4,9 @@ use axum::extract::Query;
 use isec_update_center::patch::{self,Plan,Update,PatchSource};
 use std::{cmp::Ordering,time::SystemTime};
 #[derive(Clone,PartialEq,Eq)]struct FileStamp{modified:SystemTime,size:u64}
-#[derive(Clone,PartialEq,Eq)]pub(super) struct FeedStamp{canonical:Option<FileStamp>,debian:Option<FileStamp>}
+#[derive(Clone,PartialEq,Eq)]pub(super) struct FeedStamp{canonical:Option<FileStamp>,debian:Option<FileStamp>,rhel:Option<FileStamp>}
 fn file_stamp(path:&std::path::Path)->Option<FileStamp>{let m=std::fs::metadata(path).ok()?;Some(FileStamp{modified:m.modified().ok()?,size:m.len()})}
-pub(super) fn stamp(s:&App)->Option<FeedStamp>{let canonical=file_stamp(&s.vulnerability_cache);let debian=file_stamp(&s.debian_cache);if canonical.is_none()&&debian.is_none(){None}else{Some(FeedStamp{canonical,debian})}}
+pub(super) fn stamp(s:&App)->Option<FeedStamp>{let canonical=file_stamp(&s.vulnerability_cache);let debian=file_stamp(&s.debian_cache);let rhel=file_stamp(&s.rhel_cache);if canonical.is_none()&&debian.is_none()&&rhel.is_none(){None}else{Some(FeedStamp{canonical,debian,rhel})}}
 #[derive(Clone)]struct DeviceMeta{id:String,label:String,revision:i64,inventory_at:Option<i64>}
 fn active_devices(c:&Connection)->Result<Vec<DeviceMeta>,ApiError>{
     let mut q=c.prepare("SELECT id,label,inventory_revision,inventory_at FROM devices WHERE revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved' ORDER BY label,id")?;
@@ -78,7 +78,7 @@ fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>)->Entry{
             }
         }}
     }}
-    let counts=json!({"status":status,"total":assessment["cve_count"],"critical":assessment["critical"],"high":assessment["high"],"fetched_at":assessment["fetched_at"]});
+    let counts=json!({"status":status,"total":assessment["cve_count"],"critical":assessment["critical"],"high":assessment["high"],"fetched_at":assessment["fetched_at"],"review_cves":assessment["review_cves"],"investigating_cves":assessment["investigating_cves"],"review_total":assessment["review_total"]});
     Entry{revision:meta.revision,status,vendor,os,os_group,updates,counts,findings,fixes}
 }
 fn rebuild(s:&App)->Result<(),ApiError>{
@@ -143,7 +143,7 @@ fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
         primary.then(rr).then(b.devices.cmp(&a.devices)).then(rank(&b.priority).cmp(&rank(&a.priority))).then(ai.cmp(bi))
     });
     let total=rows.len();let rows:Vec<_>=rows.into_iter().skip(f.offset).take(f.limit.clamp(1,200)).map(|(cve,x,r)|json!({"cve":cve,"priority":x.priority,"device_count":x.devices,"fixable_devices":x.fixable,"update_count":x.updates,"risk":r})).collect();
-    Ok(json!({"items":rows,"total":total,"unique_cves":all,"devices":devices.len(),"evaluated":evaluated,"affected":affected,"indexing":indexing,"stale":stale,"indexed_at":snap.built_at,"risk_summary":{"urgent":urgent,"kev":kev_count,"cvss_scored":cvss_scored,"epss_scored":epss_scored},"scope":"Ubuntu/Debian APT and Fedora/RHEL available security advisories (partial RPM coverage)"}))
+    Ok(json!({"items":rows,"total":total,"unique_cves":all,"devices":devices.len(),"evaluated":evaluated,"affected":affected,"indexing":indexing,"stale":stale,"indexed_at":snap.built_at,"risk_summary":{"urgent":urgent,"kev":kev_count,"cvss_scored":cvss_scored,"epss_scored":epss_scored},"scope":"Ubuntu/Debian APT, RPM local vendor advisories, RHEL VEX potential component matches (partial RPM coverage)"}))
 }
 
 pub(super) async fn detail(State(s):State<App>,h:HeaderMap,Path(cve):Path<String>)->Api{
@@ -255,7 +255,7 @@ pub(super) fn policy_devices(s:&App,ids:&BTreeSet<String>)->Result<Vec<PolicyDev
         let mut row=PolicyDevice{id:m.id.clone(),revision:m.revision,status:"indexing".into(),feed_key:feed_key.clone(),findings:vec![]};
         if !fresh(&m){row.status=if m.inventory_at.is_none(){"no_inventory"}else{"old_inventory"}.into();}
         else if let Some(e)=matching(&snap,&m,&feed){
-            row.status=if e.vendor=="debian"||e.vendor=="fedora"||e.vendor=="rhel"{"unsupported".into()}else{e.status.clone()};
+            row.status=if matches!(e.vendor.as_str(),"debian"|"fedora"|"rhel"|"rocky"|"almalinux"){"unsupported".into()}else{e.status.clone()};
             if e.vendor=="canonical"&&e.status=="ok"&&e.counts["fetched_at"].as_i64().is_some_and(|t|now().saturating_sub(t)<=48*3600)&&feed_key.is_some(){
                 row.findings=e.findings.iter().map(|(cve,items)|PolicyFinding{cve:cve.clone(),priority:{let p=strongest(items);if matches!(p.as_str(),"critical"|"high"|"medium"|"low"){p}else{"unknown".into()}},sources:items.iter().filter_map(|v|v["source_package"].as_str().map(str::to_owned)).collect(),fixes:e.fixes.get(cve).cloned().unwrap_or_default()}).collect();
             }else if row.status=="ok"{row.status="stale".into();}

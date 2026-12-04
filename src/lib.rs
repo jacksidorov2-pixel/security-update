@@ -3,6 +3,7 @@ pub mod inventory;
 pub mod patch;
 pub mod vulnerability;
 pub mod debian;
+pub mod rhel_vex;
 pub mod vendor_evidence;
 pub mod release;
 use serde::{Deserialize, Serialize};
