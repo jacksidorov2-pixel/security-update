@@ -1,0 +1,13 @@
+name: Zypper corrupt package PTY diagnostic
+on:
+  push:
+    branches: [diagnostic/zypper-corrupt-pty]
+permissions:
+  contents: read
+jobs:
+  corrupt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker run --rm -v "$PWD/tests/zypper_corrupt_probe.sh:/probe.sh:ro" -v "$PWD/tests/zypper_corrupt_pty.py:/pty.py:ro" opensuse/tumbleweed:latest bash /probe.sh
