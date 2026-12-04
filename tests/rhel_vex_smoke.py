@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory() as work:
             time.sleep(.25)
         else:raise AssertionError(listing)
         detail=call(ap+'/vulnerabilities/CVE-2026-10001')
-        assert detail['fixable_devices']==0 and call(ap+'/vulnerabilities/CVE-2026-10001/approve',body={})['created']==0
+        assert detail['review_devices']==2 and detail['fixable_devices']==0 and call(ap+'/vulnerabilities/CVE-2026-10001/approve',body={})['created']==0
         # A stale snapshot cannot be made fresh merely by downloading it again.
         original=archive(work,[record('CVE-2026-10001')]);subprocess.run([binary,'import-rhel-vex',str(original),'csaf_vex_2020-01-01.tar.zst'],env=env,check=True)
         assert assess(d)['central_status']=='stale' and assess(d)['status']=='stale'

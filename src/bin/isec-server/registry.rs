@@ -110,7 +110,7 @@ pub(super) fn decorate(s:&App,rows:&mut[Value])->Value{
     }
     json!({"devices":total,"evaluated":evaluated,"affected":affected,"unique_cves":unique.len(),"indexed_at":snap.built_at})
 }
-#[derive(Default)]struct Summary{priority:String,devices:usize,fixable:usize,updates:usize}
+#[derive(Default)]struct Summary{priority:String,devices:usize,fixable:usize,updates:usize,review_devices:usize}
 fn rank(s:&str)->usize{match s{"critical"=>4,"high"=>3,"medium"=>2,"low"=>1,_=>0}}
 fn strongest(items:&[Value])->String{items.iter().filter_map(|x|x["priority"].as_str()).max_by_key(|s|rank(s)).unwrap_or("unknown").to_owned()}
 #[derive(Deserialize)]pub(super) struct Filter{#[serde(default)]q:String,#[serde(default)]priority:String,#[serde(default)]risk:String,#[serde(default)]kev:bool,min_cvss:Option<f64>,min_epss:Option<f64>,#[serde(default)]sort:String,#[serde(default)]offset:usize,#[serde(default="page_size")]limit:usize}
@@ -125,6 +125,7 @@ fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
     let (snap,feed,devices)=current(s)?;let mut map=BTreeMap::<String,Summary>::new();let(mut evaluated,mut affected,mut indexing,mut stale)=(0,0,0,0);
     for m in &devices{let Some(e)=matching(&snap,m,&feed)else{if m.inventory_at.is_some(){indexing+=1}continue};if !assessed(e){continue}evaluated+=1;if e.status=="stale"{stale+=1}if !e.findings.is_empty(){affected+=1}
         for (cve,items) in &e.findings{let x=map.entry(cve.clone()).or_default();let p=strongest(items);if rank(&p)>=rank(&x.priority){x.priority=p}x.devices+=1;
+            if items.iter().all(|v|v["evidence"]=="redhat_vex"){x.review_devices+=1;}
             if let Some(v)=e.fixes.get(cve).filter(|v|!v.is_empty()){x.fixable+=1;x.updates+=v.len();}
         }
     }
@@ -142,17 +143,17 @@ fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
         let primary=match f.sort.as_str(){"devices"=>b.devices.cmp(&a.devices),"cvss"=>score(br,"cvss").total_cmp(&score(ar,"cvss")),"epss"=>score(br,"epss").total_cmp(&score(ar,"epss")),_=>rr};
         primary.then(rr).then(b.devices.cmp(&a.devices)).then(rank(&b.priority).cmp(&rank(&a.priority))).then(ai.cmp(bi))
     });
-    let total=rows.len();let rows:Vec<_>=rows.into_iter().skip(f.offset).take(f.limit.clamp(1,200)).map(|(cve,x,r)|json!({"cve":cve,"priority":x.priority,"device_count":x.devices,"fixable_devices":x.fixable,"update_count":x.updates,"risk":r})).collect();
+    let total=rows.len();let rows:Vec<_>=rows.into_iter().skip(f.offset).take(f.limit.clamp(1,200)).map(|(cve,x,r)|json!({"cve":cve,"priority":x.priority,"device_count":x.devices,"review_devices":x.review_devices,"fixable_devices":x.fixable,"update_count":x.updates,"risk":r})).collect();
     Ok(json!({"items":rows,"total":total,"unique_cves":all,"devices":devices.len(),"evaluated":evaluated,"affected":affected,"indexing":indexing,"stale":stale,"indexed_at":snap.built_at,"risk_summary":{"urgent":urgent,"kev":kev_count,"cvss_scored":cvss_scored,"epss_scored":epss_scored},"scope":"Ubuntu/Debian APT, RPM local vendor advisories, RHEL VEX potential component matches (partial RPM coverage)"}))
 }
 
 pub(super) async fn detail(State(s):State<App>,h:HeaderMap,Path(cve):Path<String>)->Api{
-    admin(&s,&h)?;let(snap,feed,devices)=current(&s)?;let mut rows=Vec::new();let mut fixable=0;let mut priority=String::new();
-    for m in &devices{let Some(e)=matching(&snap,m,&feed)else{continue};let Some(items)=e.findings.get(&cve)else{continue};let p=strongest(items);if rank(&p)>=rank(&priority){priority=p}let fixes=e.fixes.get(&cve).cloned().unwrap_or_default();if !fixes.is_empty(){fixable+=1}rows.push(json!({"device_id":m.id,"label":m.label,"os":e.os,"status":e.status,"findings":items,"updates":fixes,"inventory_at":m.inventory_at}));}
+    admin(&s,&h)?;let(snap,feed,devices)=current(&s)?;let mut rows=Vec::new();let mut fixable=0;let mut review_devices=0;let mut priority=String::new();
+    for m in &devices{let Some(e)=matching(&snap,m,&feed)else{continue};let Some(items)=e.findings.get(&cve)else{continue};if items.iter().all(|v|v["evidence"]=="redhat_vex"){review_devices+=1;}let p=strongest(items);if rank(&p)>=rank(&priority){priority=p}let fixes=e.fixes.get(&cve).cloned().unwrap_or_default();if !fixes.is_empty(){fixable+=1}rows.push(json!({"device_id":m.id,"label":m.label,"os":e.os,"status":e.status,"findings":items,"updates":fixes,"inventory_at":m.inventory_at}));}
     if rows.is_empty(){return Err(missing())}
     let path=s.risk.path.clone();let id=cve.clone();let vendor=priority.clone();
     let r=tokio::task::spawn_blocking(move||{let infos=risk::lookup(&path,&BTreeSet::from([id.clone()]));risk::describe(infos.get(&id),&vendor)}).await.map_err(|_|bad("risk enrichment unavailable"))?;
-    Ok(Json(json!({"cve":cve,"priority":priority,"device_count":rows.len(),"fixable_devices":fixable,"devices":rows,"risk":r})))
+    Ok(Json(json!({"cve":cve,"priority":priority,"device_count":rows.len(),"review_devices":review_devices,"fixable_devices":fixable,"devices":rows,"risk":r})))
 }
 fn outcome(s:&App,m:&DeviceMeta,plan:Option<Plan>,revision:Option<i64>)->Value{
     let v=patch_api::approve_target(s,&m.id,plan,revision,true).unwrap_or_else(|e|json!({"status":"skipped","reason":e.1}));json!({"device_id":m.id,"label":m.label,"result":v})
