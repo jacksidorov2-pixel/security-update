@@ -1,6 +1,6 @@
 [package]
 name = "isec-update-center"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2021"
 license = "UNLICENSED"
 publish = false
@@ -23,7 +23,8 @@ rpassword = "7"
 ring = "0.17"
 tempfile = "3"
 tar = "0.4"
-xz2 = "0.1"
+# Never let pkg-config link liblzma to a build-host Homebrew dylib.
+xz2 = { version = "0.1", features = ["static"] }
 flate2 = "1"
 zstd = "0.13"
 quick-xml = { version = "0.38", features = ["serialize"] }

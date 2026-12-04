@@ -44,6 +44,7 @@ jobs:
       - run: python3 tests/linux_expansion_smoke.py
       - run: python3 tests/macos_smoke.py
       - run: python3 tests/release_targets_smoke.py
+      - run: python3 tests/macos_linkage.py --self-test
       - run: python3 tests/debian_smoke.py
       - run: python3 tests/rpm_cve_smoke.py
       - name: Probe live Fedora, AlmaLinux and Rocky updateinfo metadata
@@ -168,6 +169,18 @@ jobs:
       - run: cargo build --bins
       - run: python3 tests/macos_smoke.py
       - run: python3 tests/release_targets_smoke.py
+      - name: Enforce portable Mach-O linkage and reject real Homebrew dylib fixture
+        run: |
+          python3 tests/macos_linkage.py --self-test target/debug/isec-agent target/debug/isec-server
+          fixture="$(mktemp -d)"
+          printf '%s\n' 'int isec_ext(void) { return 1; }' > "$fixture/lib.c"
+          cc -dynamiclib -install_name /opt/homebrew/opt/xz/lib/liblzma.5.dylib "$fixture/lib.c" -o "$fixture/libbad.dylib"
+          printf '%s\n' 'extern int isec_ext(void); int main(void) { return isec_ext(); }' > "$fixture/main.c"
+          cc "$fixture/main.c" "$fixture/libbad.dylib" -o "$fixture/bad-agent"
+          if python3 tests/macos_linkage.py "$fixture/bad-agent"; then
+            echo "ERROR: portable linkage gate accepted Homebrew XZ"; exit 1
+          fi
+          rm -rf "$fixture"
       - name: Verify native macOS read-only inventory and installer plist
         run: |
           bash -n deploy/install-macos-agent.sh
@@ -209,6 +222,7 @@ jobs:
             test "$(lipo -archs "$out/isec-agent")" = "$arch"
             codesign --force --sign - "$out/isec-agent"
             codesign --verify --strict "$out/isec-agent"
+            python3 tests/macos_linkage.py "$out/isec-agent"
             target/debug/isec-server sign-agent-target "$keydir/key/private.pkcs8" "$out/isec-agent" "$version" macos "$target_arch" "$keydir/published"
             cp deploy/ru.isec.update.agent.plist deploy/install-macos-agent.sh README.md "$out/"
             printf '%s\n' "$version" > "$out/VERSION"
@@ -231,6 +245,7 @@ jobs:
           cp "target/$target_arch-apple-darwin/release/isec-agent" target/mac-next
           codesign --force --sign - target/mac-next
           codesign --verify --strict target/mac-next
+          python3 tests/macos_linkage.py target/mac-next
           export PATH="$(brew --prefix openssl@3)/bin:$PATH"
           ISEC_MACOS_MANAGED_TEST=1 ISEC_MACOS_TEST_OLD="$PWD/dist-macos-$arch/isec-agent" ISEC_MACOS_TEST_NEW="$PWD/target/mac-next" python3 tests/macos_release_upgrade.py
       - uses: actions/upload-artifact@v4

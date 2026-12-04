@@ -94,7 +94,11 @@ ISEC_MAC_VERIFY
         codesign --verify --strict "$tmp/agent" || fail 'Неверная подпись Mach-O.'
         staged="$(mktemp "$helpers/.isec-agent.XXXXXXXX")"; cleanup_staged="$staged"
         install -o root -g wheel -m 755 "$tmp/agent" "$staged"
-        [[ "$(as_user "$staged" --version)" == "$published_version" ]] || fail 'Неверная версия бинарника.'
+        local actual_version
+        if ! actual_version="$(as_user "$staged" --version)"; then
+            fail 'Не удалось запустить проверенный бинарник агента (см. сообщение dyld выше). Проверьте совместимость сборки и обновите публикацию на сервере; Homebrew не требуется.'
+        fi
+        [[ "$actual_version" == "$published_version" ]] || fail 'Версия бинарника не соответствует подписанному манифесту.'
         if [[ ! -e "$pin" ]]; then install -o root -g wheel -m 644 "$tmp/key.pub" "$pin"; fi
         as_gui launchctl bootout "gui/$uid/ru.isec.update.agent" 2>/dev/null || true
         if [[ -f "$agent" ]]; then install -o root -g wheel -m 755 "$agent" "$agent.previous"; fi
