@@ -255,7 +255,7 @@ ISEC_UPDATER_TIMER
         printf 'Пользовательская служба запустится при следующем входе сотрудника.\n'
     fi
     if ! command -v zenity >/dev/null || ! command -v pkexec >/dev/null; then
-        printf 'Для графических запросов обновлений ПО на Ubuntu установите zenity и pkexec штатным способом.\n' >&2
+        printf 'Для графических запросов обновлений ПО на Linux установите zenity и pkexec штатным способом.\n' >&2
     fi
     printf '[4/4] Готово: ISEC Agent %s. Проверьте устройство в портале; если регистрация ожидает одобрения, одобрите её.\n' "$(as_user "$agent" --version)"
     cleanup

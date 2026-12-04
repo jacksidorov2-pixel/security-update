@@ -57,7 +57,7 @@ fn members(c:&Connection,id:&str)->Result<BTreeSet<String>,ApiError>{
 pub(super) fn is_policy_job(c:&Connection,job:&str)->Result<bool,ApiError>{
     Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM policy_jobs WHERE assignment_id=?1)",[job],|r|r.get(0))?)
 }
-/// Validate the entire expanded APT plan against the frozen exclusions.
+/// Validate the entire expanded native plan against the frozen exclusions.
 pub(super) fn check_dependencies(c:&Connection,id:&str,job:&str,plan:&Plan)->Result<(),ApiError>{
     let raw:Option<String>=c.query_row("SELECT exclusions FROM policy_jobs WHERE assignment_id=?1",[job],|r|r.get(0)).optional()?;
     let Some(raw)=raw else{return Ok(())};

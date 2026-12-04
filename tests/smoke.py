@@ -272,7 +272,7 @@ with tempfile.TemporaryDirectory() as work:
         # One employee consent; expanded dependencies are audited under the
         # same running lease, never need an operator action.
         reg,path,inv,target=fixtures[0]
-        inv=dict(inv,agent_version='0.7.0');call(path+'/inventory',reg['token'],inv)
+        inv=dict(inv,agent_version='0.7.1');call(path+'/inventory',reg['token'],inv)
         pp=ap+'/'+reg['device_id']+'/patches'
         original={'updates':[{'name':'git:amd64','installed':'1.0','target':'2.0'}]}
         expanded={'updates':original['updates']+[
@@ -316,12 +316,12 @@ with tempfile.TemporaryDirectory() as work:
         kdir=Path(work)/'signing';release_dir=Path(work)/'agent-releases';payload=Path(work)/'fixture-agent'
         subprocess.run(['strip','-o',str(payload),'target/debug/isec-agent'],check=True)
         subprocess.run(['target/debug/isec-server','release-keygen',str(kdir)],check=True,timeout=10)
-        for wrong,v,arch in [(payload,'0.7.1','x86_64'),(payload,'0.7.0','aarch64'),(Path('target/debug/isec-server'),'0.7.0','x86_64')]:
+        for wrong,v,arch in [(payload,'0.7.2','x86_64'),(payload,'0.7.1','aarch64'),(Path('target/debug/isec-server'),'0.7.1','x86_64')]:
             wrong_dir=Path(work)/'wrong-release'
             result=subprocess.run(['target/debug/isec-server','sign-agent-release',str(kdir/'private.pkcs8'),str(wrong),v,arch,str(wrong_dir)],capture_output=True,timeout=20)
             assert result.returncode!=0 and not wrong_dir.exists(),result.stderr
 
-        subprocess.run(['target/debug/isec-server','sign-agent-release',str(kdir/'private.pkcs8'),str(payload),'0.7.0','x86_64',str(release_dir)],check=True,timeout=10,stdout=subprocess.DEVNULL)
+        subprocess.run(['target/debug/isec-server','sign-agent-release',str(kdir/'private.pkcs8'),str(payload),'0.7.1','x86_64',str(release_dir)],check=True,timeout=10,stdout=subprocess.DEVNULL)
         m=json.loads((release_dir/'current.json').read_text())
         rp=ap+'/'+id+'/releases'
         call(rp,ADMIN,{'sha256':m['sha256']},status=409)
@@ -408,10 +408,10 @@ with tempfile.TemporaryDirectory() as work:
         assert call(mp,key,hb)['manifest']==m
         rl=call(rpath+'/claim',key,{'sha256':m['sha256']})
         assert call(rpath+'/report',key,dict(rr,nonce=rl['nonce']))['status']=='installed_pending_restart'
-        assert call(mp,key,dict(hb,version='0.7.0')) is None # no employee session needed
+        assert call(mp,key,dict(hb,version='0.7.1')) is None # no employee session needed
         detail=call(ap+'/'+id,ADMIN)
         assert detail['agent_releases'][0]['status']=='succeeded'
-        assert detail['release_catalog']['managed_updater']['version']=='0.7.0'
+        assert detail['release_catalog']['managed_updater']['version']=='0.7.1'
         assert detail['device']['agent_version']=='0.4.1' # desktop inventory is independent
         call(rp,ADMIN,{'sha256':m['sha256']},status=409) # no same-version reinstall/downgrade
         assert len(call('/api/v1/admin/audit',ADMIN)['events'])>=5

@@ -34,7 +34,7 @@ jobs:
           cp Cargo.lock target/managed-test-Cargo.lock
           cp target/debug/isec-agent target/managed-old
           trap 'cp target/managed-test-Cargo.toml Cargo.toml; cp target/managed-test-Cargo.lock Cargo.lock; cp target/managed-old target/debug/isec-agent' EXIT
-          sed -i 's/^version = "0.7.0"/version = "0.7.1"/' Cargo.toml
+          sed -i 's/^version = "0.7.1"/version = "0.7.2"/' Cargo.toml
           cargo build --bin isec-agent
           cp target/debug/isec-agent target/managed-candidate
           strip target/managed-candidate target/managed-old
@@ -43,11 +43,23 @@ jobs:
           cp target/managed-old target/debug/isec-agent
           ISEC_MANAGED_TEST_BINARY="$PWD/target/managed-candidate" python3 tests/tls_smoke.py
       - run: node --check web/app.js
-      - name: Verify real signed RPM upgrade in Fedora
+      - name: Build portable Linux binaries (no host glibc dependency)
         run: |
-          docker run --rm -v "$PWD/target/debug/isec-agent:/isec-agent:ro" -v "$PWD/tests/dnf5_fixture.sh:/dnf5_fixture.sh:ro" fedora:44 bash /dnf5_fixture.sh
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --bins --target x86_64-unknown-linux-musl
+          mkdir -p target/release
+          cp target/x86_64-unknown-linux-musl/release/isec-agent target/x86_64-unknown-linux-musl/release/isec-server target/release/
+          file target/release/isec-agent target/release/isec-server
+      - name: Verify real signed RPM dependency transaction in Fedora (DNF5)
+        run: |
+          docker run --rm -v "$PWD/target/release/isec-agent:/isec-agent:ro" -v "$PWD/tests/dnf5_fixture.sh:/dnf5_fixture.sh:ro" fedora:44 bash /dnf5_fixture.sh dnf5
         timeout-minutes: 7
-      - run: cargo build --release --bins
+      - name: Verify real signed RPM dependency transaction in Rocky Linux (DNF4)
+        run: |
+          docker run --rm -v "$PWD/target/release/isec-agent:/isec-agent:ro" -v "$PWD/tests/dnf5_fixture.sh:/dnf5_fixture.sh:ro" rockylinux:9 bash /dnf5_fixture.sh dnf4
+        timeout-minutes: 7
       - name: Stage and verify versioned pilot bundle
         id: bundle
         run: |

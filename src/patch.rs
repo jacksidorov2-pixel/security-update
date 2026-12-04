@@ -153,7 +153,7 @@ pub fn valid_update(u:&Update)->bool{
         PatchSource::Apt=>package_name(&u.name)&&(u.installed.is_empty()||matches!(debian_cmp(&u.target,&u.installed),Some(Ordering::Greater)))&&version(&u.target),
         PatchSource::Snap=>snap_name(&u.name)&&snap_revision(&u.installed).is_some()&&snap_revision(&u.target).is_some()
             &&snap_revision(&u.installed)!=snap_revision(&u.target),
-        PatchSource::Rpm=>rpm_upgrade_name(&u.name)&&rpm_cmp(&u.target,&u.installed)==Some(Ordering::Greater)
+        PatchSource::Rpm=>rpm_upgrade_name(&u.name)&&rpm_evr(&u.target)&&(u.installed.is_empty()||rpm_cmp(&u.target,&u.installed)==Some(Ordering::Greater))
     }
 }
 pub fn valid_plan(p: &Plan) -> bool {
@@ -246,15 +246,20 @@ pub fn matches_installed(p:&Plan,i:&Inventory)->bool{
     let installed=installed_map(i);
     p.updates.iter().all(|u|source_verified(i,u.source)&&{
         let current=installed.get(&(u.source.as_str(),u.name.as_str()));
-        if u.source==PatchSource::Apt&&u.installed.is_empty(){current.is_none()}
+        if matches!(u.source,PatchSource::Apt|PatchSource::Rpm)&&u.installed.is_empty(){current.is_none()}
         else{current.is_some_and(|v|*v==Some(u.installed.as_str()))}
     })
+}
+pub fn same_plan(a:&Plan,b:&Plan)->bool{
+    if !valid_plan(a)||!valid_plan(b)||a.updates.len()!=b.updates.len(){return false}
+    let entries:BTreeMap<_,_>=b.updates.iter().map(|u|((u.source,u.name.as_str()),u)).collect();
+    a.updates.iter().all(|u|entries.get(&(u.source,u.name.as_str()))==Some(&u))
 }
 pub fn extends_plan(original:&Plan,expanded:&Plan)->bool{
     if !valid_plan(original)||!valid_plan(expanded)||expanded.updates.len()<=original.updates.len(){return false}
     let old:BTreeMap<_,_>=original.updates.iter().map(|u|((u.source,u.name.as_str()),u)).collect();
     let new:BTreeMap<_,_>=expanded.updates.iter().map(|u|((u.source,u.name.as_str()),u)).collect();
-    old.iter().all(|(k,u)|new.get(k)==Some(u))&&new.iter().all(|(k,u)|old.contains_key(k)||u.source==PatchSource::Apt)
+    old.iter().all(|(k,u)|new.get(k)==Some(u))&&new.iter().all(|(k,u)|old.contains_key(k)||(matches!(u.source,PatchSource::Apt|PatchSource::Rpm)&&original.updates.iter().any(|o|o.source==u.source)))
 }
 // APT's C-locale simulation has both a traditional one-line summary and
 // newer styled summaries. Count actual Inst actions, not package-list prose.

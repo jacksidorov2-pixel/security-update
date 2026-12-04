@@ -69,14 +69,21 @@ fn rpm_rows(t:&str)->Option<Vec<(String,String)>>{
         rows.push((name.to_owned(),version));
     }Some(rows)
 }
+pub async fn dnf4_python()->Option<String>{
+    // RHEL 8 uses platform-python; newer systems use /usr/bin/python3.
+    for p in ["/usr/bin/python3","/usr/libexec/platform-python"]{
+        if Path::new(p).is_file()&&matches!(run(p,&["-I","-c","import dnf.cli.cli, dnf.transaction; assert hasattr(dnf.transaction, 'PKG_UPGRADED')"],10).await,Ok((0,_))){return Some(p.to_owned())}
+    }None
+}
 pub async fn collect_rpm(i:&mut Inventory){
     let Some(rpm)=find(&["/usr/bin/rpm","/bin/rpm"])else{return};
     match run(&rpm,&["-qa","--qf",RPM_FORMAT],45).await{
         Ok((0,t))=>match rpm_rows(&t){Some(rows) if !rows.is_empty()=>{for(n,v)in rows{add(i,"rpm",&n,&v)}status(i,"rpm","ok","Installed RPM NEVRA")},_=>status(i,"rpm","unavailable","Incomplete RPM inventory")},
         _=>status(i,"rpm","unavailable","rpm query failed")
     }
-    let dnf5=find(&["/usr/bin/dnf5","/bin/dnf5"]);
-    if let Some(dnf)=dnf5.clone().or_else(||find(&["/usr/bin/dnf","/usr/bin/yum"])){
+    let dnf5=find(&["/usr/bin/dnf5"]);
+    let dnf4=if dnf5.is_none(){dnf4_python().await.is_some()}else{false};
+    if let Some(dnf)=dnf5.clone().or_else(||find(&["/usr/bin/dnf4","/usr/bin/dnf","/usr/bin/yum"])){
         let qf="%{name}.%{arch}|%{epoch}:%{version}-%{release}\\n";
         // DNF5 reads repository metadata without installing. Existing caches
         // are refreshed by DNF when expired; no global system upgrade.
@@ -84,13 +91,13 @@ pub async fn collect_rpm(i:&mut Inventory){
         let args=query(false);let fresh=run(&dnf,&args,90).await;
         let (answer,state)=if matches!(&fresh,Ok((0,_))){(fresh,"ok")}else{(run(&dnf,&query(true),45).await,"cached")};
         match answer{
-            Ok((0,t))=>match rpm_rows(&t){Some(rows)=>{for(n,v)in rows{candidate(i,"rpm",&n,&v)}status(i,"rpm_updates",state,if dnf5.is_some(){"DNF5 exact candidate NEVRA"}else{"DNF4 exact candidates; inventory only"})},None=>status(i,"rpm_updates","unavailable","Unrecognized repoquery output")},
+            Ok((0,t))=>match rpm_rows(&t){Some(rows)=>{for(n,v)in rows{candidate(i,"rpm",&n,&v)}status(i,"rpm_updates",state,if dnf5.is_some(){"DNF5 exact candidate NEVRA"}else{if dnf4{"DNF4 exact candidate NEVRA"}else{"DNF4 exact candidates; API unavailable"}})},None=>status(i,"rpm_updates","unavailable","Unrecognized repoquery output")},
             _=>status(i,"rpm_updates","unavailable","DNF repository query failed")
         }
     }else if find(&["/usr/bin/zypper"]).is_some(){
         status(i,"rpm_updates","not_supported","Zypper RPM inventory; exact native transactions not implemented");
     }
-    i.native_rpm=dnf5.is_some()&&crate::patch::rpm_distro(i.distro_id.as_deref())&&i.sources.iter().any(|s|s.source=="rpm"&&s.state=="ok")&&i.sources.iter().any(|s|s.source=="rpm_updates"&&matches!(s.state.as_str(),"ok"|"cached"));
+    i.native_rpm=(dnf5.is_some()||dnf4)&&crate::patch::rpm_distro(i.distro_id.as_deref())&&i.sources.iter().any(|s|s.source=="rpm"&&s.state=="ok")&&i.sources.iter().any(|s|s.source=="rpm_updates"&&matches!(s.state.as_str(),"ok"|"cached"));
 }
 fn flatpak_rows(t:&str)->Option<Vec<(String,String,String)>>{
     let mut rows=Vec::new();

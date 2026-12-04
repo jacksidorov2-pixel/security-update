@@ -141,9 +141,10 @@ pub(super) async fn claim(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(S
 }
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct Proposal{nonce:String,plan:Plan}
 fn verify_extension(c:&Connection,id:&str,old:&Plan,new:&Plan)->Result<(),ApiError>{
-    if !patch::extends_plan(old,new){return Err(bad("proposal must preserve each previously approved version and add only typed APT dependencies"))}
+    if !patch::extends_plan(old,new){return Err(bad("proposal must preserve each previously approved version and add only typed dependencies from the original package manager"))}
     let(inv,_)=latest(c,id)?;
     if !release::version(&inv.agent_version).is_some_and(|v|v>=(0,4,8)){return Err(conflict("agent 0.4.8 or newer is required for dependency proposals"))}
+    if new.updates.iter().any(|u|u.source==patch::PatchSource::Rpm&&!old.updates.contains(u))&&!release::version(&inv.agent_version).is_some_and(|v|v>=(0,7,1)){return Err(conflict("agent 0.7.1 or newer is required for RPM dependency proposals"))}
     if !patch::matches_installed(new,&inv){return Err(conflict("installed package state differs from dependency proposal; scan and approve again"))}
     Ok(())
 }
@@ -162,7 +163,7 @@ pub(super) async fn resolve(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<
     let old=decode_plan(&raw)?;verify_extension(&tx,&id,&old,&input.plan)?;
     super::policy::check_dependencies(&tx,&id,&job,&input.plan)?;
     let extra=input.plan.updates.len()-old.updates.len();
-    tx.execute("UPDATE patch_assignments SET proposal=?3,updated_at=?4,message=?5 WHERE id=?1 AND device_id=?2",params![job,id,serde_json::to_string(&input.plan).map_err(|_|bad("invalid resolved plan"))?,now(),format!("Employee consent includes {extra} required APT dependencies")])?;
+    tx.execute("UPDATE patch_assignments SET proposal=?3,updated_at=?4,message=?5 WHERE id=?1 AND device_id=?2",params![job,id,serde_json::to_string(&input.plan).map_err(|_|bad("invalid resolved plan"))?,now(),format!("Employee consent includes {extra} required package dependencies")])?;
     audit(&tx,"agent","patch.dependencies",&id,&format!("{job}: {extra} additional packages"))?;tx.commit()?;
     Ok(Json(json!({"status":"running","additional":extra})))
 }
@@ -174,9 +175,10 @@ pub(super) async fn propose(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<
     if state=="awaiting_user"&&nonce.as_deref()==Some(input.nonce.as_str())&&decode_plan(&raw)?==input.plan{return Ok(Json(json!({"status":"awaiting_user"})))}
     if state!="running"||nonce.as_deref()!=Some(input.nonce.as_str()){return Err(conflict("assignment lease mismatch"))}
     let old=decode_plan(&raw)?;verify_extension(&tx,&id,&old,&input.plan)?;
+    if input.plan.updates.iter().any(|u|u.source==patch::PatchSource::Rpm&&!old.updates.contains(u)){return Err(bad("RPM dependency expansion requires the consented resolve endpoint"))}
     super::policy::check_dependencies(&tx,&id,&job,&input.plan)?;
     let extra=input.plan.updates.len()-old.updates.len();
-    tx.execute("UPDATE patch_assignments SET plan=?3,proposal=NULL,status='awaiting_user',lease_until=NULL,next_reminder=?4,updated_at=?4,received_at=NULL,delivery_at=NULL,delivery_state=NULL,message=?5 WHERE id=?1 AND device_id=?2",params![job,id,serde_json::to_string(&input.plan).map_err(|_|bad("invalid resolved plan"))?,now(),format!("Legacy agent: {extra} required APT dependencies; waiting for employee consent")])?;
+    tx.execute("UPDATE patch_assignments SET plan=?3,proposal=NULL,status='awaiting_user',lease_until=NULL,next_reminder=?4,updated_at=?4,received_at=NULL,delivery_at=NULL,delivery_state=NULL,message=?5 WHERE id=?1 AND device_id=?2",params![job,id,serde_json::to_string(&input.plan).map_err(|_|bad("invalid resolved plan"))?,now(),format!("Legacy agent: {extra} required package dependencies; waiting for employee consent")])?;
     audit(&tx,"agent","patch.dependencies_legacy",&id,&format!("{job}: {extra} additional packages"))?;tx.commit()?;
     Ok(Json(json!({"status":"awaiting_user","additional":extra})))
 }

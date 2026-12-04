@@ -39,7 +39,7 @@ fn apt_args(plan:&Plan,simulate:bool)->Vec<String>{
 fn display_plan(plan:&Plan)->String{
     let mut text=format!("Одобрено обновлений: {}\n\n",plan.updates.len());
     for u in &plan.updates{text.push_str(&format!("[{}] {}: {} → {}\n",u.source.as_str(),u.name,if u.installed.is_empty(){"новый пакет (зависимость)"}else{&u.installed},u.target));}
-    text.push_str("\nAPT при необходимости установит или обновит обязательные зависимости, их список будет передан в ИБ. DNF5 устанавливает только проверенный точный план; при дополнительных действиях требуется ручная проверка. Удаление пакетов и понижение версий запрещены.\n\nСохраните работу. После установки может потребоваться перезагрузка.\n\nПодтвердите, что подключены к корпоративному VPN или офисной сети. Для установки может потребоваться пароль администратора.");
+    text.push_str("\nAPT и DNF при необходимости установят или обновят обязательные зависимости; точный список и результат будут переданы в ИБ. Если обнаружатся несовпадения плана, установка не начнётся. Удаление пакетов и понижение версий запрещены.\n\nСохраните работу. После установки может потребоваться перезагрузка.\n\nПодтвердите, что подключены к корпоративному VPN или офисной сети. Для установки может потребоваться пароль администратора.");
     text
 }
 async fn prompt(plan:&Plan,ui:&LocalUi)->Result<Option<&'static str>,Error>{
@@ -99,7 +99,7 @@ async fn snap_inventory()->Inventory{
     inventory::collect_snap(&mut i).await;
     i
 }
-async fn preflight(plan:&Plan)->Result<Plan,Error>{
+async fn preflight(plan:&Plan,resolve_rpm:bool)->Result<Plan,Error>{
     if !patch::valid_plan(plan){return Err("invalid approved plan".into())}
     let apt=patch::only_source(plan,PatchSource::Apt);
     let mut resolved=if apt.updates.is_empty(){Plan{updates:vec![]}}else{simulate(&apt).await?};
@@ -111,7 +111,9 @@ async fn preflight(plan:&Plan)->Result<Plan,Error>{
     let rpm=patch::only_source(plan,PatchSource::Rpm);
     if !rpm.updates.is_empty(){
         let mut i=inventory::identity().await;inventory::collect_rpm(&mut i).await;
-        if !patch::matches_inventory(&rpm,&i){return Err("DNF5 installed or offered versions changed; re-scan and approve again".into())}
+        if !patch::matches_inventory(&rpm,&i){return Err("DNF installed or offered versions changed; re-scan and approve again".into())}
+        let rpm=if resolve_rpm{super::rpm_native::resolve(&rpm).await?}else{rpm};
+        if !patch::matches_installed(&rpm,&i){return Err("DNF dependency inventory differs from the resolved transaction".into())}
         resolved.updates.extend(rpm.updates);
     }
     if !patch::valid_plan(&resolved){return Err("resolved native plan is oversized or invalid".into())}
@@ -131,7 +133,7 @@ async fn apply_snap(u:&Update)->Result<(),Error>{
     Ok(())
 }
 const INSTALLED_AGENT:&str="/usr/local/bin/isec-agent";
-async fn install(plan:&Plan,ui:&LocalUi)->Result<(i32,String),Error>{
+async fn install(original:&Plan,plan:&Plan,ui:&LocalUi)->Result<(i32,String),Error>{
     let binary=match ui{LocalUi::Terminal=>"/usr/bin/sudo",LocalUi::Desktop(_)=>"/usr/bin/pkexec"};
     if !Path::new(binary).is_file(){return Err("system elevation tool unavailable".into())}
     // Execute only the root-owned, installed native helper, never an arbitrary
@@ -144,8 +146,10 @@ async fn install(plan:&Plan,ui:&LocalUi)->Result<(i32,String),Error>{
         }
     }
     let mut cmd=Command::new(binary);ui_env(&mut cmd,ui);
-    cmd.arg(INSTALLED_AGENT).arg("apply-native-apt").arg("--stdin-plan");
-    let raw=serde_json::to_vec(plan)?;if raw.len()>patch::MAX_PLAN_JSON{return Err("update plan too large".into())}
+    cmd.arg(INSTALLED_AGENT).arg("apply-native-apt");
+    let raw=if plan.updates.iter().any(|u|u.source==PatchSource::Rpm){
+        cmd.arg("--stdin-resolved-plan");serde_json::to_vec(&json!({"original":original,"effective":plan}))?
+    }else{cmd.arg("--stdin-plan");serde_json::to_vec(plan)?};if raw.len()>patch::MAX_PLAN_JSON{return Err("update plan too large".into())}
     cmd.stdin(Stdio::piped()).stdout(Stdio::inherit()).stderr(if matches!(ui,LocalUi::Terminal){Stdio::inherit()}else{Stdio::piped()});
     use tokio::io::AsyncWriteExt;
     let mut child=cmd.kill_on_drop(true).spawn()?;let mut stdin=child.stdin.take().ok_or("plan input unavailable")?;
@@ -157,22 +161,46 @@ async fn install(plan:&Plan,ui:&LocalUi)->Result<(i32,String),Error>{
 }
 /// Short-lived root entry point. No enrollment credentials, remote API,
 /// arbitrary commands or shell. Re-simulate after authentication.
+#[derive(serde::Deserialize)]#[serde(deny_unknown_fields)]struct ResolvedRequest{original:Plan,effective:Plan}
+fn read_plan_input()->Result<Vec<u8>,Error>{
+    use std::io::Read;let mut raw=Vec::new();io::stdin().lock().take((patch::MAX_PLAN_JSON+1) as u64).read_to_end(&mut raw)?;
+    if raw.len()>patch::MAX_PLAN_JSON{return Err("invalid plan size".into())}Ok(raw)
+}
+/// Read-only local diagnostic. Same unprivileged resolver used by consent flow.
+pub(super) async fn plan_rpm(mut args:impl Iterator<Item=String>)->Result<(),Error>{
+    if !cfg!(target_os="linux")||args.next().as_deref()!=Some("--stdin-plan")||args.next().is_some(){return Err("plan-native-rpm --stdin-plan (Linux only)".into())}
+    let original:Plan=serde_json::from_slice(&read_plan_input()?)?;
+    if original.updates.iter().any(|u|u.source!=PatchSource::Rpm||u.installed.is_empty()){return Err("RPM-only diagnostic".into())}
+    let resolved=preflight(&original,true).await?;
+    if resolved.updates.iter().any(|u|u.source!=PatchSource::Rpm){return Err("RPM-only diagnostic".into())}
+    println!("{}",serde_json::to_string(&resolved)?);Ok(())
+}
 pub(super) async fn apply_native(mut args:impl Iterator<Item=String>)->Result<(),Error>{
     if !cfg!(target_os="linux"){return Err("Linux only".into())}
     let id=Command::new("/usr/bin/id").arg("-u").output().await?;
     if !id.status.success()||String::from_utf8_lossy(&id.stdout).trim()!="0"{return Err("native helper requires system elevation".into())}
     let input=args.next().ok_or("missing plan")?;
     if args.next().is_some(){return Err("invalid plan arguments".into())}
-    let raw=if input=="--stdin-plan"{use std::io::Read;let mut raw=Vec::new();io::stdin().lock().take((patch::MAX_PLAN_JSON+1) as u64).read_to_end(&mut raw)?;raw}else{input.into_bytes()};
+    let is_resolved=input=="--stdin-resolved-plan";
+    let raw=if is_resolved||input=="--stdin-plan"{read_plan_input()?}else{input.into_bytes()};
     if raw.len()>patch::MAX_PLAN_JSON{return Err("invalid plan size".into())}
-    let plan:Plan=serde_json::from_slice(&raw)?;
+    let (original,plan)=if is_resolved{let r:ResolvedRequest=serde_json::from_slice(&raw)?;(r.original,r.effective)}else{let p:Plan=serde_json::from_slice(&raw)?;(p.clone(),p)};
+    if !patch::same_plan(&original,&plan)&&!patch::extends_plan(&original,&plan){return Err("invalid consented dependency plan".into())}
     let i=inventory::identity().await;
     if !patch::valid_plan(&plan)||plan.updates.iter().any(|u|match u.source{
         PatchSource::Apt|PatchSource::Snap=>!patch::apt_distro(i.distro_id.as_deref()),
         PatchSource::Rpm=>!patch::rpm_distro(i.distro_id.as_deref())
     }){return Err("invalid plan or unsupported distribution".into())}
-    let resolved=preflight(&plan).await?;
-    if resolved.updates.len()!=plan.updates.len(){return Err("APT dependency transaction changed after consent; no installation started".into())}
+    let rpm=patch::only_source(&plan,PatchSource::Rpm);
+    let rpm_original=patch::only_source(&original,PatchSource::Rpm);
+    if !rpm.updates.is_empty(){
+        if plan.updates.len()!=rpm.updates.len()||rpm_original.updates.is_empty(){return Err("invalid mixed RPM plan".into())}
+        let mut i=inventory::identity().await;inventory::collect_rpm(&mut i).await;
+        if !patch::matches_inventory(&rpm_original,&i)||!patch::matches_installed(&rpm,&i){return Err("RPM versions changed after consent; no installation started".into())}
+        return super::rpm_native::apply(&rpm_original,&rpm).await
+    }
+    let resolved=preflight(&plan,false).await?;
+    if !patch::same_plan(&resolved,&plan){return Err("APT dependency transaction changed after consent; no installation started".into())}
     let apt=patch::only_source(&plan,PatchSource::Apt);
     let mut failed=false;
     if !apt.updates.is_empty(){
@@ -186,8 +214,6 @@ pub(super) async fn apply_native(mut args:impl Iterator<Item=String>)->Result<()
     for u in plan.updates.iter().filter(|u|u.source==PatchSource::Snap){
         if let Err(e)=apply_snap(u).await{eprintln!("Snap {}: {e}",u.name);failed=true}
     }
-    let rpm=patch::only_source(&plan,PatchSource::Rpm);
-    if !rpm.updates.is_empty(){if let Err(e)=super::rpm_native::apply(&rpm).await{eprintln!("DNF5: {e}");failed=true}}
     if failed{std::process::exit(1)}
     Ok(())
 }
@@ -244,7 +270,7 @@ impl Agent{
         if lease.id!=assignment.id||lease.plan!=assignment.plan||!valid_text(&lease.nonce,128){return Err("invalid patch lease".into())}
         let before=tokio::time::timeout(Duration::from_secs(600),inventory::collect()).await.ok();
         let preflight=if before.as_ref().is_some_and(|i|patch::matches_installed(&lease.plan,i)){
-            preflight(&lease.plan).await
+            preflight(&lease.plan,true).await
         }else{Err("installed package state changed or inventory unavailable; re-scan and approve again".into())};
         let mut effective=lease.plan.clone();
         let preflight=match preflight{
@@ -259,12 +285,12 @@ impl Agent{
                     Ok(())
                 }.await;
                 match result{
-                    Ok(())=>{effective=resolved;println!("APT: дополнительных обязательных пакетов: {extra}");Ok(())},
+                    Ok(())=>{effective=resolved;println!("Дополнительных обязательных пакетов: {extra}");Ok(())},
                     Err(e)=>Err(format!("Could not record required dependencies: {e}").into())
                 }
             },
-            Ok(resolved) if resolved.updates.len()==lease.plan.updates.len()=>Ok(()),
-            Ok(_)=>Err("APT resolved unexpected transaction".into()),
+            Ok(resolved) if patch::same_plan(&resolved,&lease.plan)=>Ok(()),
+            Ok(_)=>Err("Package manager resolved unexpected transaction".into()),
             Err(e)=>Err(e)
         };
         let (exit_code,message)=match preflight{
@@ -276,7 +302,7 @@ impl Agent{
                     let mut cmd=Command::new("/usr/bin/zenity");ui_env(&mut cmd,&ui);
                     cmd.args(["--progress","--pulsate","--auto-close","--no-cancel","--title=ISEC · Установка","--text=Установка одобренных обновлений. Дождитесь завершения."]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn().ok()
                 }else{None};
-                let result=install(&effective,&ui).await;
+                let result=install(&lease.plan,&effective,&ui).await;
                 if let Some(child)=progress.as_mut(){drop(child.stdin.take());let _=child.kill().await;}
                 match result{
                     Ok((0,_))=>(Some(0),"Native updater finished; package versions verified separately".into()),

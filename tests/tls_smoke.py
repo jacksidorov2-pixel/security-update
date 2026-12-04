@@ -174,7 +174,7 @@ def verify_managed_update(root, ca, http, https, device, tls):
     signing=root/'release-key'
     published=root/'agent-releases'
     subprocess.run(['target/debug/isec-server','release-keygen',str(signing)],check=True)
-    subprocess.run(['target/debug/isec-server','sign-agent-release',str(signing/'private.pkcs8'),candidate,'0.7.1','x86_64',str(published)],check=True)
+    subprocess.run(['target/debug/isec-server','sign-agent-release',str(signing/'private.pkcs8'),candidate,'0.7.2','x86_64',str(published)],check=True)
     manifest=json.loads((published/'current.json').read_text())
     ap='/api/v1/admin/devices/'+device['device_id']
     cfg=root/'root-updater.json'
@@ -220,7 +220,7 @@ def verify_managed_update(root, ca, http, https, device, tls):
         sudo(installed,'managed-update')
         assert local_pub.read_text().strip()==manifest['public_key']
         server_pub.write_bytes((signing/'agent-release.pub').read_bytes())
-        # A fresh 0.7.0 direct installation still works under the current supervisor.
+        # A fresh 0.7.1 direct installation still works under the current supervisor.
         sudo('bash',supervisor)
         assert good.read_bytes()==old.read_bytes()
         # Simulate the original unit left on a station upgraded remotely.
@@ -237,11 +237,11 @@ def verify_managed_update(root, ca, http, https, device, tls):
         assert unit.read_bytes()==legacy.read_bytes()
         row=next(d for d in call(http,'/api/v1/admin/agents',ADMIN)['devices'] if d['id']==device['device_id'])
         assert row['managed_updater']['supervisor']=='configured'
-        assert subprocess.check_output([str(installed),'--version'],text=True).strip()=='0.7.0'
+        assert subprocess.check_output([str(installed),'--version'],text=True).strip()=='0.7.1'
         print('PASS: existing systemd unit migrated automatically without modification',flush=True)
         job=call(http,ap+'/releases',ADMIN,{'sha256':manifest['sha256']})
         sudo(installed,'managed-update')  # unchanged legacy command now calls supervisor
-        assert subprocess.check_output([str(installed),'--version'],text=True).strip()=='0.7.1'
+        assert subprocess.check_output([str(installed),'--version'],text=True).strip()=='0.7.2'
         assert payload.read_bytes()==Path(candidate).read_bytes()
         assert installed.read_bytes()==entry_bytes
         assert unit.read_bytes()==legacy.read_bytes()
@@ -250,9 +250,9 @@ def verify_managed_update(root, ca, http, https, device, tls):
         assert next(x for x in rs if x['id']==job['id'])['status']=='installed_pending_restart'
         sudo(installed,'managed-update')  # next timer confirms new executable
         detail=call(http,ap,ADMIN)
-        assert detail['release_catalog']['managed_updater']['version']=='0.7.1'
+        assert detail['release_catalog']['managed_updater']['version']=='0.7.2'
         assert next(x for x in detail['agent_releases'] if x['id']==job['id'])['status']=='succeeded'
-        print('PASS: real root-only headless 0.7.0 -> 0.7.1 HTTPS auto-pin, immutable trust, agent replacement, backup and verified next execution',flush=True)
+        print('PASS: real root-only headless 0.7.1 -> 0.7.2 HTTPS auto-pin, immutable trust, agent replacement, backup and verified next execution',flush=True)
         assert good.read_bytes()==Path(candidate).read_bytes()
         # A valid signature and embedded version do not prove executable
         # startup. Deliberately sign an invalid ELF fixture on disposable CI.
@@ -337,9 +337,9 @@ with tempfile.TemporaryDirectory() as work:
                 time.sleep(.1)
         else:
             raise AssertionError(f'TLS listener did not start: {last_error}')
-        assert b'0.7.0' in call(http, '/')
-        assert portal('/healthz')['version']=='0.7.0'
-        assert b'0.7.0' in portal('/')
+        assert b'0.7.1' in call(http, '/')
+        assert portal('/healthz')['version']=='0.7.1'
+        assert b'0.7.1' in portal('/')
         assert b'function' in portal('/app.js')
         assert portal('/style.css')
         portal('/api/v1/admin/devices',status=401)

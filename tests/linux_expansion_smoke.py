@@ -45,7 +45,38 @@ with tempfile.TemporaryDirectory() as work:
         lease=call(agent+'/patches/'+pending['id']+'/claim',reg['token'],{'plan':pending['plan'],'consent':True,'network_confirmed':True})
         report={'nonce':lease['nonce'],'exit_code':0,'message':'DNF5 replay completed','inventory_verified':True,'reboot_required':None,'packages':[{'source':'rpm','name':'demo.x86_64','before':'0:1-1','target':'0:2-1','after':'0:2-1'}]}
         assert call(agent+'/patches/'+pending['id']+'/report',reg['token'],report)['status']=='succeeded'
-        for label,inv in [('Old agent',dict(rpm,agent_version='0.6.0')),('DNF4 only',dict(rpm,native_rpm=False)),('Unknown distro',dict(rpm,distro_id='other'))]:
+        # Older agent (0.7.0) must never be permitted to add RPM dependencies.
+        def request_dependency_extension(reg,agent,dev,inv,expected_status):
+            call(dev+'/patches/all',body={})
+            pending=call(agent+'/patches/pending',reg['token'])
+            endpoint=agent+'/patches/'+pending['id']
+            lease=call(endpoint+'/claim',reg['token'],{'plan':pending['plan'],'consent':True,'network_confirmed':True})
+            original=lease['plan']['updates']
+            dependencies=[{'source':'rpm','name':'newdep.noarch','installed':'','target':'0:1-1'},
+                          {'source':'rpm','name':'common.noarch','installed':'0:1-1','target':'0:2-1'}]
+            details={'nonce':lease['nonce'],'plan':{'updates':original+dependencies}}
+            if expected_status==200:
+                altered=dict(details,plan={'updates':[dict(original[0],target='0:3-1')]+dependencies})
+                call(endpoint+'/resolve',reg['token'],altered,status=400)
+                wrong_source=dict(details,plan={'updates':original+[{'name':'foreign:amd64','installed':'','target':'1.0'}]})
+                call(endpoint+'/resolve',reg['token'],wrong_source,status=400)
+                call(endpoint+'/propose',reg['token'],details,status=400)
+                bad_existing=dict(details,plan={'updates':original+[dict(dependencies[0],name='common.noarch')]})
+                call(endpoint+'/resolve',reg['token'],bad_existing,status=409)
+            result=call(endpoint+'/resolve',reg['token'],details,status=expected_status)
+            if expected_status==200:
+                assert result['additional']==2
+                report={'nonce':lease['nonce'],'exit_code':0,'message':'DNF4/5 transaction complete','inventory_verified':True,'reboot_required':None,
+                   'packages':[{'source':'rpm','name':u['name'],'before':u['installed'],'target':u['target'],'after':u['target']} for u in details['plan']['updates']]}
+                assert call(endpoint+'/report',reg['token'],report)['status']=='succeeded'
+        old_inv=dict(rpm,packages=rpm['packages']+[{'source':'rpm','name':'common.noarch','version':'0:1-1'}])
+        reg,agent,dev=device('Old RPM agent',old_inv)
+        request_dependency_extension(reg,agent,dev,old_inv,409)
+        modern_inv=dict(old_inv,agent_version='0.7.1',hostname='Rocky',distro_id='rocky',distro_version='9')
+        reg,agent,dev=device('DNF4 native',modern_inv)
+        assert call(dev+'/view/updates')['eligible_updates']==plan
+        request_dependency_extension(reg,agent,dev,modern_inv,200)
+        for label,inv in [('Old agent',dict(rpm,agent_version='0.6.0')),('DNF4 API unavailable',dict(rpm,native_rpm=False)),('Unknown distro',dict(rpm,distro_id='other'))]:
             _,_,d=device(label,inv);assert call(d+'/view/updates')['eligible_updates']==[];call(d+'/patches/all',body={},status=409)
         deb=dict(rpm,hostname='Debian',os_version='Debian 13',distro_id='debian',distro_version='13',native_rpm=False,native_apt=True,
             packages=[{'source':'apt','name':'git:amd64','version':'1.0','source_package':'git','source_version':'1.0'}],available=[{'source':'apt','name':'git:amd64','target':'2.0'}],
@@ -54,5 +85,5 @@ with tempfile.TemporaryDirectory() as work:
         assert call(d+'/view/updates')['eligible_updates'][0]['name']=='git:amd64'
         assert call(d+'/view/vulnerabilities')['assessment']['status']=='unsupported'
         assert call(d+'/patches/all',body={})['packages']==1
-        print('PASS: RPM and Debian exact approvals, version gate, DNF4/Flatpak read-only, no false vendor CVEs, consent, reports')
+        print('PASS: RPM and Debian exact approvals, version gate, DNF4/5 dependency auditing, Flatpak read-only, no false vendor CVEs, consent, reports')
     finally:p.terminate();p.wait(timeout=10)
