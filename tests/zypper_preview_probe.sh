@@ -7,9 +7,9 @@ zypper --non-interactive --gpg-auto-import-keys install --no-recommends -y rpm-b
 TOP=/tmp/isec-rpmbuild
 mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS,BUILDROOT} /tmp/isec-zypper-repo /tmp/isec-old-repos
 build_rpm() {
-  local version="$1"
+  local name="$1" version="$2" requirements="${3:-}"
   cat >"$TOP/SPECS/demo.spec" <<SPEC
-Name: isec-ci-zypper
+Name: $name
 Version: $version
 Release: 1
 Epoch: 1
@@ -17,20 +17,24 @@ Vendor: ISEC CI
 Summary: Disposable Zypper catalogue fixture
 License: MIT
 BuildArch: noarch
+$requirements
 %description
 Test data only; never shipped.
 %install
-mkdir -p %{buildroot}/usr/share/isec-ci-zypper
-echo $version > %{buildroot}/usr/share/isec-ci-zypper/version
+mkdir -p %{buildroot}/usr/share/$name
+echo $version > %{buildroot}/usr/share/$name/version
 %files
-/usr/share/isec-ci-zypper/version
+/usr/share/$name/version
 SPEC
   rpmbuild -bb --define "_topdir $TOP" "$TOP/SPECS/demo.spec"
 }
-build_rpm 1.9
-build_rpm 1.10
-rpm -i "$TOP/RPMS/noarch/isec-ci-zypper-1.9-1.noarch.rpm"
-cp "$TOP/RPMS/noarch/isec-ci-zypper-1.10-1.noarch.rpm" /tmp/isec-zypper-repo/
+build_rpm isec-ci-zypper 1.9
+build_rpm isec-ci-zypper 1.10 $'Requires: isec-ci-zypper-dep >= 1:2.0-1\nRequires: isec-ci-zypper-new = 1:1.0-1'
+build_rpm isec-ci-zypper-dep 1.0
+build_rpm isec-ci-zypper-dep 2.0
+build_rpm isec-ci-zypper-new 1.0
+rpm -i "$TOP/RPMS/noarch/isec-ci-zypper-1.9-1.noarch.rpm" "$TOP/RPMS/noarch/isec-ci-zypper-dep-1.0-1.noarch.rpm"
+cp "$TOP/RPMS/noarch/isec-ci-zypper-1.10-1.noarch.rpm" "$TOP/RPMS/noarch/isec-ci-zypper-dep-2.0-1.noarch.rpm" "$TOP/RPMS/noarch/isec-ci-zypper-new-1.0-1.noarch.rpm" /tmp/isec-zypper-repo/
 createrepo_c /tmp/isec-zypper-repo
 # Use only the temporary local fixture. No signature policy changes on any
 # real workstation; this repository tests catalogue parsing, not trust.
