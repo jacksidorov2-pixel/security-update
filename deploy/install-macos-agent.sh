@@ -13,7 +13,10 @@ fi
 cd "$(dirname "$0")"
 shasum -a 256 -c SHA256SUMS
 chmod u+x ./isec-agent
-[[ "$(cat VERSION)" == "$(./isec-agent --version)" ]] || fail "Версия бинарника не соответствует комплекту."
+if ! ACTUAL_VERSION="$(./isec-agent --version)"; then
+    fail "Не удалось запустить проверенный бинарник агента (см. сообщение dyld выше). Используйте исправленную совместимую сборку; Homebrew не требуется."
+fi
+[[ "$(cat VERSION)" == "$ACTUAL_VERSION" ]] || fail "Версия бинарника не соответствует комплекту."
 arch="$(uname -m)"
 [[ "$arch" == "$(cat ARCH)" ]] || fail "Выберите архив для $arch (Apple Silicon: arm64, Intel: x86_64; запускайте native Terminal)."
 uid="$(id -u)"
