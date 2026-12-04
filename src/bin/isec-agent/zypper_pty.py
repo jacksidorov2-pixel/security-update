@@ -11,7 +11,6 @@ import struct
 import sys
 import termios
 import time
-import xml.etree.ElementTree as ET
 
 LIMIT = 16 * 1024 * 1024
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "LANG": "C",

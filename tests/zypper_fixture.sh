@@ -133,8 +133,27 @@ if /isec-agent apply-native-apt --stdin-resolved-plan </tmp/isec-consented.json;
 fi
 zypper --non-interactive modifyrepo --gpgcheck isec-ci-local
 zypper --non-interactive --gpg-auto-import-keys refresh isec-ci-local
+mkdir -p /etc/zypp/zypp.conf.d
+printf '[main]\npkg_gpgcheck = off\n' >/etc/zypp/zypp.conf.d/99-isec-fixture.conf
+if /isec-agent apply-native-apt --stdin-resolved-plan </tmp/isec-consented.json; then
+  echo 'Unexpected relaxed global signature policy success'; exit 1
+fi
+rm /etc/zypp/zypp.conf.d/99-isec-fixture.conf
 rpm -qa --qf '%{NAME}.%{ARCH}|%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' | sort >/tmp/isec-rpm-rejected
 cmp /tmp/isec-rpm-before /tmp/isec-rpm-rejected
+# Corrupt a package *after* signing the repository metadata. The real
+# transaction must not accept a checksum/signature failure or a follow-up
+# prompt. Restore the exact signed bytes before the success test.
+RPM_FILE=/tmp/isec-zypper-repo/isec-ci-zypper-1.10-1.noarch.rpm
+cp "$RPM_FILE" /tmp/isec-good-package.rpm
+printf 'modified fixture' >>"$RPM_FILE"
+if /isec-agent apply-native-apt --stdin-resolved-plan </tmp/isec-consented.json; then
+  echo 'Unexpected success with modified signed RPM'; exit 1
+fi
+mv /tmp/isec-good-package.rpm "$RPM_FILE"
+zypper --non-interactive clean --packages
+rpm -qa --qf '%{NAME}.%{ARCH}|%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' | sort >/tmp/isec-rpm-corrupt
+cmp /tmp/isec-rpm-before /tmp/isec-rpm-corrupt
 # Confirm the same native process, install precisely the three consented
 # signed RPMs, and verify that the unrelated eligible upgrade stays untouched.
 /isec-agent apply-native-apt --stdin-resolved-plan </tmp/isec-consented.json

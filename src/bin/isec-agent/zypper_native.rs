@@ -267,12 +267,26 @@ async fn verify_repos()->Result<BTreeSet<String>,Error>{
     // Newer openSUSE splits vendor defaults (/usr/etc) and local
     // administrator overrides (/etc). Check both, never assume that a
     // missing legacy pathname means GPG checking is disabled.
+    let mut paths=vec![std::path::PathBuf::from("/usr/etc/zypp/zypp.conf"),std::path::PathBuf::from("/etc/zypp/zypp.conf")];
+    for dir in ["/usr/etc/zypp/zypp.conf.d","/etc/zypp/zypp.conf.d"]{
+        match std::fs::read_dir(dir){
+            Ok(entries)=>for entry in entries{
+                let p=entry?.path();
+                if p.extension().is_some_and(|x|x=="conf"){
+                    if paths.len()>=1024{return Err("Too many Zypper configuration files".into())}
+                    paths.push(p);
+                }
+            },
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(format!("Cannot check Zypper configuration directory {dir}: {e}").into())
+        }
+    }
     let mut found=false;
-    for path in ["/usr/etc/zypp/zypp.conf","/etc/zypp/zypp.conf"]{
-        match std::fs::read_to_string(path){
+    for path in paths{
+        match std::fs::read_to_string(&path){
             Ok(conf)=>{found=true;if conf.len()>1024*1024||!global_gpg_policy(&conf){return Err("Zypper signature policy is relaxed; installation blocked".into())}},
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-            Err(e)=>return Err(format!("Cannot check Zypper signature configuration {path}: {e}").into())
+            Err(e)=>return Err(format!("Cannot check Zypper signature configuration {}: {e}",path.display()).into())
         }
     }
     if !found{return Err("Zypper signature configuration not found".into())}
