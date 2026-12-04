@@ -1,5 +1,5 @@
 use axum::{Router, Json, extract::{State,Path,DefaultBodyLimit}, http::{HeaderMap,StatusCode,header,HeaderValue,Request}, middleware::{self,Next}, response::{IntoResponse,Response,Html}, routing::{get,post}};
-use isec_update_center::{Inventory,Platform,JobKind,NewJob,Lease,JobResult,Outcome,now,valid_text,valid_inventory,EnrollmentRequest,vulnerability,debian,rhel_vex,rpm_feed,vendor_evidence,release};
+use isec_update_center::{Inventory,Platform,JobKind,NewJob,Lease,JobResult,Outcome,now,valid_text,valid_inventory,EnrollmentRequest,vulnerability,debian,rhel_vex,rpm_feed,apple_advisory,vendor_evidence,release};
 use rusqlite::{Connection,params,OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json,Value};
@@ -16,8 +16,10 @@ use uuid::Uuid;
 #[path="isec-server/risk.rs"] mod risk;
 #[path="isec-server/sources.rs"] mod sources;
 
-#[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,debian_cache:std::path::PathBuf,debian_sync:vulnerability::SyncState,rhel_cache:std::path::PathBuf,rhel_sync:vulnerability::SyncState,rpm_cache:std::path::PathBuf,rpm_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache,assessment_cache:view_api::AssessmentCache,registry:registry::Registry,risk:risk::StateHandle}
+#[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,debian_cache:std::path::PathBuf,debian_sync:vulnerability::SyncState,rhel_cache:std::path::PathBuf,rhel_sync:vulnerability::SyncState,rpm_cache:std::path::PathBuf,rpm_sync:vulnerability::SyncState,apple_cache:std::path::PathBuf,apple_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache,assessment_cache:view_api::AssessmentCache,registry:registry::Registry,risk:risk::StateHandle}
 fn vendor_assessment(s:&App,i:Option<&Inventory>,full:bool)->Value{
+    if let Some(i)=i.filter(|i|i.platform==Platform::Macos){return apple_advisory::assess(&s.apple_cache,i,if full{usize::MAX}else{2000})}
+
     if let Some(i)=i.filter(|i|i.platform==Platform::Linux&&i.distro_id.as_deref()==Some("debian")){
         return debian::assess(&s.debian_cache,i,if full{usize::MAX}else{2000})
     }
@@ -32,7 +34,7 @@ fn vendor_assessment(s:&App,i:Option<&Inventory>,full:bool)->Value{
     }
     a
 }
-fn assessment_sync(s:&App,a:&Value)->Value{match a["vendor"].as_str(){Some("canonical")=>s.feed_sync.status(),Some("debian")=>s.debian_sync.status(),Some("rhel")=>s.rhel_sync.status(),Some("fedora"|"rocky"|"almalinux")=>s.rpm_sync.status(),_=>Value::Null}}
+fn assessment_sync(s:&App,a:&Value)->Value{match a["vendor"].as_str(){Some("canonical")=>s.feed_sync.status(),Some("debian")=>s.debian_sync.status(),Some("rhel")=>s.rhel_sync.status(),Some("fedora"|"rocky"|"almalinux")=>s.rpm_sync.status(),Some("apple")=>s.apple_sync.status(),_=>Value::Null}}
 #[derive(Debug)]struct ApiError(StatusCode,&'static str);
 type Api<T=Value>=Result<Json<T>,ApiError>;
 impl IntoResponse for ApiError{fn into_response(self)->Response{(self.0,Json(json!({"error":self.1}))).into_response()}}
@@ -126,7 +128,7 @@ async fn approve(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api{
     audit(&tx,"admin","device.approve",&id,"Enrollment approved")?;tx.commit()?;Ok(Json(json!({"ok":true})))
 }
 async fn agent_status(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api{
-    let c=db(&s)?;let (_,state)=device_auth_any(&c,&id,&h)?;c.execute("UPDATE devices SET last_seen=?2 WHERE id=?1",params![id,now()])?;Ok(Json(json!({"approval":state})))
+    let c=db(&s)?;let (_,state)=device_auth_any(&c,&id,&h)?;c.execute("UPDATE devices SET last_seen=?2 WHERE id=?1",params![id,now()])?;let has_inventory:bool=c.query_row("SELECT inventory_at IS NOT NULL FROM devices WHERE id=?1",[&id],|r|r.get(0))?;Ok(Json(json!({"approval":state,"has_inventory":has_inventory})))
 }
 async fn create_device(State(s):State<App>,h:HeaderMap,Json(input):Json<NewDevice>)->Api{admin(&s,&h)?;if !valid_text(input.label.trim(),160){return Err(bad("invalid label"))}let mut c=db(&s)?;let tx=c.transaction()?;let id=Uuid::new_v4().to_string();let token=random_token();tx.execute("INSERT INTO devices(id,label,platform,token_hash,created_at) VALUES(?1,?2,?3,?4,?5)",params![id,input.label.trim(),input.platform.as_str(),digest(&token).as_slice(),now()])?;audit(&tx,"admin","device.enroll",&id,"Individual device credentials issued")?;tx.commit()?;Ok(Json(json!({"device_id":id,"token":token,"platform":input.platform}))) }
 async fn list_devices(State(s):State<App>,h:HeaderMap)->Api{admin(&s,&h)?;let c=db(&s)?;expire(&c)?;let mut q=c.prepare(&format!("SELECT {DEVICE_COLS} FROM devices ORDER BY revoked,label"))?;let mut rows=q.query_map([],device_row)?.collect::<Result<Vec<_>,_>>()?;let pending:i64=c.query_row("SELECT (SELECT count(*) FROM jobs WHERE status IN ('queued','leased','awaiting_user','running'))+(SELECT count(*) FROM patch_assignments WHERE status IN ('awaiting_user','awaiting_operator','running'))+(SELECT count(*) FROM agent_releases WHERE status IN ('queued','running','installed_pending_restart'))",[],|r|r.get(0))?;drop(q);drop(c);let summary=registry::decorate(&s,&mut rows);Ok(Json(json!({"devices":rows,"pending_jobs":pending,"server_time":now(),"vulnerability_summary":summary}))) }
@@ -293,6 +295,9 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
             "import-rhel-vex"=>{let file=args.next().ok_or("archive required")?;let name=args.next().ok_or("snapshot name required")?;if args.next().is_some(){return Err("unexpected arguments".into())}rhel_vex::import_archive(std::path::Path::new(&file),&rhel_vex::cache_path(std::path::Path::new(&path)),&name).map_err(|e|e.to_string())?;return Ok(())},
             "sync-debian"=>{if args.next().is_some(){return Err("unexpected arguments".into())}debian::refresh(debian::cache_path(std::path::Path::new(&path)),&vulnerability::SyncState::new(true)).await.map_err(|e|e.to_string())?;return Ok(())},
             "import-debian"=>{let file=args.next().ok_or("JSON file required")?;if args.next().is_some(){return Err("unexpected arguments".into())}debian::import_json(std::path::Path::new(&file),&debian::cache_path(std::path::Path::new(&path))).map_err(|e|e.to_string())?;return Ok(())},
+            "sync-apple"=>{if args.next().is_some(){return Err("unexpected arguments".into())}apple_advisory::refresh(apple_advisory::cache_path(std::path::Path::new(&path)),&vulnerability::SyncState::new(true)).await.map_err(|e|e.to_string())?;return Ok(())},
+            "probe-apple"=>{if args.next().is_some(){return Err("unexpected arguments".into())}apple_advisory::probe().await.map_err(|e|e.to_string())?;return Ok(())},
+            "import-apple"=>{let dir=args.next().ok_or("Apple fixture directory required")?;if args.next().is_some(){return Err("unexpected arguments".into())}apple_advisory::import_dir(std::path::Path::new(&dir),&apple_advisory::cache_path(std::path::Path::new(&path))).map_err(|e|e.to_string())?;return Ok(())},
             "sync-risk"=>{let key=args.next().ok_or("sync-risk kev|epss|nvd:modified|nvd:YEAR")?;if args.next().is_some(){return Err("unexpected arguments".into())}let n=risk::sync_now(risk::cache_path(std::path::Path::new(&path)),&key).await.map_err(|e|e.to_string())?;println!("Synchronized {n} records for {key}");return Ok(())},
             "import-risk"=>{let target=risk::cache_path(std::path::Path::new(&path));let a:Vec<_>=args.collect();
                 let n=match a.as_slice(){[kind,file] if kind=="kev"=>risk::import_kev(&target,std::path::Path::new(file)),[kind,file] if kind=="epss"=>risk::import_epss(&target,std::path::Path::new(file)),[kind,label,gz,meta] if kind=="nvd"=>risk::import_nvd(&target,label,std::path::Path::new(gz),std::path::Path::new(meta)),_=>return Err("import-risk kev|epss FILE; import-risk nvd YEAR|modified JSON.GZ META".into())}.map_err(|e|e.to_string())?;
@@ -318,11 +323,14 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     let rpm_cache=rpm_feed::cache_path(std::path::Path::new(&path));
     let rpm_enabled=enabled&&std::env::var("ISEC_RPM_SYNC").as_deref()!=Ok("0");
     let rpm_sync=vulnerability::SyncState::new(rpm_enabled);
+    let apple_cache=apple_advisory::cache_path(std::path::Path::new(&path));
+    let apple_enabled=enabled&&std::env::var("ISEC_APPLE_SYNC").as_deref()!=Ok("0");
+    let apple_sync=vulnerability::SyncState::new(apple_enabled);
     let risk_enabled=std::env::var("ISEC_RISK_SYNC").map(|v|v!="0").unwrap_or(enabled);
     let risk=risk::StateHandle::new(risk::cache_path(std::path::Path::new(&path)),risk_enabled);
-    sources::apply(&c,&feed_sync,&debian_sync,&rhel_sync,&rpm_sync,&risk)?;
+    sources::apply(&c,&feed_sync,&debian_sync,&rhel_sync,&rpm_sync,&apple_sync,&risk)?;
     if risk_enabled{tokio::spawn(risk::maintain(risk.clone()));}
-    let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),debian_cache:debian_cache.clone(),debian_sync:debian_sync.clone(),rhel_cache:rhel_cache.clone(),rhel_sync:rhel_sync.clone(),rpm_cache:rpm_cache.clone(),rpm_sync:rpm_sync.clone(),release_dir,install_cache:Default::default(),assessment_cache:Default::default(),registry:Default::default(),risk};
+    let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),debian_cache:debian_cache.clone(),debian_sync:debian_sync.clone(),rhel_cache:rhel_cache.clone(),rhel_sync:rhel_sync.clone(),rpm_cache:rpm_cache.clone(),rpm_sync:rpm_sync.clone(),apple_cache:apple_cache.clone(),apple_sync:apple_sync.clone(),release_dir,install_cache:Default::default(),assessment_cache:Default::default(),registry:Default::default(),risk};
     if enabled{tokio::spawn(vulnerability::maintain(vulnerability_cache,feed_sync));}
     if debian_enabled{tokio::spawn(debian::maintain(debian_cache,debian_sync));}
     if rhel_enabled{let app=s.clone();tokio::spawn(rhel_vex::maintain(rhel_cache,rhel_sync,move||{
@@ -334,6 +342,9 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
         let Ok(mut q)=c.prepare("SELECT DISTINCT json_extract(inventory_json,'$.distro_id'),json_extract(inventory_json,'$.distro_version'),json_extract(inventory_json,'$.arch') FROM devices WHERE platform='linux' AND revoked=0 AND json_valid(inventory_json) AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved'")else{return BTreeSet::new()};
         let Ok(rows)=q.query_map([],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?)))else{return BTreeSet::new()};
         rows.filter_map(Result::ok).filter_map(|(vendor,release,arch)|rpm_feed::scope_parts(vendor.as_deref()?,release.as_deref()?,arch.as_deref()?)).collect()
+    }));}
+    if apple_enabled{let app=s.clone();tokio::spawn(apple_advisory::maintain(apple_cache,apple_sync,move||{
+        db(&app).ok().and_then(|c|c.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE platform='macos' AND revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved')",[],|r|r.get::<_,bool>(0)).ok()).unwrap_or(false)
     }));}
     tokio::spawn(registry::maintain(s.clone()));
     tokio::spawn(policy::maintain(s.clone()));

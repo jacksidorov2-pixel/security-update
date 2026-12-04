@@ -135,10 +135,13 @@ pub async fn resolve(plan:&crate::patch::Plan)->Result<Vec<String>,String>{
     let offers=catalogue().await?;
     select(plan,&offers,&installed).ok_or("Apple installed state or exact offered version changed; no installation started".into())
 }
-pub async fn collect(i:&mut Inventory){
+pub async fn collect_installed(i:&mut Inventory){
     let installed=installed_versions().await;
     for (name,v) in &installed{add(i,"apple",name,v)}
     status(i,"apple",if installed.contains_key("macOS"){"ok"}else{"unavailable"},"Installed macOS version/build and system Safari version");
+}
+pub async fn collect_updates(i:&mut Inventory){
+    let installed:BTreeMap<String,String>=i.packages.iter().filter(|p|p.source=="apple").map(|p|(p.name.clone(),p.version.clone())).collect();
     let offers=match catalogue().await{Ok(v)=>v,Err(_)=>{status(i,"apple_updates","unavailable","Apple Software Update list failed or format not recognized");return}};
     let mut exact=BTreeMap::<&str,Vec<String>>::new();
     for o in offers{

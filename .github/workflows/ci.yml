@@ -43,6 +43,7 @@ jobs:
       - run: python3 tests/risk_smoke.py
       - run: python3 tests/linux_expansion_smoke.py
       - run: python3 tests/macos_smoke.py
+      - run: python3 tests/apple_advisory_smoke.py
       - run: python3 tests/release_targets_smoke.py
       - run: python3 tests/macos_linkage.py --self-test
       - run: python3 tests/debian_smoke.py
@@ -60,6 +61,9 @@ jobs:
       - name: Verify live Debian Security Tracker
         run: python3 tests/debian_live_smoke.py
         timeout-minutes: 12
+      - name: Verify live Apple security release index and advisories
+        run: python3 tests/apple_live_smoke.py
+        timeout-minutes: 10
       - name: Verify live EPSS download and current header
         run: python3 tests/epss_live_smoke.py
         timeout-minutes: 4
@@ -168,6 +172,7 @@ jobs:
       - run: cargo test --all-targets
       - run: cargo build --bins
       - run: python3 tests/macos_smoke.py
+      - run: python3 tests/apple_advisory_smoke.py
       - run: python3 tests/release_targets_smoke.py
       - name: Enforce portable Mach-O linkage and reject real Homebrew dylib fixture
         run: |
@@ -203,6 +208,9 @@ jobs:
           assert any(s['source']=='apple_updates' and s['state'] in ('ok','unavailable') for s in i['sources']),i['sources']
           print('Mac inventory:',i['os_version'],i['arch'],[(s['source'],s['state']) for s in i['sources']])
           PY
+      - name: Verify real native macOS initial and full inventory delivery
+        run: python3 tests/macos_inventory_delivery.py
+        timeout-minutes: 7
       - name: Build, ad-hoc sign and stage both macOS pilot bundles
         id: macbundle
         run: |

@@ -319,12 +319,20 @@ async fn linux(i:&mut Inventory){
     collect_flatpak(i).await;
     i.reboot_required=if Path::new("/run/reboot-required").exists()||Path::new("/var/run/reboot-required").exists(){Some(true)}else if i.sources.iter().any(|s|s.source=="apt"&&s.state=="ok"){Some(false)}else{None};
 }
-async fn macos(i:&mut Inventory){
+async fn macos_apps(i:&mut Inventory){
     let mut roots=vec![std::path::PathBuf::from("/Applications"),std::path::PathBuf::from("/System/Applications")];if let Some(home)=std::env::var_os("HOME"){roots.push(std::path::PathBuf::from(home).join("Applications"))}
     let mut files=Vec::new();let mut complete=true;for root in roots{match std::fs::read_dir(root){Ok(entries)=>{for entry in entries{match entry{Ok(entry)=>match entry.file_type(){Ok(ty)=>{if ty.is_dir()&&!ty.is_symlink()&&entry.path().extension().is_some_and(|x|x=="app"){files.push(entry.path())}},Err(_)=>complete=false},Err(_)=>complete=false}}},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(_)=>complete=false}}if files.len()>2000{complete=false}
     for path in files.into_iter().take(2000){let plist=path.join("Contents/Info.plist");let Some(plist)=plist.to_str()else{complete=false;continue};let name=path.file_stem().and_then(|v|v.to_str()).unwrap_or("Unknown");if let Ok((0,v))=run("/usr/bin/plutil",&["-extract","CFBundleShortVersionString","raw","-o","-",plist],4).await{add(i,"app_bundle",name,v.trim())}else if let Ok((0,v))=run("/usr/bin/plutil",&["-extract","CFBundleVersion","raw","-o","-",plist],4).await{add(i,"app_bundle",name,v.trim())}else{complete=false}}
-    status(i,"app_bundle",if i.packages.is_empty()||!complete{"unavailable"}else{"ok"},"Top-level applications in standard locations; not exhaustive");
-    apple::collect(i).await;
+    status(i,"app_bundle",if !i.packages.iter().any(|p|p.source=="app_bundle")||!complete{"unavailable"}else{"ok"},"Top-level applications in standard locations; not exhaustive");
+}
+async fn macos(i:&mut Inventory){
+    // Secure source versions first; slow bundle queries cannot prevent a
+    // usable snapshot. Individual commands and the entire bundle scan are bounded.
+    apple::collect_installed(i).await;
+    if timeout(Duration::from_secs(45),macos_apps(i)).await.is_err(){
+        status(i,"app_bundle","unavailable","Application scan timed out; partial records only");
+    }
+    apple::collect_updates(i).await;
     if let Some(p)=find(&["/opt/homebrew/bin/brew","/usr/local/bin/brew"]){match run(&p,&["list","--versions"],45).await{Ok((0,t))=>{for l in t.lines(){let mut f=l.split_whitespace();if let Some(n)=f.next(){for v in f{add(i,"homebrew",n,v)}}}status(i,"homebrew","ok","Installed Homebrew packages")},_=>status(i,"homebrew","unavailable","Homebrew query failed")}}
 }
 pub async fn identity()->Inventory{
@@ -339,11 +347,22 @@ pub async fn identity()->Inventory{
         hostname=run(&p,&[],5).await.ok().filter(|(rc,_)|*rc==0).map(|(_,s)|s.trim().to_owned()).filter(|s|valid_text(s,253));
     }}
     let hostname=hostname.unwrap_or_else(||"unknown".into());
-    let os_version=if platform==Platform::Macos{run("/usr/bin/sw_vers",&["-productVersion"],5).await.ok().map(|(_,s)|s.trim().to_string()).filter(|s|!s.is_empty()).unwrap_or_else(||"unknown".into())}else{let t=std::fs::read_to_string("/etc/os-release").unwrap_or_default();let s=os_release(&t,"PRETTY_NAME");if s.is_empty(){"Linux".into()}else{s}};
+    let os_version=if platform==Platform::Macos{run("/usr/bin/sw_vers",&["-productVersion"],5).await.ok().filter(|(rc,_)|*rc==0).map(|(_,s)|s.trim().to_string()).filter(|s|valid_text(s,200)).unwrap_or_else(||"unknown".into())}else{let t=std::fs::read_to_string("/etc/os-release").unwrap_or_default();let s=os_release(&t,"PRETTY_NAME");if s.is_empty(){"Linux".into()}else{s}};
     let release=std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let distro_id=(platform==Platform::Linux).then(||os_release(&release,"ID")).filter(|v|!v.is_empty());
     let distro_version=(platform==Platform::Linux).then(||os_release(&release,"VERSION_ID")).filter(|v|!v.is_empty());
     Inventory{protocol:PROTOCOL,agent_version:AGENT_VERSION.into(),platform,hostname,os_version,arch:std::env::consts::ARCH.into(),packages:vec![],available:vec![],sources:vec![],reboot_required:None,distro_id,distro_version,native_apt:false,native_snap:false,native_rpm:false,agent_release_key:crate::release::pinned_key().ok(),apt_evidence:vec![],rpm_advisories:vec![],rpm_advisory_at:None,rpm_candidate_origins:vec![],rpm_candidate_evidence:vec![]}
+}
+/// Only for an approved Mac with no previous inventory. The agent immediately
+/// follows this with a full scan; no patch candidate is claimed here.
+pub async fn macos_initial()->Inventory{
+    let mut i=identity().await;
+    if i.platform==Platform::Macos{
+        apple::collect_installed(&mut i).await;
+        status(&mut i,"app_bundle","unavailable","Initial inventory; full application scan pending");
+        status(&mut i,"apple_updates","unavailable","Initial inventory; Apple catalogue scan pending");
+    }
+    i
 }
 pub async fn collect()->Inventory{
     let mut i=identity().await;

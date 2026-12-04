@@ -5,6 +5,7 @@ pub mod vulnerability;
 pub mod debian;
 pub mod rhel_vex;
 pub mod rpm_feed;
+pub mod apple_advisory;
 pub mod vendor_evidence;
 pub mod release;
 use serde::{Deserialize, Serialize};
