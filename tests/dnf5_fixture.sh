@@ -106,6 +106,8 @@ else
   runuser -u isec-fixture-user -- "$DNF" -q --repo="$REPO" updateinfo list --available --security --with-cve >/tmp/isec-native-advisories
 fi
 cat /tmp/isec-native-advisories
+# Keep the real query output visible for version-dependent DNF formatting.
+runuser -u isec-fixture-user -- "$DNF" -q --cacheonly --repo="$REPO" repoquery --upgrades --latest-limit=1 --queryformat '%{name}.%{arch}|%{epoch}:%{version}-%{release}|%{sourcerpm}|%{vendor}\n'
 runuser -u isec-fixture-user -- /isec-agent inventory-json >/tmp/isec-inventory.json
 python3 - "$REPO" "$MODE" "$VENDOR" "$RELEASE" <<'PYCODE'
 import json,sys

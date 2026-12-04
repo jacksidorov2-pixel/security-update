@@ -118,12 +118,13 @@ async fn rpm_advisories(i:&mut Inventory,dnf:&str,dnf5:bool){
         // A separate metadata query means older/unsupported DNF query tags
         // cannot invalidate the normal inventory or basic origin observations.
         if !offered.is_empty(){
-            let qf="%{name}.%{arch}\\t%{epoch}:%{version}-%{release}\\t%{sourcerpm}\\t%{vendor}\\n";
+            // Older DNF5 supports \\n but not \\t in queryformat.
+            let qf="%{name}.%{arch}|%{epoch}:%{version}-%{release}|%{sourcerpm}|%{vendor}\\n";
             let args=["-q","--cacheonly",opt.as_str(),skip.as_str(),"repoquery","--upgrades","--latest-limit=1","--queryformat",qf];
             match run(dnf,&args,30).await{
                 Ok((0,t))=>{
                     for l in t.lines().filter(|l|!l.trim().is_empty()){
-                        let parts:Vec<_>=l.split('\t').collect();
+                        let parts:Vec<_>=l.split('|').collect();
                         if parts.len()!=4{evidence_ok=false;break}
                         let Some(target)=crate::patch::normalize_evr(parts[1])else{continue};
                         if !offered.contains(&(parts[0].to_owned(),target.clone())){continue}
