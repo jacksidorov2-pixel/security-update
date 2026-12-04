@@ -1,0 +1,16 @@
+name: Zypper signed transaction early diagnostic
+on:
+  push:
+    branches: [diagnostic/zypper-install-0.7.12]
+permissions:
+  contents: read
+jobs:
+  zypper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup default stable
+      - run: cargo build --bins
+      - run: python3 tests/linux_expansion_smoke.py
+      - run: docker run --rm -v "$PWD/target/debug/isec-agent:/isec-agent:ro" -v "$PWD/tests/zypper_fixture.sh:/fixture.sh:ro" opensuse/tumbleweed:latest bash /fixture.sh
