@@ -211,10 +211,10 @@ impl Scope{
         Ok(snapshot)
     }
 }
-pub async fn collect(i:&mut Inventory){
+pub(super) async fn collect(i:&mut Inventory)->Vec<super::macos_apps::BrewPath>{
     use super::status;
     let mut native_seen=false;let mut native_ok=false;let mut native_updates=false;let mut native_ready=false;
-    let mut cask_native=false;let mut all_ok=true;let mut any=false;let mut casks_ok=true;
+    let mut paths=vec![];let mut cask_native=false;let mut all_ok=true;let mut any=false;let mut casks_ok=true;
     for scope in SCOPES{
         if !Path::new(scope.brew).is_file(){continue}
         any=true;let native=scope.arch==std::env::consts::ARCH;
@@ -226,6 +226,9 @@ pub async fn collect(i:&mut Inventory){
                 if !s.updates_ok{casks_ok=false}
                 for p in &s.packages{if i.packages.len()<MAX_PACKAGES{i.packages.push(p.clone())}}
                 for a in &s.available{if i.available.len()<MAX_PACKAGES{i.available.push(a.clone())}}
+                for p in s.packages.iter().filter(|p|p.source==CASK).take(super::macos_apps::MAX_APPS){
+                    paths.extend(super::macos_apps::brew_paths(Path::new(scope.prefix),&p.name,&p.version));
+                }
                 status(i,tag,if s.updates_ok{"ok"}else{"unavailable"},"Installed Formula/Cask receipts and local offered versions; prefix-scoped");
             },
             _=>{all_ok=false;casks_ok=false;status(i,tag,"unavailable","Homebrew inventory failed or timed out")}
@@ -238,6 +241,8 @@ pub async fn collect(i:&mut Inventory){
     status(i,super::cask::APP,if native_ok{"ok"}else if native_seen{"unavailable"}else{"not_supported"},"Native Cask receipt and matching bundle metadata/signing identity; full signature checked during installation");
     for tag in ["homebrew_cask_app_updates","homebrew_cask_native"]{status(i,tag,if cask_native{"ok"}else if native_seen{"unavailable"}else{"not_supported"},"App-only Cask pilot, exact signed bundle and archive evidence; no privileged installers");}
     status(i,"homebrew_cask_updates",if !any{"not_supported"}else if casks_ok{"ok"}else{"unavailable"},"Cask catalogue including review-only receipts; no greedy/latest");
+    paths.retain(|r|i.packages.iter().any(|p|p.source==CASK&&p.name==r.receipt.key&&p.version==r.receipt.version));
+    paths
 }
 
 // Verify the entire installed Homebrew prefix, not just the requested target.
