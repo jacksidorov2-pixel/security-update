@@ -41,7 +41,8 @@ fn display_plan(plan:&Plan)->String{
     for u in &plan.updates{text.push_str(&format!("[{}] {}: {} → {}\n",u.source.as_str(),u.name,if u.installed.is_empty(){"новый пакет (зависимость)"}else{&u.installed},u.target));}
     if plan.updates.iter().all(|u|u.source.is_macos()){
         if plan.updates.iter().any(|u|u.source==PatchSource::Apple){text.push_str("\nПеред установкой будут повторно проверены точные версии Apple. Для macOS номер после @ — номер сборки. Обновление ОС может потребовать перезагрузку: агент не вызывает автоматический restart. Сохраните работу. Для установки может потребоваться пароль администратора и владельца тома.\n\nПодтвердите подключение к корпоративному VPN или офисной сети.");}
-        if plan.updates.iter().any(|u|u.source==PatchSource::HomebrewFormula){text.push_str("\nHomebrew: ограниченный пилот CLI Formula, без sudo, перед Apple. Проверьте точный план и, если появится, подтвердите штатный запрос Homebrew. Отмените при изменении версии, зависимостей или состава. Homebrew не гарантирует атомарную фиксацию версии; результат проверяется по установленным пакетам. Cask — только обзор.");}
+        if plan.updates.iter().any(|u|u.source==PatchSource::HomebrewFormula){text.push_str("\nHomebrew: ограниченный пилот CLI Formula, без sudo, перед Apple. Проверьте точный план и, если появится, подтвердите штатный запрос Homebrew. Отмените при изменении версии, зависимостей или состава. Homebrew не гарантирует атомарную фиксацию версии; результат проверяется по установленным пакетам.");}
+        if plan.updates.iter().any(|u|u.source==PatchSource::HomebrewCask){text.push_str("\nHomebrew Cask: только проверяемые app-only приложения. Закройте приложения и не открывайте их до завершения установки. Подтвердите загрузку и точный план отдельно; агент не завершает приложения принудительно и не вызывает sudo. Если Homebrew запросит sudo или предложит другие изменения, отмените операцию.");}
         return text
     }
     text.push_str("\nAPT, DNF, Zypper и Flatpak при необходимости установят или обновят обязательные зависимости; точный список и результат будут переданы в ИБ. Если обнаружатся несовпадения плана, установка не начнётся. Удаление пакетов и принудительный переход на старые версии запрещены.\n\nСохраните работу. После установки может потребоваться перезагрузка.\n\nПодтвердите, что подключены к корпоративному VPN или офисной сети. Для установки может потребоваться пароль администратора.");
@@ -111,6 +112,8 @@ async fn preflight(plan:&Plan,resolve_rpm:bool,ui:Option<&LocalUi>)->Result<Plan
         let brew=patch::only_source(plan,PatchSource::HomebrewFormula);
         if !apple.updates.is_empty(){super::macos_native::preflight(&apple).await?;}
         if !brew.updates.is_empty(){super::homebrew_native::preflight(&brew).await?;}
+        let casks=patch::only_source(plan,PatchSource::HomebrewCask);
+        if !casks.updates.is_empty(){super::homebrew_cask_native::preflight(&casks).await?;}
         return Ok(plan.clone())
     }
     let apt=patch::only_source(plan,PatchSource::Apt);
@@ -162,6 +165,8 @@ async fn install(original:&Plan,plan:&Plan,ui:&LocalUi)->Result<(i32,String),Err
         if !patch::same_plan(original,plan)||!matches!(ui,LocalUi::Terminal){return Err("macOS installation requires the exact consented terminal plan".into())}
         let brew=patch::only_source(plan,PatchSource::HomebrewFormula);
         if !brew.updates.is_empty(){let result=super::homebrew_native::apply(&brew).await?;if result.0!=0{return Ok(result)}}
+        let casks=patch::only_source(plan,PatchSource::HomebrewCask);
+        if !casks.updates.is_empty(){let result=super::homebrew_cask_native::apply(&casks).await?;if result.0!=0{return Ok(result)}}
         let apple=patch::only_source(plan,PatchSource::Apple);
         if !apple.updates.is_empty(){return super::macos_native::elevate(&apple).await}
         return Ok((0,String::new()))
@@ -276,7 +281,7 @@ pub(super) async fn apply_native(mut args:impl Iterator<Item=String>)->Result<()
         PatchSource::Apt|PatchSource::Snap=>!patch::apt_distro(i.distro_id.as_deref()),
         PatchSource::Rpm=>!patch::rpm_distro(i.distro_id.as_deref())&&!(is_resolved&&inventory::zypper_distro(i.distro_id.as_deref())),
         PatchSource::FlatpakSystem=>false,
-        PatchSource::FlatpakUser|PatchSource::Apple|PatchSource::HomebrewFormula=>true
+        PatchSource::FlatpakUser|PatchSource::Apple|PatchSource::HomebrewFormula|PatchSource::HomebrewCask=>true
     }){return Err("invalid plan or unsupported distribution".into())}
     // Keep Flatpak separate from native OS package manager transactions.
     let flatpak=patch::only_source(&plan,PatchSource::FlatpakSystem);
@@ -435,7 +440,7 @@ impl Agent{
                 match result{
                     Ok((0,_))=>(Some(0),"Native updater finished; package versions verified separately".into()),
                     Ok((code,reason))=>(Some(code),format!("Native updater or authentication returned exit code {code}: {reason}")),
-                    Err(e) if effective.updates.iter().any(|u|u.source==PatchSource::HomebrewFormula)=>(None,format!("macOS installation stopped; check installed versions: {e}")),
+                    Err(e) if effective.updates.iter().any(|u|matches!(u.source,PatchSource::HomebrewFormula|PatchSource::HomebrewCask))=>(None,format!("macOS installation stopped; check installed versions: {e}")),
                     Err(e)=>(None,format!("Installation could not start: {e}")),
                 }
             }
@@ -483,12 +488,12 @@ impl Agent{
 #[cfg(test)]mod tests{
     use super::*;
     #[test]fn exact_snap_arguments(){
-        let mut u=Update{source:PatchSource::Snap,name:"core22".into(),installed:"2026@rev3000".into(),target:"20261106@rev3177".into(),rpm_pin:None};
+        let mut u=Update{source:PatchSource::Snap,name:"core22".into(),installed:"2026@rev3000".into(),target:"20261106@rev3177".into(),rpm_pin:None,cask_pin:None};
         assert_eq!(snap_args(&u).unwrap(),vec!["refresh","--revision=3177","core22"]);
         u.target="v@rev3177 --channel=edge".into();assert!(snap_args(&u).is_none());
     }
     #[test]fn no_shell_arguments(){
-        let p=Plan{updates:vec![patch::Update{source:PatchSource::Apt,name:"git:amd64".into(),installed:"1".into(),target:"2".into(),rpm_pin:None}]};
+        let p=Plan{updates:vec![patch::Update{source:PatchSource::Apt,name:"git:amd64".into(),installed:"1".into(),target:"2".into(),rpm_pin:None,cask_pin:None}]};
         let a=apt_args(&p,false);
         assert!(a.contains(&"--no-remove".to_owned()));assert!(!a.contains(&"--only-upgrade".to_owned()));assert_eq!(a.last().unwrap(),"git:amd64=2");
     }

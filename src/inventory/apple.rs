@@ -167,7 +167,7 @@ mod tests{
     use super::*;
     use crate::patch::{Plan,PatchSource,Update};
     const SAMPLE:&str="Software Update Tool\n\nFinding available software\nSoftware Update found the following new or updated software:\n* Label: Safari18.6SonomaAuto-18.6\n\tTitle: Safari, Version: 18.6, Size: 192000KiB, Recommended: YES,\n* Label: macOS Sonoma 14.7.7-23H723\n\tTitle: macOS Sonoma 14.7.7, Version: 14.7.7, Size: 1500000KiB, Recommended: YES, Action: restart,\n* Label: macOS Sequoia 15.6-24G84\n\tTitle: macOS Sequoia 15.6, Version: 15.6, Size: 10000000KiB, Recommended: YES, Action: restart,\n* Label: Command Line Tools for Xcode-16.2\n\tTitle: Command Line Tools for Xcode, Version: 16.2, Size: 800000KiB, Recommended: YES,\n";
-    fn plan()->Plan{Plan{updates:vec![Update{source:PatchSource::Apple,name:"macOS".into(),installed:"14.7.2@23H311".into(),target:"14.7.7@23H723".into(),rpm_pin:None}]}}
+    fn plan()->Plan{Plan{updates:vec![Update{source:PatchSource::Apple,name:"macOS".into(),installed:"14.7.2@23H311".into(),target:"14.7.7@23H723".into(),rpm_pin:None,cask_pin:None}]}}
     #[test]fn real_shapes(){
         let rows=parse_list(SAMPLE).unwrap();assert_eq!(rows.len(),4);
         assert_eq!(rows[0].exact(),Some(("Safari","18.6".into())));

@@ -40,7 +40,7 @@ fn identity(arch:&str,row:&Value,is_cask:bool)->Option<(String,String,String)>{
     Some((key,short.to_owned(),full.to_owned()))
 }
 fn package(source:&str,name:&str,v:&str)->Package{
-    Package{source:source.into(),name:name.into(),version:v.into(),source_package:None,source_version:None}
+    Package{source:source.into(),name:name.into(),version:v.into(),source_package:None,source_version:None,cask_identity:None}
 }
 fn valid_record_version(v:&str)->bool{valid_text(v,300)&&!v.chars().any(char::is_whitespace)}
 fn array<'a>(v:&'a Value,key:&str)->Result<&'a Vec<Value>,String>{v[key].as_array().ok_or_else(||format!("Homebrew JSON missing {key} array"))}
@@ -55,6 +55,8 @@ pub struct Snapshot{
     pub safe:Vec<Update>,
     pub updates_ok:bool,
     pub native_ok:bool,
+    pub cask_native_ok:bool,
+    pub cask_evidence:BTreeMap<String,super::cask::Evidence>,
 }
 fn empty_array(v:&Value,key:&str)->bool{v[key].as_array().is_some_and(|a|a.is_empty())}
 fn stable_target(f:&Value)->Option<String>{
@@ -133,8 +135,8 @@ fn parse_updates(arch:&str,raw:&Value,outdated:&Value,formulae:&[Formula],casks:
         if !seen.insert((FORMULA,f.key.clone())){return Err("Duplicate outdated formula".into())}
         let allowed=native&&f.eligible&&f.covered&&row["pinned"]==false&&targets.get(&f.key).is_some_and(|v|v==target)&&version(target)
             &&f.active.as_deref().is_some_and(|v|v!=target&&version(v));
-        available.push(Available{source:if allowed{FORMULA}else{REVIEW}.into(),name:f.key.clone(),target:target.into()});
-        if allowed{safe.push(Update{source:PatchSource::HomebrewFormula,name:f.key.clone(),installed:f.active.clone().unwrap(),target:target.into(),rpm_pin:None})}
+        available.push(Available{source:if allowed{FORMULA}else{REVIEW}.into(),name:f.key.clone(),target:target.into(),cask_pin:None});
+        if allowed{safe.push(Update{source:PatchSource::HomebrewFormula,name:f.key.clone(),installed:f.active.clone().unwrap(),target:target.into(),rpm_pin:None,cask_pin:None})}
     }
     for row in array(outdated,"casks")?{
         let n=row["name"].as_str().ok_or("Invalid outdated Cask name")?;
@@ -144,7 +146,7 @@ fn parse_updates(arch:&str,raw:&Value,outdated:&Value,formulae:&[Formula],casks:
         if matches.len()!=1{continue}
         let c=matches[0];if !versions.contains(&c.installed)||c.installed==target{continue}
         if !seen.insert((CASK,c.key.clone())){return Err("Duplicate outdated Cask".into())}
-        available.push(Available{source:CASK.into(),name:c.key.clone(),target:target.into()});
+        available.push(Available{source:CASK.into(),name:c.key.clone(),target:target.into(),cask_pin:None});
     }
     if available.len()>=MAX_PACKAGES{return Err("Homebrew candidate record limit".into())}
     Ok((available,safe))
@@ -158,6 +160,7 @@ const SCOPES:[Scope;2]=[
 ];
 pub fn native_scope()->Option<Scope>{SCOPES.into_iter().find(|s|s.arch==std::env::consts::ARCH&&Path::new(s.brew).is_file())}
 impl Scope{
+    pub fn prefix(self)->&'static str{self.prefix}
     pub fn command(self,args:&[&str])->Command{
         // The architecture and absolute brew path come from the local
         // platform, never from a remote executable or shell fragment.
@@ -204,24 +207,25 @@ impl Scope{
             }
         }
         snapshot.native_ok=native&&snapshot.updates_ok&&leaves.is_some();
+        if native{super::cask::enrich(self,&raw,&mut snapshot).await;}
         Ok(snapshot)
     }
 }
 pub async fn collect(i:&mut Inventory){
-    use super::{add,candidate,status};
+    use super::status;
     let mut native_seen=false;let mut native_ok=false;let mut native_updates=false;let mut native_ready=false;
-    let mut all_ok=true;let mut any=false;let mut casks_ok=true;
+    let mut cask_native=false;let mut all_ok=true;let mut any=false;let mut casks_ok=true;
     for scope in SCOPES{
         if !Path::new(scope.brew).is_file(){continue}
         any=true;let native=scope.arch==std::env::consts::ARCH;
         if native{native_seen=true}
         let tag=if scope.arch=="aarch64"{"homebrew_arm64"}else{"homebrew_intel"};
-        match timeout(Duration::from_secs(135),scope.snapshot()).await{
+        match timeout(Duration::from_secs(190),scope.snapshot()).await{
             Ok(Ok(s))=>{
-                if native{native_ok=true;native_updates=s.updates_ok;native_ready=s.native_ok}
+                if native{native_ok=true;native_updates=s.updates_ok;native_ready=s.native_ok;cask_native=s.cask_native_ok}
                 if !s.updates_ok{casks_ok=false}
-                for p in &s.packages{add(i,&p.source,&p.name,&p.version)}
-                for a in &s.available{candidate(i,&a.source,&a.name,&a.target)}
+                for p in &s.packages{if i.packages.len()<MAX_PACKAGES{i.packages.push(p.clone())}}
+                for a in &s.available{if i.available.len()<MAX_PACKAGES{i.available.push(a.clone())}}
                 status(i,tag,if s.updates_ok{"ok"}else{"unavailable"},"Installed Formula/Cask receipts and local offered versions; prefix-scoped");
             },
             _=>{all_ok=false;casks_ok=false;status(i,tag,"unavailable","Homebrew inventory failed or timed out")}
@@ -229,9 +233,11 @@ pub async fn collect(i:&mut Inventory){
     }
     status(i,FORMULA,if native_ok{"ok"}else if any{"unavailable"}else{"not_supported"},"Native active formula versions; retained kegs separately; other prefix review-only");
     status(i,"homebrew_formula_updates",if native_updates{"ok"}else if native_seen{"unavailable"}else{"not_supported"},"Homebrew outdated JSON; no forced update or greedy Cask scan");
-    status(i,"homebrew_native",if native_ready{"ok"}else if native_seen{"unavailable"}else{"not_supported"},"Pilot: core CLI formula, explicit local consent, no dependency changes; no Cask execution");
+    status(i,"homebrew_native",if native_ready{"ok"}else if native_seen{"unavailable"}else{"not_supported"},"Pilot: core CLI formula, explicit local consent, no dependency changes; Formula only");
     status(i,CASK,if !any{"not_supported"}else if all_ok{"ok"}else{"unavailable"},"Homebrew Cask receipts, may differ from self-updated app bundle");
-    status(i,"homebrew_cask_updates",if !any{"not_supported"}else if casks_ok{"ok"}else{"unavailable"},"Review-only Cask catalogue; no greedy/latest or automatic installers");
+    status(i,super::cask::APP,if native_ok{"ok"}else if native_seen{"unavailable"}else{"not_supported"},"Native Cask receipt and matching bundle metadata/signing identity; full signature checked during installation");
+    for tag in ["homebrew_cask_app_updates","homebrew_cask_native"]{status(i,tag,if cask_native{"ok"}else if native_seen{"unavailable"}else{"not_supported"},"App-only Cask pilot, exact signed bundle and archive evidence; no privileged installers");}
+    status(i,"homebrew_cask_updates",if !any{"not_supported"}else if casks_ok{"ok"}else{"unavailable"},"Cask catalogue including review-only receipts; no greedy/latest");
 }
 
 // Verify the entire installed Homebrew prefix, not just the requested target.

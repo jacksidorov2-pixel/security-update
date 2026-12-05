@@ -84,7 +84,7 @@ fn parse_summary(raw:&str,trusted:Option<&BTreeSet<String>>)->Option<Plan>{
                 if a.contains_key("edition-old")||a.contains_key("arch-old"){return None}
                 String::new()
             };
-            if rows.len()>=patch::MAX_PLAN||rows.insert(key.clone(),Update{source:PatchSource::Rpm,name:key,installed,target,rpm_pin:None}).is_some(){return None}
+            if rows.len()>=patch::MAX_PLAN||rows.insert(key.clone(),Update{source:PatchSource::Rpm,name:key,installed,target,rpm_pin:None,cask_pin:None}).is_some(){return None}
         }else if path.len()==4&&path[1]=="install-summary"{
             if name!="description"{return None}
         }else if path.iter().any(|x|x=="install-summary"){return None}
