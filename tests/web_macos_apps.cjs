@@ -39,5 +39,14 @@ for(const pref of [null,{major:26,keep_current:true},{major:26,keep_current:fals
   if(btn){btn.click();assert.deepEqual(majorApproved.u,major)}
 }
 const blocked=E('div');drawUpdates(blocked,{id:'revoked',platform:'macos',approval:'approved',revoked:true},{...mac,macos_major_policy:{major:26,keep_current:false}});assert.ok(!flatten(blocked).some(e=>e.textContent==='Одобрить мажорный переход'));
+const mau={name:'Microsoft Word',scope:'global',relative_path:'Microsoft Word.app',bundle_id:'com.microsoft.Word',team_id:'UBF8T346G9',signature:'signed_metadata',origin:'unattributed',short_version:'16.39.0',build_version:'16.39.20071300',microsoft_update:{app_id:'MSWD2019',installed:'16.39.0@20071300',target:'16.40@20081000'}};
+const offer={source:'microsoft_office_review',name:'MSWD2019',target:mau.microsoft_update.target};
+const office={...inv,mac_apps:[mau],available:[offer],sources:[{source:'microsoft_office_catalog',state:'ok'}]};
+detail={eligible_updates:[{...offer,installed:mau.microsoft_update.installed}]};
+const m=E('div');drawUpdates(m,{id:'mac-office',platform:'macos',approval:'approved'},office);
+assert.ok(contents(m).includes('Microsoft Word'));assert.ok(contents(m).includes('16.39.0@20071300'));assert.ok(contents(m).includes('16.40@20081000'));
+assert.ok(contents(m).includes('только обзор'));assert.equal(flatten(m).filter(e=>e.type==='checkbox').length,0);
+assert.equal(flatten(m).find(e=>e.textContent==='Одобрить все обновления').disabled,true);
+const mi=E('div');drawMacApps(mi,office);assert.ok(contents(mi).includes('подпись Microsoft проверена'));
 console.log('PASS: macOS inventory filtering, literal app names, regional review and no approval controls for App Store');
 `,ctx);

@@ -45,7 +45,8 @@ pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):P
                 let names: BTreeSet<_>=i.available.iter().map(|p|(&p.source,&p.name)).collect();
                 i.packages.retain(|p|names.contains(&(&p.source,&p.name)));
                 let store_keys:BTreeSet<_>=i.available.iter().filter(|p|p.source==isec_update_center::inventory::macos_apps::STORE_REVIEW).map(|p|p.name.as_str()).collect();
-                i.mac_apps.retain(|a|a.store_key().is_some_and(|key|store_keys.contains(key.as_str())));
+                let mau_keys:BTreeSet<_>=i.available.iter().filter(|p|p.source==isec_update_center::inventory::mau::SOURCE).map(|p|p.name.as_str()).collect();
+                i.mac_apps.retain(|a|a.store_key().is_some_and(|key|store_keys.contains(key.as_str()))||a.microsoft_update.as_ref().is_some_and(|o|mau_keys.contains(o.app_id.as_str())));
             }}
             if section=="updates"{json!({"inventory":inv,"eligible_updates":eligible,"app_store_updates":store,"macos_major_updates":major})}else{json!({"inventory":inv})}
         }).await.map_err(|_|bad("inventory view failed"))?;

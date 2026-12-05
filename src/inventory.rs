@@ -7,6 +7,7 @@ pub mod apple;
 pub mod homebrew;
 pub mod cask;
 pub mod macos_apps;
+pub mod mau;
 
 /// Shared distribution gate for the read-only local Zypper diagnostic.
 pub fn zypper_distro(id:Option<&str>)->bool{zypper::distro(id)}
@@ -333,6 +334,7 @@ async fn macos(i:&mut Inventory,store_enabled:bool){
     i.sources.extend(apple_inventory.sources);
     for a in apple_inventory.available{if i.available.len()<MAX_PACKAGES{i.available.push(a)}}
     macos_apps::collect(i,&brew,store_enabled).await;
+    mau::collect(i).await;
 }
 pub async fn identity()->Inventory{
     let platform=if cfg!(target_os="macos"){Platform::Macos}else{Platform::Linux};
