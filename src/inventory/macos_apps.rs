@@ -201,10 +201,13 @@ async fn plist(path:&Path)->Option<(Option<String>,Option<String>,Option<String>
         }
     }
     // Some real plists contain date/data values not representable in JSON.
+    let id_args=["-extract","CFBundleIdentifier","raw","-o","-",p];
+    let version_args=["-extract","CFBundleShortVersionString","raw","-o","-",p];
+    let build_args=["-extract","CFBundleVersion","raw","-o","-",p];
     let (id,v,b)=tokio::join!(
-        text("/usr/bin/plutil",&["-extract","CFBundleIdentifier","raw","-o","-",p],4),
-        text("/usr/bin/plutil",&["-extract","CFBundleShortVersionString","raw","-o","-",p],4),
-        text("/usr/bin/plutil",&["-extract","CFBundleVersion","raw","-o","-",p],4));
+        text("/usr/bin/plutil",&id_args,4),
+        text("/usr/bin/plutil",&version_args,4),
+        text("/usr/bin/plutil",&build_args,4));
     if id.is_none()&&v.is_none()&&b.is_none(){return None}
     Some((id.filter(|v|bundle_id(v)),v.filter(|v|valid_text(v,200)),b.filter(|v|valid_text(v,200))))
 }
