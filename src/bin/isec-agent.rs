@@ -11,6 +11,7 @@ use uuid::Uuid;
 type Error=Box<dyn std::error::Error+Send+Sync>;
 #[path="isec-agent/native.rs"] mod native;
 #[path="isec-agent/macos_native.rs"] mod macos_native;
+#[path="isec-agent/major_policy.rs"] mod major_policy;
 #[path="isec-agent/homebrew_native.rs"] mod homebrew_native;
 #[path="isec-agent/homebrew_cask_native.rs"] mod homebrew_cask_native;
 #[path="isec-agent/rpm_native.rs"] mod rpm_native;
@@ -47,7 +48,7 @@ impl Agent {
         println!("{}: {count} installed records",if initial{"Initial macOS inventory sent"}else{"Inventory sent"});
         Ok(())
     }
-    async fn send_inventory(&self)->Result<(),Error>{
+    async fn send_inventory(&self,ask:bool)->Result<(),Error>{
         let _guard=self.inventory_gate.lock().await;let _process=self.process_inventory_lock().await?;
         if cfg!(target_os="macos"){
             // Explicit false only: an older server may omit the field. Never
@@ -60,11 +61,13 @@ impl Agent {
             }
             println!("Collecting full macOS inventory (applications and Apple catalogue)");
         }
-        let snapshot=tokio::time::timeout(Duration::from_secs(600),inventory::collect_with_store(self.config.macos_app_store_catalog)).await?;
-        self.post_snapshot(&snapshot,false).await
+        let mut snapshot=tokio::time::timeout(Duration::from_secs(600),self.collect_snapshot(self.config.macos_app_store_catalog)).await?;
+        self.post_snapshot(&snapshot,false).await?;
+        if ask {match self.ask_major_if_needed(&mut snapshot).await{Ok(true)=>self.post_snapshot(&snapshot,false).await?,Ok(false)=>{},Err(e)=>eprintln!("macOS compatibility question unavailable: {e}")}}
+        Ok(())
     }
     async fn finish(&self,lease:&Lease,outcome:Outcome,code:Option<i32>,message:&str)->Result<(),Error>{let r=JobResult{nonce:lease.nonce.clone(),outcome,exit_code:code,message:message.into()};let path=format!("/jobs/{}/result",lease.id);let mut last=None;for delay in [0,2,5,10]{if delay>0{sleep(Duration::from_secs(delay)).await}let response:Result<Value,Error>=self.call(Method::POST,&path,Some(&r)).await;match response{Ok(_)=>return Ok(()),Err(e)=>last=Some(e)}}Err(last.unwrap_or_else(||"result delivery failed".into()))}
-    async fn poll(&self)->Result<(),Error>{let job:Option<Lease>=self.call(Method::POST,"/poll",Some(&json!({}))).await?;if let Some(job)=job{if Uuid::parse_str(&job.id).is_err()||job.expires_at<now(){return Err("invalid or expired task lease".into())}match job.kind{JobKind::Scan=>match self.send_inventory().await{Ok(())=>self.finish(&job,Outcome::Scanned,None,"Inventory received by server").await?,Err(e)=>{eprintln!("Scan inventory failed: {e}");self.finish(&job,Outcome::Failed,None,"Inventory collection or delivery failed; see local agent log").await?}},JobKind::RequestUpdate=>{println!("Устаревшее задание обновления не выполняется; назначьте точные версии через новый портал.");self.finish(&job,Outcome::AwaitingUser,None,"Legacy task ignored; use exact package assignments").await?}}}Ok(())}
+    async fn poll(&self,ask:bool)->Result<(),Error>{let job:Option<Lease>=self.call(Method::POST,"/poll",Some(&json!({}))).await?;if let Some(job)=job{if Uuid::parse_str(&job.id).is_err()||job.expires_at<now(){return Err("invalid or expired task lease".into())}match job.kind{JobKind::Scan=>match self.send_inventory(ask).await{Ok(())=>self.finish(&job,Outcome::Scanned,None,"Inventory received by server").await?,Err(e)=>{eprintln!("Scan inventory failed: {e}");self.finish(&job,Outcome::Failed,None,"Inventory collection or delivery failed; see local agent log").await?}},JobKind::RequestUpdate=>{println!("Устаревшее задание обновления не выполняется; назначьте точные версии через новый портал.");self.finish(&job,Outcome::AwaitingUser,None,"Legacy task ignored; use exact package assignments").await?}}}Ok(())}
 }
 // Cross-process lock for the Mac LaunchAgent and Terminal. Separate file
 // handles are advisory-locked until the snapshot/install/report is complete.
@@ -140,7 +143,7 @@ async fn enroll(mut args:impl Iterator<Item=String>)->Result<(),Error>{
     if answer.get("device_id").and_then(Value::as_str)!=Some(cfg.device_id.as_str())||!matches!(state,"approved"|"pending"){return Err("invalid enrollment response".into())}
     std::fs::hard_link(&pending,&path)?;std::fs::remove_file(&pending)?;
     println!("Устройство зарегистрировано: {}",cfg.device_id);
-    if state=="pending"{println!("Ожидает одобрения в портале. Запустите агент в фоновом режиме.")}else{println!("Устройство одобрено. Конфигурация сохранена.");if !defer_inventory{if let Err(e)=agent.send_inventory().await{eprintln!("Первая инвентаризация не отправлена; повторится при запуске агента: {e}")}}}
+    if state=="pending"{println!("Ожидает одобрения в портале. Запустите агент в фоновом режиме.")}else{println!("Устройство одобрено. Конфигурация сохранена.");if !defer_inventory{if let Err(e)=agent.send_inventory(false).await{eprintln!("Первая инвентаризация не отправлена; повторится при запуске агента: {e}")}}}
     Ok(())
 }
 fn unprivileged()->Result<(),Error>{if !cfg!(any(target_os="linux",target_os="macos")){return Err("only Linux and macOS are supported".into())}let id=if Path::new("/usr/bin/id").is_file(){"/usr/bin/id"}else{"/bin/id"};let r=std::process::Command::new(id).arg("-u").output()?;if !r.status.success()||String::from_utf8_lossy(&r.stdout).trim()=="0"{return Err("do not start the agent as root; run under the employee or a dedicated unprivileged account".into())}Ok(())}
@@ -170,9 +173,9 @@ fn config_arg(command:&str,mut args:impl Iterator<Item=String>,mac:bool)->Result
         let identity=std::hint::black_box(concat!("\0ISEC-AGENT-IDENTITY-V1:",env!("CARGO_PKG_VERSION"),"\0"));
         let v=identity.strip_prefix(isec_update_center::release::IDENTITY_PREFIX).and_then(|v|v.strip_suffix('\0')).ok_or("invalid embedded agent identity")?;
         println!("{v}");return Ok(())
-    }if command=="inventory-json"{unprivileged()?;let store=match args.next().as_deref(){None=>true,Some("--no-store-catalog") if args.next().is_none()=>false,_=>return Err("unexpected arguments".into())};println!("{}",serde_json::to_string(&inventory::collect_with_store(store).await)?);return Ok(())}if command=="managed-health"{if args.next().is_some(){return Err("managed-health accepts no arguments".into())}return self_update::health()}if command=="managed-migrate"{if args.next().is_some(){return Err("managed-migrate accepts no arguments".into())}return self_update::migrate_legacy()}if command=="managed-update"{if args.next().is_some(){return Err("managed-update accepts no arguments".into())}return self_update::managed().await}if command=="help"||command=="--help"{println!("isec-agent enroll --server https://updates.example.internal --config /path/to/agent.json\nisec-agent run|once|pending|update|refresh --config /path/to/agent.json\ninventory-json [--no-store-catalog]\nmanaged-update (root system service only)\nplan-native-zypper --stdin-plan (local root, dry-run only)\nAPT/Snap/RPM/Flatpak/Apple softwareupdate installation requires explicit local consent and native authentication.");return Ok(())}if command=="apply-native-apple"{return macos_native::apply(args).await}if command=="apply-native-apt"{return native::apply_native(args).await}if command=="plan-native-rpm"{return native::plan_rpm(args).await}if command=="plan-native-zypper"{return native::plan_zypper(args).await}if command=="plan-native-flatpak"{return native::plan_flatpak(args).await}if command=="enroll"{unprivileged()?;return enroll(args).await}if !matches!(command.as_str(),"run"|"once"|"pending"|"update"|"refresh"){return Err("unknown command".into())}let p=config_arg(&command,args,cfg!(target_os="macos"))?;unprivileged()?;let mut agent=Agent::new(read_config(&p)?)?;
+    }if command=="inventory-json"{unprivileged()?;let store=match args.next().as_deref(){None=>true,Some("--no-store-catalog") if args.next().is_none()=>false,_=>return Err("unexpected arguments".into())};println!("{}",serde_json::to_string(&inventory::collect_with_store(store).await)?);return Ok(())}if command=="managed-health"{if args.next().is_some(){return Err("managed-health accepts no arguments".into())}return self_update::health()}if command=="managed-migrate"{if args.next().is_some(){return Err("managed-migrate accepts no arguments".into())}return self_update::migrate_legacy()}if command=="managed-update"{if args.next().is_some(){return Err("managed-update accepts no arguments".into())}return self_update::managed().await}if command=="help"||command=="--help"{println!("isec-agent enroll --server https://updates.example.internal --config /path/to/agent.json\nisec-agent run|once|pending|update|refresh|macos-policy --config /path/to/agent.json\ninventory-json [--no-store-catalog]\nmanaged-update (root system service only)\nplan-native-zypper --stdin-plan (local root, dry-run only)\nAPT/Snap/RPM/Flatpak/Apple softwareupdate installation requires explicit local consent and native authentication.");return Ok(())}if command=="apply-native-apple"{return macos_native::apply(args).await}if command=="apply-native-apt"{return native::apply_native(args).await}if command=="plan-native-rpm"{return native::plan_rpm(args).await}if command=="plan-native-zypper"{return native::plan_zypper(args).await}if command=="plan-native-flatpak"{return native::plan_flatpak(args).await}if command=="enroll"{unprivileged()?;return enroll(args).await}if !matches!(command.as_str(),"run"|"once"|"pending"|"update"|"refresh"|"macos-policy"){return Err("unknown command".into())}let p=config_arg(&command,args,cfg!(target_os="macos"))?;unprivileged()?;let mut agent=Agent::new(read_config(&p)?)?;
     if cfg!(target_os="macos"){let parent=p.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or(Path::new("."));agent.mac_lock=Some(parent.join("inventory.lock"));}
-    match command.as_str(){"once"=>{if agent.approved().await?{agent.send_inventory().await?;agent.poll().await?}else{println!("Ожидает одобрения в портале.")}},"pending"=>println!("{}",serde_json::to_string_pretty(&agent.patch_pending().await?)?),"update"=>agent.local_patch(true,&p).await?,"refresh"=>agent.refresh_indexes().await?,"run"=>{
+    match command.as_str(){"once"=>{if agent.approved().await?{agent.send_inventory(false).await?;agent.poll(false).await?}else{println!("Ожидает одобрения в портале.")}},"pending"=>println!("{}",serde_json::to_string_pretty(&agent.patch_pending().await?)?),"update"=>agent.local_patch(true,&p).await?,"refresh"=>agent.refresh_indexes().await?,"macos-policy"=>agent.change_major_policy().await?,"run"=>{
         println!("Background agent started (version {})",env!("CARGO_PKG_VERSION"));
         let installed=self_update::installed_path();
         let identity=installed.as_deref().and_then(self_update::executable_identity);
@@ -184,9 +187,9 @@ fn config_arg(command:&str,mut args:impl Iterator<Item=String>,mac:bool)->Result
             loop{
                 match worker.approved().await{
                     Ok(true)=>{
-                        if let Err(e)=worker.poll().await{eprintln!("Polling failed: {e}")}
+                        if let Err(e)=worker.poll(true).await{eprintln!("Polling failed: {e}")}
                         let t=now();if t.saturating_sub(last)>=worker.config.inventory_interval_seconds as i64{
-                            match worker.send_inventory().await{Ok(())=>last=t,Err(e)=>eprintln!("Inventory failed: {e}")}
+                            match worker.send_inventory(true).await{Ok(())=>last=t,Err(e)=>eprintln!("Inventory failed: {e}")}
                         }
                     },
                     Ok(false)=>{},

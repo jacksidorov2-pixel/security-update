@@ -75,6 +75,22 @@ pub(super) fn reconcile_store(c:&Connection,id:&str,i:&Inventory)->Result<(),Api
     }
     Ok(())
 }
+/// Revoke only unclaimed major plans when the employee's scoped choice
+/// no longer authorizes them. Never pretend to cancel a running native upgrade.
+pub(super) fn reconcile_major_preference(c:&Connection,id:&str,i:&Inventory)->Result<(),ApiError>{
+    if i.platform!=Platform::Macos{return Ok(())}
+    let mut q=c.prepare("SELECT id,plan FROM patch_assignments WHERE device_id=?1 AND status='awaiting_user'")?;
+    let rows=q.query_map([id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;drop(q);
+    for (job,raw) in rows{
+        let Ok(plan)=decode_plan(&raw)else{continue};
+        if !patch::is_major_plan(&plan){continue}
+        let allowed=isec_update_center::inventory::apple::allows_major(i)&&isec_update_center::inventory::apple::current_major(i)==isec_update_center::inventory::apple::major(&plan.updates[0].installed);
+        if allowed{continue}
+        c.execute("UPDATE patch_assignments SET status='cancelled',updated_at=?3,message='macOS major upgrade blocked: current employee compatibility answer missing or changed' WHERE device_id=?1 AND id=?2 AND status='awaiting_user'",params![id,job,now()])?;
+        audit(c,"agent","patch.major.blocked",id,&job)?;
+    }
+    Ok(())
+}
 pub(super) fn cancel_device(c:&Connection,id:&str)->Result<(),ApiError>{
     c.execute("UPDATE patch_assignments SET status='cancelled',message='Device revoked',updated_at=?2 WHERE device_id=?1 AND status IN ('awaiting_user','awaiting_operator','awaiting_store')",params![id,now()])?;Ok(())
 }
@@ -121,6 +137,7 @@ pub(super) fn approve_in(tx:&Connection,id:&str,plan:Option<Plan>,expected_revis
     let plan=plan.unwrap_or_else(||patch::available_plan(&inv));
     if plan.updates.is_empty(){return Err(conflict("no eligible exact update candidates"))}
     verify_plan(&plan,&inv)?;
+    if patch::has_major_update(&plan)&&(merge||actor!="admin"){return Err(conflict("macOS major upgrades require separate individual approval"))}
     if patch::is_store_plan(&plan)&&(merge||actor!="admin"){return Err(conflict("App Store requires separate single-device approval"))}
     if super::release_api::active(&tx,id)?{return Err(conflict("agent upgrade is active; finish or close it first"))}
     if inv.platform==Platform::Macos&&tx.query_row("SELECT count(*) FROM patch_assignments WHERE device_id=?1 AND status='reboot_required'",[id],|r|r.get::<_,i64>(0))?!=0{return Err(conflict("Apple update awaits restart/verification; finish or close the record first"))}
@@ -131,7 +148,7 @@ pub(super) fn approve_in(tx:&Connection,id:&str,plan:Option<Plan>,expected_revis
     if let Some((job,raw))=pending{
         if !merge{return Err(conflict("another update assignment is active or unresolved"))}
         if super::policy::is_policy_job(tx,&job)?{return Err(conflict("policy assignment pending; close it before changing scope manually"))}
-        let old=decode_plan(&raw)?;let mut combined:BTreeMap<_,_>=old.updates.iter().cloned().map(|u|((u.source,u.name.clone()),u)).collect();
+        let old=decode_plan(&raw)?;if patch::is_major_plan(&old){return Err(conflict("major macOS assignment cannot be merged with other updates"))}let mut combined:BTreeMap<_,_>=old.updates.iter().cloned().map(|u|((u.source,u.name.clone()),u)).collect();
         let count=combined.len();for mut u in plan.updates{
             let key=(u.source,u.name.clone());
             if let Some(v)=combined.get(&key){
@@ -160,11 +177,17 @@ pub(super) fn approve_in(tx:&Connection,id:&str,plan:Option<Plan>,expected_revis
 pub(super) async fn approve_plan(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(plan):Json<Plan>)->Api{
     admin(&s,&h)?;
     if plan.updates.iter().any(|u|u.source==patch::PatchSource::AppStoreManual){return Err(bad("use separate App Store approval"))}
+    if patch::has_major_update(&plan){return Err(bad("use separate macOS major upgrade approval"))}
     Ok(Json(approve_target(&s,&id,Some(plan),None,false)?))
 }
 pub(super) async fn approve_store(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(plan):Json<Plan>)->Api{
     admin(&s,&h)?;
     if !patch::is_store_plan(&plan)||!patch::valid_plan(&plan){return Err(bad("one supported App Store application required"))}
+    Ok(Json(approve_target(&s,&id,Some(plan),None,false)?))
+}
+pub(super) async fn approve_major(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(plan):Json<Plan>)->Api{
+    admin(&s,&h)?;
+    if !patch::is_major_plan(&plan)||!patch::valid_plan(&plan){return Err(bad("exact single macOS major upgrade required"))}
     Ok(Json(approve_target(&s,&id,Some(plan),None,false)?))
 }
 pub(super) async fn approve_all_device(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api{
@@ -205,6 +228,7 @@ pub(super) async fn claim(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(S
     let raw:Option<String>=tx.query_row("SELECT plan FROM patch_assignments WHERE id=?1 AND device_id=?2 AND status='awaiting_user'",params![job,id],|r|r.get(0)).optional()?;
     let plan=decode_plan(&raw.ok_or_else(||conflict("assignment no longer pending"))?)?;
     if plan!=input.plan{return Err(conflict("approved plan changed"))}
+    if patch::is_major_plan(&plan){let (inv,_)=latest(&tx,&id)?;verify_plan(&plan,&inv)?;}
     let store_revision=if patch::is_store_plan(&plan){
         let (inv,rev)=latest(&tx,&id)?;verify_plan(&plan,&inv)?;Some(rev)
     }else{None};

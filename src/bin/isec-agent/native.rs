@@ -39,6 +39,7 @@ fn apt_args(plan:&Plan,simulate:bool)->Vec<String>{
 fn display_plan(plan:&Plan)->String{
     let mut text=format!("Одобрено обновлений: {}\n\n",plan.updates.len());
     for u in &plan.updates{text.push_str(&format!("[{}] {}: {} → {}\n",u.source.as_str(),u.name,if u.installed.is_empty(){"новый пакет (зависимость)"}else{&u.installed},u.target));}
+    if patch::is_major_plan(plan){let u=&plan.updates[0];return format!("МАЖОРНОЕ обновление macOS: {} → {}\n\nТекущая версия не должна быть необходима для разработки или работы. Проверьте совместимость ПО, сохраните документы и резервную копию. Установка требует локальной системной авторизации; возможна перезагрузка. Подтвердите VPN или офисную сеть.",u.installed,u.target)}
     if patch::is_store_plan(plan){
         let u=&plan.updates[0];let name=inventory::macos_apps::manual_app(&u.name).unwrap_or("App Store");
         return format!("Ручное обновление App Store: {name} · {} → {}\n\nСохраните работу и закройте приложение. После согласия откроется штатный App Store. В разделе «Обновления» выберите только {name} версии {}. Не нажимайте «Обновить все». Если версия отличается, не устанавливайте её и сообщите ИБ. Агент не устанавливает приложения и не запрашивает пароль Apple ID. Целевая версия будет проверяться по инвентаризации в течение 24 часов.\nПодтвердите подключение к VPN или офисной сети.",u.installed,u.target,u.target)
@@ -350,7 +351,7 @@ impl Agent{
             if !cfg!(target_os="macos")||!self.config.macos_app_store_catalog||!super::macos_native::active_session().await||!io::stdin().is_terminal()||!io::stdout().is_terminal(){
                 return Err("App Store handoff requires an active local macOS Terminal and enabled catalogue".into())
             }
-            before=Some(tokio::time::timeout(Duration::from_secs(600),inventory::collect_with_store(true)).await?);
+            before=Some(tokio::time::timeout(Duration::from_secs(600),self.collect_snapshot(true)).await?);
             let snapshot=before.as_ref().ok_or("inventory unavailable")?;
             if !patch::matches_inventory(&lease.plan,snapshot){return Err("App Store identity, installed version or exact offer changed; scan and approve again".into())}
             self.post_snapshot(snapshot,false).await?;
@@ -380,6 +381,10 @@ impl Agent{
         if !manual&&assignment.next_reminder>now(){return Ok(())}
         Uuid::parse_str(&assignment.id)?;
         if !patch::valid_plan(&assignment.plan)||cfg!(target_os="macos")!=assignment.plan.updates.iter().all(|u|u.source.is_macos()){return Err("invalid assignment for local platform".into())}
+        if patch::is_major_plan(&assignment.plan)&&!self.local_major_allowed(&assignment.plan).await{
+            println!("Мажорное обновление macOS заблокировано локальным ответом. Отправляется актуальный снимок.");
+            self.send_inventory(false).await?;return Ok(())
+        }
         println!("Задание {} получено: {} пакетов",assignment.id,assignment.plan.updates.len());
         // LaunchAgent never performs privileged work or claims a lease.
         // A notification opens a real Terminal where the employee sees the
@@ -429,8 +434,8 @@ impl Agent{
         let lease:Claim=self.call(Method::POST,&format!("/patches/{}/claim",assignment.id),Some(&json!({"consent":true,"network_confirmed":true,"plan":assignment.plan}))).await?;
         if lease.id!=assignment.id||lease.plan!=assignment.plan||!valid_text(&lease.nonce,128){return Err("invalid patch lease".into())}
         if patch::is_store_plan(&lease.plan){return self.local_store_handoff(&lease).await}
-        let before=tokio::time::timeout(Duration::from_secs(600),inventory::collect_with_store(self.config.macos_app_store_catalog)).await.ok();
-        let preflight=if before.as_ref().is_some_and(|i|patch::matches_installed(&lease.plan,i)){
+        let before=tokio::time::timeout(Duration::from_secs(600),self.collect_snapshot(self.config.macos_app_store_catalog)).await.ok();
+        let preflight=if before.as_ref().is_some_and(|i|patch::matches_installed(&lease.plan,i)&&(!patch::is_major_plan(&lease.plan)||patch::matches_inventory(&lease.plan,i))){
             preflight(&lease.plan,true,Some(&ui)).await
         }else{Err("installed package state changed or inventory unavailable; re-scan and approve again".into())};
         let zypper=before.as_ref().is_some_and(|i|inventory::zypper_distro(i.distro_id.as_deref()))&&lease.plan.updates.iter().any(|u|u.source==PatchSource::Rpm);
@@ -481,7 +486,7 @@ impl Agent{
                 }
             }
         };
-        let after=tokio::time::timeout(Duration::from_secs(600),inventory::collect_with_store(self.config.macos_app_store_catalog)).await.ok();
+        let after=tokio::time::timeout(Duration::from_secs(600),self.collect_snapshot(self.config.macos_app_store_catalog)).await.ok();
         let verified=after.as_ref().is_some_and(|i|patch::plan_verified(&effective,i));
         if let Some(snapshot)=&after{
             if let Err(e)=self.call::<Value,_>(Method::POST,"/inventory",Some(snapshot)).await{eprintln!("Post-install inventory delivery failed: {e}")}
@@ -515,7 +520,7 @@ impl Agent{
         if cfg!(target_os="macos"){
             print!("Подключены к VPN или офисной сети? Проверить каталоги Apple и Homebrew без установки? [да/нет]: ");io::stdout().flush()?;
             let mut answer=String::new();io::stdin().read_line(&mut answer)?;
-            if matches!(answer.trim(),"да"|"Да"|"y"|"Y"|"yes"){self.send_inventory().await?}
+            if matches!(answer.trim(),"да"|"Да"|"y"|"Y"|"yes"){self.send_inventory(false).await?}
             return Ok(())
         }
         if !patch::apt_distro(inventory::identity().await.distro_id.as_deref()){return Err("APT-based Linux only".into())}
@@ -524,7 +529,7 @@ impl Agent{
         if !matches!(answer.trim(),"да"|"Да"|"y"|"Y"|"yes"){return Ok(())}
         let status=Command::new("/usr/bin/sudo").args(["/usr/bin/apt-get","-o","Acquire::AllowInsecureRepositories=false","update"]).status().await?;
         if !status.success(){return Err("APT index refresh failed".into())}
-        self.send_inventory().await
+        self.send_inventory(false).await
     }
 }
 #[cfg(test)]mod tests{

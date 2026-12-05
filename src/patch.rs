@@ -168,7 +168,7 @@ pub fn valid_update(u:&Update)->bool{
             &&snap_revision(&u.installed)!=snap_revision(&u.target),
         PatchSource::Rpm=>rpm_upgrade_name(&u.name)&&rpm_evr(&u.target)&&(u.installed.is_empty()||rpm_cmp(&u.target,&u.installed)==Some(Ordering::Greater)),
         PatchSource::FlatpakSystem|PatchSource::FlatpakUser=>flatpak_name(&u.name)&&flatpak_commit(&u.target)&&(flatpak_commit(&u.installed)||(u.installed.is_empty()&&runtime_name(&u.name))),
-        PatchSource::Apple=>crate::inventory::apple::upgrade(&u.name,&u.installed,&u.target),
+        PatchSource::Apple=>crate::inventory::apple::upgrade(&u.name,&u.installed,&u.target)||crate::inventory::apple::major_upgrade(&u.name,&u.installed,&u.target),
         PatchSource::HomebrewFormula=>crate::inventory::homebrew::approved_name(&u.name)&&crate::inventory::homebrew::version(&u.installed)&&crate::inventory::homebrew::version(&u.target),
         PatchSource::HomebrewCask=>crate::inventory::cask::upgrade(&u.name,&u.installed,&u.target),
         PatchSource::AppStoreManual=>crate::inventory::macos_apps::manual_upgrade(&u.name,&u.installed,&u.target)
@@ -177,10 +177,15 @@ pub fn valid_update(u:&Update)->bool{
 pub fn is_store_plan(p:&Plan)->bool{
     p.updates.len()==1&&p.updates[0].source==PatchSource::AppStoreManual
 }
+pub fn has_major_update(p:&Plan)->bool{
+    p.updates.iter().any(|u|u.source==PatchSource::Apple&&crate::inventory::apple::major_upgrade(&u.name,&u.installed,&u.target))
+}
+pub fn is_major_plan(p:&Plan)->bool{p.updates.len()==1&&has_major_update(p)}
 pub fn valid_plan(p: &Plan) -> bool {
     let mut names=BTreeSet::new();
     !p.updates.is_empty() && p.updates.len()<=MAX_PLAN
         && (!p.updates.iter().any(|u|u.source==PatchSource::AppStoreManual)||is_store_plan(p))
+        && (!has_major_update(p)||is_major_plan(p))
         && (!p.updates.iter().any(|u|u.source.is_macos())||p.updates.iter().all(|u|u.source.is_macos())) && p.updates.iter().all(|u|valid_update(u)&&names.insert((u.source,if u.source.is_flatpak(){u.name.split_once(':').unwrap().1}else{u.name.as_str()})))
         && p.updates.iter().filter(|u|matches!(u.source,PatchSource::Apt|PatchSource::Rpm)).map(|u|u.name.len()+u.target.len()+16).sum::<usize>()<=MAX_APT_ARG_BYTES
 }
@@ -257,12 +262,13 @@ pub fn available_plan(i:&Inventory)->Plan{
     Plan{updates:offered.into_iter().filter_map(|((source,name),target)|{
         let installed=installed.get(&(source.as_str(),name)).copied().flatten()?;let (target,pin)=target?;
         let u=Update{source,name:name.to_owned(),installed:installed.to_owned(),target:target.to_owned(),rpm_pin:None,cask_pin:pin.cloned()};
-        (valid_update(&u)&&cask_matches(i,&u,installed)&&(source!=PatchSource::Apt||debian_cmp(target,installed)==Some(Ordering::Greater))).then_some(u)
+        (valid_update(&u)&&!(source==PatchSource::Apple&&crate::inventory::apple::major_upgrade(name,installed,target))&&cask_matches(i,&u,installed)&&(source!=PatchSource::Apt||debian_cmp(target,installed)==Some(Ordering::Greater))).then_some(u)
     }).collect()}
 }
 pub fn matches_inventory(p: &Plan, i: &Inventory) -> bool {
     if !valid_plan(p){return false}
     if is_store_plan(p){return crate::inventory::macos_apps::manual_candidates(i).contains(&p.updates[0])}
+    if is_major_plan(p){return crate::inventory::apple::major_candidates(i).contains(&p.updates[0])}
     let candidates=available_plan(i);let exact:BTreeMap<_,_>=candidates.updates.iter().map(|u|((u.source,u.name.as_str()),u)).collect();
     p.updates.iter().all(|u|exact.get(&(u.source,u.name.as_str())).is_some_and(|v|v.installed==u.installed&&v.target==u.target&&v.cask_pin==u.cask_pin) && u.rpm_pin.as_ref().is_none_or(|_|!crate::inventory::zypper_distro(i.distro_id.as_deref())&&crate::vendor_evidence::pin_matches(i,u)))
 }
