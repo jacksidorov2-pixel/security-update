@@ -43,7 +43,7 @@ fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>)->Entry{
         let mut seen=BTreeSet::new();
         for a in &i.available{
             if !seen.insert((&a.source,&a.name,&a.target)){continue}
-            updates.push(CatalogItem{source:a.source.clone(),name:a.name.clone(),target:a.target.clone(),installed:(if a.source==isec_update_center::inventory::macos_apps::STORE_REVIEW{isec_update_center::inventory::macos_apps::installed_review(i,&a.name)}else{installed.get(&(a.source.as_str(),a.name.as_str())).copied().flatten()}).map(str::to_owned),candidate:exact.get(&(a.source.as_str(),a.name.as_str(),a.target.as_str())).map(|u|(**u).clone())});
+            updates.push(CatalogItem{source:a.source.clone(),name:a.name.clone(),target:a.target.clone(),installed:(if a.source==isec_update_center::inventory::macos_apps::STORE_REVIEW{isec_update_center::inventory::macos_apps::installed_review(i,&a.name)}else if a.source==isec_update_center::inventory::mau::SOURCE{isec_update_center::inventory::mau::installed_review(i,&a.name)}else{installed.get(&(a.source.as_str(),a.name.as_str())).copied().flatten()}).map(str::to_owned),candidate:exact.get(&(a.source.as_str(),a.name.as_str(),a.target.as_str())).map(|u|(**u).clone())});
         }
     }
     let apt:BTreeMap<_,_>=candidates.updates.iter().filter(|u|u.source==PatchSource::Apt).map(|u|(u.name.as_str(),u)).collect();

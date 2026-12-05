@@ -59,6 +59,7 @@ pub struct Application{
     pub origin:Origin,pub store_receipt:bool,pub store_id:Option<String>,
     pub homebrew_receipt:Option<HomebrewReceipt>,pub store_catalog:Option<StoreObservation>,
     #[serde(default,skip_serializing_if="is_false")] pub apple_signature_verified:bool,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub microsoft_update:Option<super::mau::Observation>,
 }
 #[derive(Debug,Clone)]
 pub(super) struct BrewPath{pub path:PathBuf,pub receipt:HomebrewReceipt}
@@ -298,7 +299,7 @@ async fn inspect(p:BundlePath)->Option<(PathBuf,Application)>{
     let name=Path::new(&p.relative).file_stem()?.to_str()?.to_owned();
     let origin=if p.scope==Scope::System{Origin::System}else if receipt{Origin::AppStoreReceipt}else{Origin::Unattributed};
     let mut a=Application{name,scope:p.scope,relative_path:p.relative,bundle_id:id,short_version:short,build_version:build,
-        signature:sig.0,team_id:sig.1,signer:sig.2,origin,store_receipt:receipt,store_id:sid,homebrew_receipt:None,store_catalog:None,apple_signature_verified:false};
+        signature:sig.0,team_id:sig.1,signer:sig.2,origin,store_receipt:receipt,store_id:sid,homebrew_receipt:None,store_catalog:None,apple_signature_verified:false,microsoft_update:None};
     if manual_identity(&a){
         a.apple_signature_verified=apple_signed_bundle(&p.path,a.bundle_id.as_deref().unwrap_or("")).await;
     }
@@ -461,7 +462,7 @@ pub(super) async fn collect(i:&mut Inventory,brew:&[BrewPath],store_enabled:bool
 
 #[cfg(test)]mod tests{
     use super::*;use serde_json::json;
-    fn app()->Application{Application{name:"Demo".into(),scope:Scope::Global,relative_path:"Demo.app".into(),bundle_id:Some("org.example.demo".into()),short_version:Some("1.9".into()),build_version:Some("123".into()),signature:Signature::SignedMetadata,team_id:Some("AB12345678".into()),signer:Some("Developer ID Application: Demo".into()),origin:Origin::AppStoreReceipt,store_receipt:true,store_id:Some("1234567".into()),homebrew_receipt:None,store_catalog:None,apple_signature_verified:false}}
+    fn app()->Application{Application{name:"Demo".into(),scope:Scope::Global,relative_path:"Demo.app".into(),bundle_id:Some("org.example.demo".into()),short_version:Some("1.9".into()),build_version:Some("123".into()),signature:Signature::SignedMetadata,team_id:Some("AB12345678".into()),signer:Some("Developer ID Application: Demo".into()),origin:Origin::AppStoreReceipt,store_receipt:true,store_id:Some("1234567".into()),homebrew_receipt:None,store_catalog:None,apple_signature_verified:false,microsoft_update:None}}
     #[test]fn identities_and_catalog(){
         let mut a=app();assert!(valid_app(&a,"15.2"));assert_eq!(a.store_key().unwrap(),"1234567:org.example.demo");
         let req=BTreeMap::from([("1234567".into(),"org.example.demo".into())]);
