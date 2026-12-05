@@ -36,6 +36,7 @@ pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):P
         let value=tokio::task::spawn_blocking(move||{
             let mut inv=raw.and_then(|r|serde_json::from_str::<Inventory>(&r).ok());
             let eligible=if section=="updates"{inv.as_ref().map(|i|isec_update_center::patch::available_plan(i).updates).unwrap_or_default()}else{vec![]};
+            let major=if section=="updates"{inv.as_ref().map(isec_update_center::inventory::apple::major_candidates).unwrap_or_default()}else{vec![]};
             let store=if section=="updates"{inv.as_ref().map(isec_update_center::inventory::macos_apps::manual_candidates).unwrap_or_default()}else{vec![]};
             if let Some(i)=inv.as_mut(){i.apt_evidence.clear();i.rpm_advisories.clear();i.rpm_candidate_evidence.clear();if section=="inventory"{i.available.clear();i.rpm_candidate_origins.clear()}else{
                 let allowed=isec_update_center::vendor_evidence::rpm_repos(i);
@@ -46,7 +47,7 @@ pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):P
                 let store_keys:BTreeSet<_>=i.available.iter().filter(|p|p.source==isec_update_center::inventory::macos_apps::STORE_REVIEW).map(|p|p.name.as_str()).collect();
                 i.mac_apps.retain(|a|a.store_key().is_some_and(|key|store_keys.contains(key.as_str())));
             }}
-            if section=="updates"{json!({"inventory":inv,"eligible_updates":eligible,"app_store_updates":store})}else{json!({"inventory":inv})}
+            if section=="updates"{json!({"inventory":inv,"eligible_updates":eligible,"app_store_updates":store,"macos_major_updates":major})}else{json!({"inventory":inv})}
         }).await.map_err(|_|bad("inventory view failed"))?;
         return Ok(Json(value))
     }

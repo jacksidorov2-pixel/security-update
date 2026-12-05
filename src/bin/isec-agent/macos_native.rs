@@ -23,7 +23,7 @@ pub(super) fn apple_plan(plan:&Plan)->bool{
 pub(super) async fn preflight(plan:&Plan)->Result<(),Error>{
     if !cfg!(target_os="macos")||!apple_plan(plan){return Err("invalid Apple update plan".into())}
     check_helper()?;
-    inventory::apple::resolve(plan).await.map_err(|e|->Error{e.into()})?;
+    inventory::apple::resolve(plan,patch::is_major_plan(plan)).await.map_err(|e|->Error{e.into()})?;
     Ok(())
 }
 pub(super) async fn elevate(plan:&Plan)->Result<(i32,String),Error>{
@@ -48,7 +48,17 @@ pub(super) async fn apply(mut args:impl Iterator<Item=String>)->Result<(),Error>
     let id=Command::new("/usr/bin/id").arg("-u").output().await?;
     if !id.status.success()||String::from_utf8_lossy(&id.stdout).trim()!="0"{return Err("Apple helper requires local administrator authorization".into())}
     check_helper()?;
-    let labels=inventory::apple::resolve(&plan).await?;
+    // A privileged helper cannot bypass the employee's major-upgrade choice.
+    // Even direct local invocation requires a fresh explicit answer.
+    let major=patch::is_major_plan(&plan);
+    if major{
+        let u=&plan.updates[0];
+        println!("Переход на новую мажорную версию macOS: {} → {}.",u.installed,u.target);
+        print!("Подтверждаете, что текущая мажорная версия не нужна для разработки или работы и разрешаете этот переход? [да/нет]: ");io::stdout().flush()?;
+        let mut answer=String::new();io::stdin().read_line(&mut answer)?;
+        if answer.trim().to_lowercase()!="да"{return Err("Major Apple upgrade not authorized locally".into())}
+    }
+    let labels=inventory::apple::resolve(&plan,major).await?;
     // The label is locally selected from the current Apple catalogue, never
     // provided as a command/option. Native verification remains enabled.
     // No --all, --restart, --force, --stdinpass, --agree-to-license.

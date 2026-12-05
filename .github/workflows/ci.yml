@@ -43,6 +43,7 @@ jobs:
       - run: python3 tests/risk_smoke.py
       - run: python3 tests/linux_expansion_smoke.py
       - run: python3 tests/macos_smoke.py
+      - run: python3 tests/macos_major_smoke.py
       - run: python3 tests/homebrew_smoke.py
       - run: python3 tests/homebrew_cask_smoke.py
       - run: python3 tests/macos_apps_smoke.py
@@ -178,6 +179,7 @@ jobs:
       - run: cargo test --all-targets
       - run: cargo build --bins
       - run: python3 tests/macos_smoke.py
+      - run: python3 tests/macos_major_smoke.py
       - run: python3 tests/homebrew_smoke.py
       - run: python3 tests/homebrew_cask_smoke.py
       - run: python3 tests/macos_apps_smoke.py

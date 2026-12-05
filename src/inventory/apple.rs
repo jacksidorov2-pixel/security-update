@@ -1,6 +1,6 @@
 //! Exact Apple Software Update catalogue and independently observed versions.
-//! Only normal in-major macOS and Safari upgrades are actionable. Unknown
-//! products, major upgrades, forced restarts and ambiguous labels stay read-only.
+//! In-major macOS and Safari updates remain ordinary candidates. Major macOS
+//! offers are separate, exact, and require a current local compatibility choice.
 use super::{add,candidate,run,status,Inventory};
 use std::collections::{BTreeMap,BTreeSet};
 
@@ -33,6 +33,45 @@ pub fn upgrade(name:&str,old:&str,new:&str)->bool{
         "Safari"=>match (version_parts(old),version_parts(new)){(Some(o),Some(n))=>n>o,_=>false},
         _=>false
     }
+}
+pub const MAJOR_REVIEW:&str="apple_major_review";
+#[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MajorPreference{pub major:u32,pub keep_current:bool}
+pub fn major(v:&str)->Option<u32>{Some(version_parts(os_parts(v)?.0)?[0])}
+pub fn major_upgrade(name:&str,old:&str,new:&str)->bool{
+    name=="macOS"&&matches!((major(old),major(new)),(Some(o),Some(n)) if o>0&&n>o)
+}
+pub fn current_major(i:&Inventory)->Option<u32>{
+    if i.platform!=crate::Platform::Macos||!i.sources.iter().any(|s|s.source=="apple"&&s.state=="ok"){return None}
+    let mut rows=i.packages.iter().filter(|p|p.source=="apple"&&p.name=="macOS");
+    let row=rows.next()?;if rows.next().is_some(){return None}
+    let major=major(&row.version)?;
+    (major>0&&version_parts(&i.os_version).is_some_and(|parts|parts[0]==major)).then_some(major)
+}
+pub fn valid_preference(i:&Inventory)->bool{
+    i.macos_major_policy.as_ref().is_none_or(|p|crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,8,9))&&current_major(i)==Some(p.major))
+}
+pub fn allows_major(i:&Inventory)->bool{
+    valid_preference(i)&&i.macos_major_policy.as_ref().is_some_and(|p|!p.keep_current)
+}
+pub fn major_candidates(i:&Inventory)->Vec<crate::patch::Update>{
+    use crate::patch::{self,PatchSource,Update};
+    if !allows_major(i)||!patch::supported_source(i,PatchSource::Apple){return vec![]}
+    let Some(old)=i.packages.iter().find(|p|p.source=="apple"&&p.name=="macOS").map(|p|p.version.as_str())else{return vec![]};
+    let mut counts=BTreeMap::<&str,usize>::new();
+    for a in i.available.iter().filter(|a|a.source==MAJOR_REVIEW&&a.name=="macOS"&&a.cask_pin.is_none()&&major_upgrade("macOS",old,&a.target)){
+        *counts.entry(&a.target).or_default()+=1;
+    }
+    counts.into_iter().filter(|(_,n)|*n==1).map(|(target,_)|Update{source:PatchSource::Apple,name:"macOS".into(),installed:old.into(),target:target.into(),rpm_pin:None,cask_pin:None}).collect()
+}
+pub fn has_major_offer(i:&Inventory)->bool{
+    let Some(current)=current_major(i)else{return false};
+    i.available.iter().any(|a|a.source==MAJOR_REVIEW&&a.name=="macOS"&&major(&a.target).is_some_and(|v|v>current))
+}
+pub async fn local_major()->Option<u32>{
+    if !cfg!(target_os="macos"){return None}
+    let installed=installed_versions().await;major(installed.get("macOS")?)
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Offer{pub label:String,pub title:String,pub version:String,pub restart:bool,pub action_known:bool}
@@ -118,9 +157,9 @@ pub async fn catalogue()->Result<Vec<Offer>,String>{
 }
 /// Select a unique exact native label for each update; reject ambiguous
 /// alternative versions/labels rather than silently choose one.
-pub fn select(plan:&crate::patch::Plan,offers:&[Offer],installed:&BTreeMap<&str,String>)->Option<Vec<String>>{
+pub fn select(plan:&crate::patch::Plan,offers:&[Offer],installed:&BTreeMap<&str,String>,allow_major:bool)->Option<Vec<String>>{
     use crate::patch::{valid_plan,PatchSource};
-    if !valid_plan(plan)||plan.updates.iter().any(|u|u.source!=PatchSource::Apple){return None}
+    if !valid_plan(plan)||(!allow_major&&crate::patch::is_major_plan(plan))||plan.updates.iter().any(|u|u.source!=PatchSource::Apple){return None}
     let mut labels=Vec::new();
     for u in &plan.updates{
         if installed.get(u.name.as_str())!=Some(&u.installed){return None}
@@ -130,10 +169,10 @@ pub fn select(plan:&crate::patch::Plan,offers:&[Offer],installed:&BTreeMap<&str,
     }
     Some(labels)
 }
-pub async fn resolve(plan:&crate::patch::Plan)->Result<Vec<String>,String>{
+pub async fn resolve(plan:&crate::patch::Plan,allow_major:bool)->Result<Vec<String>,String>{
     let installed=installed_versions().await;
     let offers=catalogue().await?;
-    select(plan,&offers,&installed).ok_or("Apple installed state or exact offered version changed; no installation started".into())
+    select(plan,&offers,&installed,allow_major).ok_or("Apple installed state or exact offered version changed; no installation started".into())
 }
 pub async fn collect_installed(i:&mut Inventory){
     let installed=installed_versions().await;
@@ -143,11 +182,15 @@ pub async fn collect_installed(i:&mut Inventory){
 pub async fn collect_updates(i:&mut Inventory){
     let installed:BTreeMap<String,String>=i.packages.iter().filter(|p|p.source=="apple").map(|p|(p.name.clone(),p.version.clone())).collect();
     let offers=match catalogue().await{Ok(v)=>v,Err(_)=>{status(i,"apple_updates","unavailable","Apple Software Update list failed or format not recognized");return}};
-    let mut exact=BTreeMap::<&str,Vec<String>>::new();
+    let mut exact=BTreeMap::<&str,Vec<String>>::new();let mut major_offers=BTreeMap::<String,Vec<Offer>>::new();
     for o in offers{
         // Catalogue rows must remain distinguishable from actionable exact
         // products. Never mark disappearance of a label as installation.
         if let Some((name,v))=o.exact(){
+            if installed.get(name).is_some_and(|old|major_upgrade(name,old,&v)){
+                major_offers.entry(v).or_default().push(o);
+                continue
+            }
             if installed.get(name).is_some_and(|old|upgrade(name,old,&v)){
                 exact.entry(name).or_default().push(v);
                 continue
@@ -155,11 +198,14 @@ pub async fn collect_updates(i:&mut Inventory){
         }
         candidate(i,"apple_catalog",&o.label,&o.version);
     }
+    for (v,offers) in major_offers{
+        if offers.len()==1{candidate(i,MAJOR_REVIEW,"macOS",&v)}else{for o in offers{candidate(i,"apple_catalog",&o.label,&o.version)}}
+    }
     for (name,vs) in exact{
         if vs.len()==1{candidate(i,"apple",name,&vs[0])}
         else{for v in vs{candidate(i,"apple_catalog",name,&v)}}
     }
-    status(i,"apple_updates","ok","Apple catalogue; only unique exact in-major macOS and Safari candidates are actionable");
+    status(i,"apple_updates","ok","Apple catalogue; ordinary in-major macOS/Safari and separate exact major upgrade review");
     status(i,"apple_native","ok","Interactive native Software Update, no automatic restart option");
 }
 #[cfg(test)]
@@ -177,11 +223,24 @@ mod tests{
         for v in [SAMPLE.replace("Version: 14.7.7, ",""),SAMPLE.replace("Safari18.6SonomaAuto-18.6","--all"),SAMPLE.replace("Command Line Tools for Xcode-16.2","Safari18.6SonomaAuto-18.6"),format!("{SAMPLE}Error: failed"),"Software Update Tool\n".into()]{assert!(parse_list(&v).is_none(),"{v}")}
         assert!(parse_list(&SAMPLE.replace("Action: restart","Action: shutdown")).unwrap()[1].exact().is_none());
     }
+    #[test]fn major_requires_separate_plan_and_permission(){
+        let mut p=plan();p.updates[0].target="15.6@24G84".into();
+        let rows=parse_list(SAMPLE).unwrap();let installed=BTreeMap::from([("macOS","14.7.2@23H311".into())]);
+        assert!(crate::patch::is_major_plan(&p));
+        assert!(crate::patch::valid_plan(&p));
+        assert!(select(&p,&rows,&installed,false).is_none());
+        assert_eq!(select(&p,&rows,&installed,true),Some(vec!["macOS Sequoia 15.6-24G84".into()]));
+        let mut duplicate=rows.clone();duplicate.push(rows[2].clone());assert!(select(&p,&duplicate,&installed,true).is_none());
+        let mut mixed=p.clone();mixed.updates.push(Update{source:PatchSource::Apple,name:"Safari".into(),installed:"18.2".into(),target:"18.6".into(),rpm_pin:None,cask_pin:None});assert!(!crate::patch::valid_plan(&mixed));
+        p.updates[0].target="15.6@24G85".into();assert!(select(&p,&rows,&installed,true).is_none());
+        assert!(major_upgrade("macOS","15.7.2@24G311","26.2@25C100"));
+        assert!(!major_upgrade("macOS","26.2@25C100","15.7.2@24G311"));
+    }
     #[test]fn compare_exact_label(){
         let rows=parse_list(SAMPLE).unwrap();let mut installed=BTreeMap::from([("macOS","14.7.2@23H311".into())]);
-        assert_eq!(select(&plan(),&rows,&installed),Some(vec!["macOS Sonoma 14.7.7-23H723".into()]));
-        let mut bad=rows.clone();bad.push(rows[1].clone());assert!(select(&plan(),&bad,&installed).is_none());
-        installed.insert("macOS","14.7.3@23H417".into());assert!(select(&plan(),&rows,&installed).is_none());
-        let mut p=plan();p.updates[0].target="14.7.7@23H724".into();assert!(select(&p,&rows,&installed).is_none());
+        assert_eq!(select(&plan(),&rows,&installed,false),Some(vec!["macOS Sonoma 14.7.7-23H723".into()]));
+        let mut bad=rows.clone();bad.push(rows[1].clone());assert!(select(&plan(),&bad,&installed,false).is_none());
+        installed.insert("macOS","14.7.3@23H417".into());assert!(select(&plan(),&rows,&installed,false).is_none());
+        let mut p=plan();p.updates[0].target="14.7.7@23H724".into();assert!(select(&p,&rows,&installed,false).is_none());
     }
 }
