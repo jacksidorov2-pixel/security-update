@@ -45,6 +45,7 @@ jobs:
       - run: python3 tests/macos_smoke.py
       - run: python3 tests/homebrew_smoke.py
       - run: python3 tests/homebrew_cask_smoke.py
+      - run: python3 tests/macos_apps_smoke.py
       - run: python3 tests/apple_advisory_smoke.py
       - run: python3 tests/release_targets_smoke.py
       - run: python3 tests/macos_linkage.py --self-test
@@ -72,6 +73,7 @@ jobs:
         timeout-minutes: 4
       - run: python3 tests/agent_delivery_smoke.py
       - run: node tests/web_views.cjs
+      - run: node tests/web_macos_apps.cjs
       - name: Verify real headless signed agent upgrade
         run: |
           cp Cargo.toml target/managed-test-Cargo.toml
@@ -177,6 +179,7 @@ jobs:
       - run: python3 tests/macos_smoke.py
       - run: python3 tests/homebrew_smoke.py
       - run: python3 tests/homebrew_cask_smoke.py
+      - run: python3 tests/macos_apps_smoke.py
       - run: python3 tests/apple_advisory_smoke.py
       - run: python3 tests/release_targets_smoke.py
       - name: Enforce portable Mach-O linkage and reject real Homebrew dylib fixture
@@ -200,7 +203,7 @@ jobs:
           plutil -lint deploy/ru.isec.update.updater.plist
           plutil -lint deploy/ru.isec.update.agent.plist
           python3 tests/macos_launchagent_render.py
-          target/debug/isec-agent inventory-json > /tmp/isec-macos-inventory.json
+          target/debug/isec-agent inventory-json --no-store-catalog > /tmp/isec-macos-inventory.json
           python3 - <<'PY'
           import json,subprocess
           i=json.load(open('/tmp/isec-macos-inventory.json'))
@@ -214,8 +217,13 @@ jobs:
           assert any(s['source']=='homebrew_cask' and s['state']=='ok' for s in i['sources']),i['sources']
           assert any(s['source']=='homebrew_cask_app' and s['state']=='ok' for s in i['sources']),i['sources']
           assert any(s['source']=='homebrew_formula_updates' and s['state'] in ('ok','unavailable') for s in i['sources']),i['sources']
+          assert any(a['scope']=='system' and a['bundle_id'] and a['short_version'] for a in i['mac_apps']),i['sources']
+          assert any(s['source']=='app_store_receipts' for s in i['sources']),i['sources']
+          assert any(s['source']=='app_store_catalog' and s['state']=='not_supported' and 'disabled' in s['detail'] for s in i['sources']),i['sources']
           print('Mac inventory:',i['os_version'],i['arch'],[(s['source'],s['state']) for s in i['sources']])
           PY
+      - name: Observe public Apple Mac catalogue (read-only, availability not a build gate)
+        run: cargo test --lib inventory::macos_apps::tests::live_public_mac_catalog -- --ignored --nocapture
       - name: Verify real launchd startup, legacy arguments and automatic macOS inventory delivery
         run: python3 tests/macos_inventory_delivery.py
         timeout-minutes: 12

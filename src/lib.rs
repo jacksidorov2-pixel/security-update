@@ -32,6 +32,7 @@ pub struct Inventory {
     pub hostname: String, pub os_version: String, pub arch: String,
     pub packages: Vec<Package>, pub available: Vec<Available>, pub sources: Vec<SourceStatus>,
     pub reboot_required: Option<bool>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")] pub mac_apps: Vec<inventory::macos_apps::Application>,
     #[serde(default)] pub distro_id: Option<String>,
     #[serde(default)] pub distro_version: Option<String>,
     #[serde(default)] pub native_apt: bool,
@@ -70,6 +71,7 @@ pub struct AgentConfig {
     #[serde(default)] pub updater_path: Option<String>,
     #[serde(default)] pub ca_certificate: Option<String>,
     #[serde(default)] pub updater_public_key: Option<String>,
+    #[serde(default="default_true",skip_serializing_if="is_true")] pub macos_app_store_catalog: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,12 +81,14 @@ pub struct EnrollmentRequest {
     pub agent_version: String, pub username: Option<String>,
     pub hardware_uuid: Option<String>,
 }
+fn default_true()->bool{true}
+fn is_true(v:&bool)->bool{*v}
 fn default_interval()->u64{60}
 fn default_inventory_interval()->u64{3600}
 /// Reject control characters and bound all user/agent-provided text.
 pub fn valid_text(s:&str, max:usize)->bool { !s.is_empty() && s.len()<=max && !s.chars().any(char::is_control) }
 pub fn valid_inventory(i:&Inventory)->bool {
-    i.protocol==PROTOCOL && vendor_evidence::valid(i) && valid_text(&i.hostname,253) && valid_text(&i.os_version,200) && valid_text(&i.arch,32) && valid_text(&i.agent_version,40)
+    i.protocol==PROTOCOL && inventory::macos_apps::valid_inventory(i) && vendor_evidence::valid(i) && valid_text(&i.hostname,253) && valid_text(&i.os_version,200) && valid_text(&i.arch,32) && valid_text(&i.agent_version,40)
         && i.distro_id.as_ref().is_none_or(|s|valid_text(s,40)) && i.distro_version.as_ref().is_none_or(|s|valid_text(s,40))
         && i.agent_release_key.as_ref().is_none_or(|key|release::valid_public_key(key))
         && i.packages.len()<=MAX_PACKAGES && i.available.len()<=MAX_PACKAGES && i.sources.len()<=40

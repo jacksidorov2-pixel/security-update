@@ -6,6 +6,7 @@ mod zypper;
 pub mod apple;
 pub mod homebrew;
 pub mod cask;
+pub mod macos_apps;
 
 /// Shared distribution gate for the read-only local Zypper diagnostic.
 pub fn zypper_distro(id:Option<&str>)->bool{zypper::distro(id)}
@@ -321,21 +322,17 @@ async fn linux(i:&mut Inventory){
     collect_flatpak(i).await;
     i.reboot_required=if Path::new("/run/reboot-required").exists()||Path::new("/var/run/reboot-required").exists(){Some(true)}else if i.sources.iter().any(|s|s.source=="apt"&&s.state=="ok"){Some(false)}else{None};
 }
-async fn macos_apps(i:&mut Inventory){
-    let mut roots=vec![std::path::PathBuf::from("/Applications"),std::path::PathBuf::from("/System/Applications")];if let Some(home)=std::env::var_os("HOME"){roots.push(std::path::PathBuf::from(home).join("Applications"))}
-    let mut files=Vec::new();let mut complete=true;for root in roots{match std::fs::read_dir(root){Ok(entries)=>{for entry in entries{match entry{Ok(entry)=>match entry.file_type(){Ok(ty)=>{if ty.is_dir()&&!ty.is_symlink()&&entry.path().extension().is_some_and(|x|x=="app"){files.push(entry.path())}},Err(_)=>complete=false},Err(_)=>complete=false}}},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(_)=>complete=false}}if files.len()>2000{complete=false}
-    for path in files.into_iter().take(2000){let plist=path.join("Contents/Info.plist");let Some(plist)=plist.to_str()else{complete=false;continue};let name=path.file_stem().and_then(|v|v.to_str()).unwrap_or("Unknown");if let Ok((0,v))=run("/usr/bin/plutil",&["-extract","CFBundleShortVersionString","raw","-o","-",plist],4).await{add(i,"app_bundle",name,v.trim())}else if let Ok((0,v))=run("/usr/bin/plutil",&["-extract","CFBundleVersion","raw","-o","-",plist],4).await{add(i,"app_bundle",name,v.trim())}else{complete=false}}
-    status(i,"app_bundle",if !i.packages.iter().any(|p|p.source=="app_bundle")||!complete{"unavailable"}else{"ok"},"Top-level applications in standard locations; not exhaustive");
-}
-async fn macos(i:&mut Inventory){
-    // Secure source versions first; slow bundle queries cannot prevent a
-    // usable snapshot. Individual commands and the entire bundle scan are bounded.
+async fn macos(i:&mut Inventory,store_enabled:bool){
     apple::collect_installed(i).await;
-    if timeout(Duration::from_secs(45),macos_apps(i)).await.is_err(){
-        status(i,"app_bundle","unavailable","Application scan timed out; partial records only");
-    }
-    apple::collect_updates(i).await;
-    homebrew::collect(i).await;
+    // Preserve the first minimal snapshot flow. The full scan obtains the
+    // old Homebrew receipt targets before classifying actual app bundles.
+    // Apple can spend up to three minutes querying its own catalogue.
+    // Run independently of Homebrew so the full scan stays inside 600 s.
+    let mut apple_inventory=i.clone();apple_inventory.sources.clear();
+    let (brew,())=tokio::join!(homebrew::collect(i),apple::collect_updates(&mut apple_inventory));
+    i.sources.extend(apple_inventory.sources);
+    for a in apple_inventory.available{if i.available.len()<MAX_PACKAGES{i.available.push(a)}}
+    macos_apps::collect(i,&brew,store_enabled).await;
 }
 pub async fn identity()->Inventory{
     let platform=if cfg!(target_os="macos"){Platform::Macos}else{Platform::Linux};
@@ -353,7 +350,7 @@ pub async fn identity()->Inventory{
     let release=std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let distro_id=(platform==Platform::Linux).then(||os_release(&release,"ID")).filter(|v|!v.is_empty());
     let distro_version=(platform==Platform::Linux).then(||os_release(&release,"VERSION_ID")).filter(|v|!v.is_empty());
-    Inventory{protocol:PROTOCOL,agent_version:AGENT_VERSION.into(),platform,hostname,os_version,arch:std::env::consts::ARCH.into(),packages:vec![],available:vec![],sources:vec![],reboot_required:None,distro_id,distro_version,native_apt:false,native_snap:false,native_rpm:false,agent_release_key:crate::release::pinned_key().ok(),apt_evidence:vec![],rpm_advisories:vec![],rpm_advisory_at:None,rpm_candidate_origins:vec![],rpm_candidate_evidence:vec![]}
+    Inventory{protocol:PROTOCOL,agent_version:AGENT_VERSION.into(),platform,hostname,os_version,arch:std::env::consts::ARCH.into(),packages:vec![],available:vec![],sources:vec![],reboot_required:None,mac_apps:vec![],distro_id,distro_version,native_apt:false,native_snap:false,native_rpm:false,agent_release_key:crate::release::pinned_key().ok(),apt_evidence:vec![],rpm_advisories:vec![],rpm_advisory_at:None,rpm_candidate_origins:vec![],rpm_candidate_evidence:vec![]}
 }
 /// Only for an approved Mac with no previous inventory. The agent immediately
 /// follows this with a full scan; no patch candidate is claimed here.
@@ -366,9 +363,10 @@ pub async fn macos_initial()->Inventory{
     }
     i
 }
-pub async fn collect()->Inventory{
+pub async fn collect()->Inventory{collect_with_store(true).await}
+pub async fn collect_with_store(store_enabled:bool)->Inventory{
     let mut i=identity().await;
-    match i.platform{Platform::Linux=>linux(&mut i).await,Platform::Macos=>macos(&mut i).await};
+    match i.platform{Platform::Linux=>linux(&mut i).await,Platform::Macos=>macos(&mut i,store_enabled).await};
     let mut seen=BTreeSet::new();i.packages.retain(|p|seen.insert((p.source.clone(),p.name.clone(),p.version.clone(),p.cask_identity.clone())));i.packages.sort_by(|a,b|(&a.source,&a.name,&a.version).cmp(&(&b.source,&b.name,&b.version)));let mut seen=BTreeSet::new();i.available.retain(|p|seen.insert((p.source.clone(),p.name.clone(),p.target.clone(),p.cask_pin.clone())));
     if i.packages.len()>=MAX_PACKAGES||i.available.len()>=MAX_PACKAGES{status(&mut i,"inventory_limit","unavailable","Inventory reached record limit; list may be incomplete")}
     i

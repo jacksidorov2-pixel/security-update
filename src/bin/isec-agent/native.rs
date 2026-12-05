@@ -393,7 +393,7 @@ impl Agent{
         // Consent is explicit, never inferred from a timer or remote payload.
         let lease:Claim=self.call(Method::POST,&format!("/patches/{}/claim",assignment.id),Some(&json!({"consent":true,"network_confirmed":true,"plan":assignment.plan}))).await?;
         if lease.id!=assignment.id||lease.plan!=assignment.plan||!valid_text(&lease.nonce,128){return Err("invalid patch lease".into())}
-        let before=tokio::time::timeout(Duration::from_secs(600),inventory::collect()).await.ok();
+        let before=tokio::time::timeout(Duration::from_secs(600),inventory::collect_with_store(self.config.macos_app_store_catalog)).await.ok();
         let preflight=if before.as_ref().is_some_and(|i|patch::matches_installed(&lease.plan,i)){
             preflight(&lease.plan,true,Some(&ui)).await
         }else{Err("installed package state changed or inventory unavailable; re-scan and approve again".into())};
@@ -445,12 +445,18 @@ impl Agent{
                 }
             }
         };
-        let after=tokio::time::timeout(Duration::from_secs(600),inventory::collect()).await.ok();
+        let after=tokio::time::timeout(Duration::from_secs(600),inventory::collect_with_store(self.config.macos_app_store_catalog)).await.ok();
         let verified=after.as_ref().is_some_and(|i|patch::plan_verified(&effective,i));
         if let Some(snapshot)=&after{
             if let Err(e)=self.call::<Value,_>(Method::POST,"/inventory",Some(snapshot)).await{eprintln!("Post-install inventory delivery failed: {e}")}
         }
         let packages=patch::results(&effective,after.as_ref());
+        if cfg!(target_os="macos")&&matches!(&ui,LocalUi::Terminal){
+            println!("Результат по каждому пакету:");
+            for p in &packages{println!("{} · {}: {} → {} · факт: {}",
+                p.source.as_str(),p.name,p.before,p.target,p.after.as_deref().unwrap_or("не подтверждён"));
+                println!("  {}",if p.after.as_ref()==Some(&p.target){"Целевая версия подтверждена"}else{"Целевая версия НЕ подтверждена"});}
+        }
         // A successful CLI result is not proof of installation. A macOS
         // upgrade offered with Action: restart can be staged before reboot;
         // record the old version and wait for a later verified inventory.
