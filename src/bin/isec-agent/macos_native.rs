@@ -82,6 +82,15 @@ pub(super) async fn active_session()->bool{
     let Some(uid)=command_text("/usr/bin/id",&["-u"]).await.and_then(|v|v.parse::<u32>().ok())else{return false};
     uid!=0&&uid==meta.uid()
 }
+pub(super) async fn open_app_store()->Result<(),Error>{
+    const STORE:&str="/System/Applications/App Store.app";
+    if !active_session().await||!std::fs::symlink_metadata(STORE).is_ok_and(|m|m.is_dir()&&m.uid()==0&&m.mode()&0o022==0){
+        return Err("system App Store or active console session unavailable".into())
+    }
+    let status=tokio::time::timeout(Duration::from_secs(15),Command::new("/usr/bin/open").args(["-a",STORE]).stdin(Stdio::null()).kill_on_drop(true).status()).await??;
+    if !status.success(){return Err("system App Store could not be opened".into())}
+    Ok(())
+}
 pub(super) async fn notify(plan_text:&str)->Result<&'static str,Error>{
     let out=tokio::time::timeout(Duration::from_secs(130),Command::new("/usr/bin/osascript")
         .args(["-e",DIALOG,plan_text]).stdin(Stdio::null()).kill_on_drop(true).output()).await??;

@@ -15,13 +15,14 @@ pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
         WHERE kind='request_update' AND status IN ('queued','leased','awaiting_user');")?;
     let mut q=c.prepare("PRAGMA table_info(patch_assignments)")?;
     let columns=q.query_map([],|r|r.get::<_,String>(1))?.collect::<Result<Vec<_>,_>>()?;drop(q);
-    for (name,sql) in [("received_at","ALTER TABLE patch_assignments ADD COLUMN received_at INTEGER"),("delivery_at","ALTER TABLE patch_assignments ADD COLUMN delivery_at INTEGER"),("delivery_state","ALTER TABLE patch_assignments ADD COLUMN delivery_state TEXT"),("proposal","ALTER TABLE patch_assignments ADD COLUMN proposal TEXT")]{if !columns.iter().any(|c|c==name){c.execute(sql,[])?;}}
+    for (name,sql) in [("received_at","ALTER TABLE patch_assignments ADD COLUMN received_at INTEGER"),("delivery_at","ALTER TABLE patch_assignments ADD COLUMN delivery_at INTEGER"),("delivery_state","ALTER TABLE patch_assignments ADD COLUMN delivery_state TEXT"),("proposal","ALTER TABLE patch_assignments ADD COLUMN proposal TEXT"),("store_revision","ALTER TABLE patch_assignments ADD COLUMN store_revision INTEGER")]{if !columns.iter().any(|c|c==name){c.execute(sql,[])?;}}
     // A previous 0.4.8/0.4.9 proposal has not started installation. Requeue
     // the original scope so the employee consents again under the new policy.
     c.execute("UPDATE patch_assignments SET status='awaiting_user',proposal=NULL,nonce=NULL,lease_until=NULL,next_reminder=?1,updated_at=?1,received_at=NULL,delivery_at=NULL,delivery_state=NULL,message='Dependency approval retired; waiting for employee consent' WHERE status='awaiting_operator'",[now()])?;
     Ok(())
 }
 pub(super) fn expire(c:&Connection)->Result<(),ApiError>{
+    c.execute("UPDATE patch_assignments SET status='manual_review',message='App Store verification window expired; approved version not confirmed',updated_at=?1,lease_until=NULL WHERE status='awaiting_store' AND lease_until<?1",[now()])?;
     c.execute("UPDATE patch_assignments SET status='manual_review',message='Lease expired: verify device before retry',updated_at=?1 WHERE status='running' AND lease_until<?1",[now()])?;
     Ok(())
 }
@@ -48,8 +49,34 @@ pub(super) fn reconcile_apple(c:&Connection,id:&str,i:&Inventory)->Result<(),Api
     }
     Ok(())
 }
+/// A handoff is not an installer success. Only a subsequent authenticated,
+/// complete snapshot of the same unique Apple-signed bundle can complete it.
+pub(super) fn reconcile_store(c:&Connection,id:&str,i:&Inventory)->Result<(),ApiError>{
+    if i.platform!=Platform::Macos{return Ok(())}
+    expire(c)?;
+    let mut q=c.prepare("SELECT id,plan,nonce,store_revision FROM patch_assignments WHERE device_id=?1 AND status='awaiting_store' AND lease_until>=?2 AND delivery_state='store_opened'")?;
+    let rows=q.query_map(params![id,now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<i64>>(3)?)))?.collect::<Result<Vec<_>,_>>()?;drop(q);
+    let rev:i64=c.query_row("SELECT inventory_revision FROM devices WHERE id=?1",[id],|r|r.get(0))?;
+    for (job,raw,nonce,baseline) in rows{
+        let (Some(nonce),Some(baseline))=(nonce,baseline)else{continue};
+        let Ok(plan)=decode_plan(&raw)else{continue};
+        if !patch::is_store_plan(&plan)||rev<=baseline{continue}
+        let u=&plan.updates[0];
+        let Some(v)=isec_update_center::inventory::macos_apps::manual_installed(i,&u.name)else{continue};
+        if v==u.installed{continue}
+        let (status,message)=if v==u.target{
+            ("succeeded","Approved App Store bundle version observed after manual handoff; installation was not executed by the agent")
+        }else{
+            ("manual_review","App Store bundle version changed but differs from the approved exact version")
+        };
+        let report=Report{nonce,exit_code:None,message:message.into(),reboot_required:None,inventory_verified:true,packages:patch::results(&plan,Some(i))};
+        c.execute("UPDATE patch_assignments SET status=?3,updated_at=?4,lease_until=NULL,report=?5,message=?6 WHERE device_id=?1 AND id=?2 AND status='awaiting_store'",params![id,job,status,now(),serde_json::to_string(&report).map_err(|_|bad("invalid Store report"))?,message])?;
+        audit(c,"agent","patch.store.verified",id,&format!("{job}: {status}"))?;
+    }
+    Ok(())
+}
 pub(super) fn cancel_device(c:&Connection,id:&str)->Result<(),ApiError>{
-    c.execute("UPDATE patch_assignments SET status='cancelled',message='Device revoked',updated_at=?2 WHERE device_id=?1 AND status IN ('awaiting_user','awaiting_operator')",params![id,now()])?;Ok(())
+    c.execute("UPDATE patch_assignments SET status='cancelled',message='Device revoked',updated_at=?2 WHERE device_id=?1 AND status IN ('awaiting_user','awaiting_operator','awaiting_store')",params![id,now()])?;Ok(())
 }
 pub(super) fn list(c:&Connection,id:&str)->Result<Vec<Value>,ApiError>{
     let mut q=c.prepare("SELECT id,plan,status,created_at,updated_at,next_reminder,reminders,report,message,received_at,delivery_at,delivery_state,proposal,(SELECT group_name FROM policy_jobs WHERE assignment_id=patch_assignments.id) FROM patch_assignments WHERE device_id=?1 ORDER BY created_at DESC LIMIT 100")?;
@@ -94,9 +121,10 @@ pub(super) fn approve_in(tx:&Connection,id:&str,plan:Option<Plan>,expected_revis
     let plan=plan.unwrap_or_else(||patch::available_plan(&inv));
     if plan.updates.is_empty(){return Err(conflict("no eligible exact update candidates"))}
     verify_plan(&plan,&inv)?;
+    if patch::is_store_plan(&plan)&&(merge||actor!="admin"){return Err(conflict("App Store requires separate single-device approval"))}
     if super::release_api::active(&tx,id)?{return Err(conflict("agent upgrade is active; finish or close it first"))}
     if inv.platform==Platform::Macos&&tx.query_row("SELECT count(*) FROM patch_assignments WHERE device_id=?1 AND status='reboot_required'",[id],|r|r.get::<_,i64>(0))?!=0{return Err(conflict("Apple update awaits restart/verification; finish or close the record first"))}
-    let blocked:i64=tx.query_row("SELECT count(*) FROM patch_assignments WHERE device_id=?1 AND (status IN ('running','awaiting_operator') OR (status='manual_review' AND message LIKE 'Lease expired%'))",[id],|r|r.get(0))?;
+    let blocked:i64=tx.query_row("SELECT count(*) FROM patch_assignments WHERE device_id=?1 AND (status IN ('running','awaiting_operator','awaiting_store') OR (status='manual_review' AND message LIKE 'Lease expired%'))",[id],|r|r.get(0))?;
     let legacy:i64=tx.query_row("SELECT count(*) FROM jobs WHERE device_id=?1 AND kind='request_update' AND (status='running' OR (status='manual_review' AND message LIKE 'Lease expired%'))",[id],|r|r.get(0))?;
     if blocked+legacy>0{return Err(conflict("another update assignment is active or unresolved"))}
     let pending:Option<(String,String)>=tx.query_row("SELECT id,plan FROM patch_assignments WHERE device_id=?1 AND status='awaiting_user' ORDER BY created_at,id LIMIT 1",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
@@ -130,14 +158,21 @@ pub(super) fn approve_in(tx:&Connection,id:&str,plan:Option<Plan>,expected_revis
     Ok(json!({"id":job,"status":"awaiting_user","packages":plan.updates.len()}))
 }
 pub(super) async fn approve_plan(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(plan):Json<Plan>)->Api{
-    admin(&s,&h)?;Ok(Json(approve_target(&s,&id,Some(plan),None,false)?))
+    admin(&s,&h)?;
+    if plan.updates.iter().any(|u|u.source==patch::PatchSource::AppStoreManual){return Err(bad("use separate App Store approval"))}
+    Ok(Json(approve_target(&s,&id,Some(plan),None,false)?))
+}
+pub(super) async fn approve_store(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(plan):Json<Plan>)->Api{
+    admin(&s,&h)?;
+    if !patch::is_store_plan(&plan)||!patch::valid_plan(&plan){return Err(bad("one supported App Store application required"))}
+    Ok(Json(approve_target(&s,&id,Some(plan),None,false)?))
 }
 pub(super) async fn approve_all_device(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api{
     admin(&s,&h)?;Ok(Json(approve_target(&s,&id,None,None,true)?))
 }
 pub(super) async fn cancel(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>)->Api{
     admin(&s,&h)?;let mut c=db(&s)?;let tx=c.transaction()?;expire(&tx)?;
-    if tx.execute("UPDATE patch_assignments SET status='cancelled',updated_at=?3,message=CASE WHEN status='reboot_required' THEN 'Closed by operator; staged Apple update is not cancelled' ELSE 'Closed by operator' END WHERE device_id=?1 AND id=?2 AND (status IN ('awaiting_user','awaiting_operator') OR (status='manual_review' AND message LIKE 'Lease expired%') OR (status='reboot_required' AND EXISTS (SELECT 1 FROM devices WHERE devices.id=?1 AND platform='macos')))",params![id,job,now()])?!=1{return Err(conflict("assignment cannot be cancelled"))}
+    if tx.execute("UPDATE patch_assignments SET status='cancelled',updated_at=?3,message=CASE WHEN status='reboot_required' THEN 'Closed by operator; staged Apple update is not cancelled' WHEN status='awaiting_store' THEN 'App Store monitoring closed by operator; local update is not cancelled' ELSE 'Closed by operator' END WHERE device_id=?1 AND id=?2 AND (status IN ('awaiting_user','awaiting_operator','awaiting_store') OR (status='manual_review' AND message LIKE 'Lease expired%') OR (status='reboot_required' AND EXISTS (SELECT 1 FROM devices WHERE devices.id=?1 AND platform='macos')))",params![id,job,now()])?!=1{return Err(conflict("assignment cannot be cancelled"))}
     audit(&tx,"admin","patch.cancel",&id,&job)?;tx.commit()?;Ok(Json(json!({"ok":true})))
 }
 pub(super) async fn pending(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api<Option<Assignment>>{
@@ -170,10 +205,34 @@ pub(super) async fn claim(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(S
     let raw:Option<String>=tx.query_row("SELECT plan FROM patch_assignments WHERE id=?1 AND device_id=?2 AND status='awaiting_user'",params![job,id],|r|r.get(0)).optional()?;
     let plan=decode_plan(&raw.ok_or_else(||conflict("assignment no longer pending"))?)?;
     if plan!=input.plan{return Err(conflict("approved plan changed"))}
+    let store_revision=if patch::is_store_plan(&plan){
+        let (inv,rev)=latest(&tx,&id)?;verify_plan(&plan,&inv)?;Some(rev)
+    }else{None};
     let nonce=random_token();let t=now();
-    if tx.execute("UPDATE patch_assignments SET status='running',nonce=?3,lease_until=?4,updated_at=?5,received_at=COALESCE(received_at,?5),delivery_at=?5,delivery_state='consented',message='Local consent; VPN or office network confirmed' WHERE device_id=?1 AND id=?2 AND status='awaiting_user'",params![id,job,nonce,t+RUNNING_LEASE,t])?!=1{return Err(conflict("assignment no longer pending"))}
+    if tx.execute("UPDATE patch_assignments SET store_revision=?6,status='running',nonce=?3,lease_until=?4,updated_at=?5,received_at=COALESCE(received_at,?5),delivery_at=?5,delivery_state='consented',message='Local consent; VPN or office network confirmed' WHERE device_id=?1 AND id=?2 AND status='awaiting_user'",params![id,job,nonce,t+RUNNING_LEASE,t,store_revision])?!=1{return Err(conflict("assignment no longer pending"))}
     audit(&tx,"agent","patch.claim",&id,&job)?;tx.commit()?;
     Ok(Json(Claim{id:job,plan,nonce}))
+}
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct StoreOpened{nonce:String}
+pub(super) async fn store_opened(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>,Json(input):Json<StoreOpened>)->Api{
+    if !valid_text(&input.nonce,128){return Err(bad("invalid App Store handoff"))}
+    let mut c=db(&s)?;let tx=c.transaction()?;
+    if device_auth(&tx,&id,&h)?!="macos"{return Err(bad("App Store handoff is macOS only"))}
+    expire(&tx)?;
+    let row:Option<(String,String,Option<String>,Option<i64>,Option<String>)>=tx.query_row("SELECT plan,status,nonce,store_revision,delivery_state FROM patch_assignments WHERE device_id=?1 AND id=?2",params![id,job],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+    let (raw,state,nonce,baseline,delivery)=row.ok_or_else(missing)?;
+    let plan=decode_plan(&raw)?;
+    if !patch::is_store_plan(&plan)||nonce.as_deref()!=Some(input.nonce.as_str()){return Err(conflict("App Store lease mismatch"))}
+    if delivery.as_deref()==Some("store_opened"){tx.commit()?;return Ok(Json(json!({"status":state,"duplicate":true})))}
+    if state!="running"{return Err(conflict("App Store handoff is not running"))}
+    let (inv,rev)=latest(&tx,&id)?;
+    if !baseline.is_some_and(|b|rev>b)||!patch::matches_inventory(&plan,&inv){return Err(conflict("fresh post-consent App Store inventory required"))}
+    let message="App Store opened with local consent; waiting for independently observed exact bundle version";
+    let report=Report{nonce:input.nonce,exit_code:None,message:message.into(),reboot_required:None,inventory_verified:true,packages:patch::results(&plan,Some(&inv))};
+    let t=now();
+    tx.execute("UPDATE patch_assignments SET status='awaiting_store',updated_at=?3,lease_until=?4,store_revision=?5,delivery_state='store_opened',delivery_at=?3,report=?6,message=?7 WHERE id=?1 AND device_id=?2 AND status='running'",params![job,id,t,t+RUNNING_LEASE,rev,serde_json::to_string(&report).map_err(|_|bad("invalid App Store report"))?,message])?;
+    audit(&tx,"agent","patch.store.opened",&id,&job)?;tx.commit()?;
+    Ok(Json(json!({"status":"awaiting_store","verification_until":t+RUNNING_LEASE})))
 }
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct Proposal{nonce:String,plan:Plan}
 fn verify_extension(c:&Connection,id:&str,old:&Plan,new:&Plan)->Result<(),ApiError>{

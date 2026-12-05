@@ -8,7 +8,7 @@ const ctx=vm.createContext({assert,console,E,flatten,contents,document:{createEl
 vm.runInContext(src.slice(src.indexOf('function el('),src.indexOf('async function api('))+src.slice(src.indexOf('function title('),src.indexOf('function title(')+src.slice(src.indexOf('function title(')).indexOf('\n',src.slice(src.indexOf('function title(')).indexOf('\n')+1))+src.slice(src.indexOf('function drawUpdates('),src.indexOf('function appleAdvisoryUrl(')),ctx);
 vm.runInContext(`
 const checkedUpdates=new Map();let detail={eligible_updates:[{source:'app_store_review',name:'123:org.example.demo',installed:'1.9',target:'1.10'}]};
-function approveUpdates(){throw Error('unexpected approval')}function approveDeviceAll(){throw Error('unexpected approval')}
+let approved;function approveStore(d,u,name){approved={d,u,name}}function approveUpdates(){throw Error('unexpected approval')}function approveDeviceAll(){throw Error('unexpected approval')}
 const app={name:'Demo <script>',scope:'global',relative_path:'Demo <script>.app',bundle_id:'org.example.demo',team_id:'AB12345678',signer:'Example',signature:'signed_metadata',origin:'app_store_receipt',store_receipt:true,store_id:'123',short_version:'1.9',build_version:'42',store_catalog:{country:'us',version:'1.10',minimum_os:'14.0',state:'newer'}};
 const inv={platform:'macos',mac_apps:[app],packages:[],sources:[],available:[{source:'app_store_review',name:'123:org.example.demo',target:'1.10'}]};
 const ui=E('div');drawMacApps(ui,inv);assert.ok(contents(ui).includes('Demo <script>'));assert.ok(contents(ui).includes('Сборка 42'));assert.ok(contents(ui).includes('Team AB12345678'));assert.ok(contents(ui).includes('только обзор'));
@@ -17,5 +17,15 @@ filter.value='app_store_receipt';filter.change();assert.ok(contents(ui).includes
 const updates=E('div');drawUpdates(updates,{id:'mac',platform:'macos',approval:'approved'},inv);
 assert.ok(contents(updates).includes('Demo <script>'));assert.ok(contents(updates).includes('регион US'));assert.equal(flatten(updates).filter(e=>e.type==='checkbox').length,0);
 assert.equal(flatten(updates).find(e=>e.textContent==='Одобрить все обновления').disabled,true);
+const pages={...app,name:'Pages',relative_path:'Pages.app',bundle_id:'com.apple.iWork.Pages',store_id:'409201541',apple_signature_verified:true};
+const candidate={source:'app_store_manual',name:'409201541:com.apple.iWork.Pages',installed:'1.9',target:'1.10'};
+const pilot={...inv,mac_apps:[pages],available:[{source:'app_store_review',name:candidate.name,target:candidate.target}]};
+detail={eligible_updates:[candidate],app_store_updates:[candidate]};
+const manual=E('div');drawUpdates(manual,{id:'mac',platform:'macos',approval:'approved'},pilot);
+assert.equal(flatten(manual).filter(e=>e.type==='checkbox').length,0);
+assert.equal(flatten(manual).find(e=>e.textContent==='Одобрить все обновления').disabled,true);
+flatten(manual).find(e=>e.textContent==='Поручить обновление в App Store').click();assert.deepEqual(approved.u,candidate);assert.equal(approved.name,'Pages');
+const revoked=E('div');drawUpdates(revoked,{id:'mac',platform:'macos',approval:'approved',revoked:true},pilot);
+assert.ok(!flatten(revoked).some(e=>e.textContent==='Поручить обновление в App Store'));
 console.log('PASS: macOS inventory filtering, literal app names, regional review and no approval controls for App Store');
 `,ctx);
