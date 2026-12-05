@@ -44,6 +44,7 @@ jobs:
       - run: python3 tests/linux_expansion_smoke.py
       - run: python3 tests/macos_smoke.py
       - run: python3 tests/homebrew_smoke.py
+      - run: python3 tests/homebrew_cask_smoke.py
       - run: python3 tests/apple_advisory_smoke.py
       - run: python3 tests/release_targets_smoke.py
       - run: python3 tests/macos_linkage.py --self-test
@@ -175,6 +176,7 @@ jobs:
       - run: cargo build --bins
       - run: python3 tests/macos_smoke.py
       - run: python3 tests/homebrew_smoke.py
+      - run: python3 tests/homebrew_cask_smoke.py
       - run: python3 tests/apple_advisory_smoke.py
       - run: python3 tests/release_targets_smoke.py
       - name: Enforce portable Mach-O linkage and reject real Homebrew dylib fixture
@@ -210,6 +212,7 @@ jobs:
           assert any(s['source']=='homebrew_formula' and s['state']=='ok' for s in i['sources']),i['sources']
           assert any(p['source']=='homebrew_formula' for p in i['packages']),i['sources']
           assert any(s['source']=='homebrew_cask' and s['state']=='ok' for s in i['sources']),i['sources']
+          assert any(s['source']=='homebrew_cask_app' and s['state']=='ok' for s in i['sources']),i['sources']
           assert any(s['source']=='homebrew_formula_updates' and s['state'] in ('ok','unavailable') for s in i['sources']),i['sources']
           print('Mac inventory:',i['os_version'],i['arch'],[(s['source'],s['state']) for s in i['sources']])
           PY

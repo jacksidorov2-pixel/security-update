@@ -5,6 +5,7 @@ use tokio::{process::Command, time::timeout};
 mod zypper;
 pub mod apple;
 pub mod homebrew;
+pub mod cask;
 
 /// Shared distribution gate for the read-only local Zypper diagnostic.
 pub fn zypper_distro(id:Option<&str>)->bool{zypper::distro(id)}
@@ -22,8 +23,8 @@ async fn run(path:&str,args:&[&str], seconds:u64)->Result<(i32,String),String>{
     Ok((result.status.code().unwrap_or(-1),text))
 }
 fn status(i:&mut Inventory,source:&str,state:&str,detail:&str){i.sources.push(SourceStatus{source:source.into(),state:state.into(),detail:detail.into()})}
-fn add(i:&mut Inventory,source:&str,name:&str,version:&str){let (name,version)=(name.trim(),version.trim());if i.packages.len()<MAX_PACKAGES&&valid_text(name,300)&&valid_text(version,300){i.packages.push(Package{source:source.into(),name:name.into(),version:version.into(),source_package:None,source_version:None})}}
-fn candidate(i:&mut Inventory,source:&str,name:&str,target:&str){if i.available.len()<MAX_PACKAGES&&valid_text(name,300)&&valid_text(target,300){i.available.push(Available{source:source.into(),name:name.into(),target:target.into()})}}
+fn add(i:&mut Inventory,source:&str,name:&str,version:&str){let (name,version)=(name.trim(),version.trim());if i.packages.len()<MAX_PACKAGES&&valid_text(name,300)&&valid_text(version,300){i.packages.push(Package{source:source.into(),name:name.into(),version:version.into(),source_package:None,source_version:None,cask_identity:None})}}
+fn candidate(i:&mut Inventory,source:&str,name:&str,target:&str){if i.available.len()<MAX_PACKAGES&&valid_text(name,300)&&valid_text(target,300){i.available.push(Available{source:source.into(),name:name.into(),target:target.into(),cask_pin:None})}}
 fn os_release(text:&str,key:&str)->String{text.lines().find_map(|l|l.strip_prefix(format!("{key}=").as_str())).unwrap_or("").trim_matches(['\'', '"']).to_owned()}
 fn dpkg_rows(text:&str)->Vec<(&str,&str,&str,&str)>{text.lines().filter_map(|l|{let v:Vec<_>=l.split('\t').collect();if v.len()==5&&v[2]=="installed"{Some((v[0],v[1],v[3],v[4]))}else{None}}).collect()}
 
@@ -291,7 +292,7 @@ async fn linux(i:&mut Inventory){
                 let rows=dpkg_rows(&t);
                 let complete=t.lines().all(|l|{let f:Vec<_>=l.split('\t').collect();f.len()==5&&valid_text(f[0],300)&&matches!(f[2],"installed"|"config-files"|"not-installed")&&(f[2]!="installed"||[f[1],f[3],f[4]].iter().all(|v|valid_text(v,300)))});
                 if rows.is_empty()||!complete{status(i,"apt","unavailable","Incomplete dpkg inventory")}else{
-                    for(n,v,src,sv)in rows{if i.packages.len()<MAX_PACKAGES{i.packages.push(Package{source:"apt".into(),name:n.into(),version:v.into(),source_package:Some(src.into()),source_version:Some(sv.into())})}}
+                    for(n,v,src,sv)in rows{if i.packages.len()<MAX_PACKAGES{i.packages.push(Package{source:"apt".into(),name:n.into(),version:v.into(),source_package:Some(src.into()),source_version:Some(sv.into()),cask_identity:None})}}
                     status(i,"apt","ok","Installed dpkg inventory including source versions")
                 }
             },_=>status(i,"apt","unavailable","dpkg-query failed")
@@ -368,7 +369,7 @@ pub async fn macos_initial()->Inventory{
 pub async fn collect()->Inventory{
     let mut i=identity().await;
     match i.platform{Platform::Linux=>linux(&mut i).await,Platform::Macos=>macos(&mut i).await};
-    let mut seen=BTreeSet::new();i.packages.retain(|p|seen.insert((p.source.clone(),p.name.clone(),p.version.clone())));i.packages.sort_by(|a,b|(&a.source,&a.name,&a.version).cmp(&(&b.source,&b.name,&b.version)));let mut seen=BTreeSet::new();i.available.retain(|p|seen.insert((p.source.clone(),p.name.clone(),p.target.clone())));
+    let mut seen=BTreeSet::new();i.packages.retain(|p|seen.insert((p.source.clone(),p.name.clone(),p.version.clone(),p.cask_identity.clone())));i.packages.sort_by(|a,b|(&a.source,&a.name,&a.version).cmp(&(&b.source,&b.name,&b.version)));let mut seen=BTreeSet::new();i.available.retain(|p|seen.insert((p.source.clone(),p.name.clone(),p.target.clone(),p.cask_pin.clone())));
     if i.packages.len()>=MAX_PACKAGES||i.available.len()>=MAX_PACKAGES{status(&mut i,"inventory_limit","unavailable","Inventory reached record limit; list may be incomplete")}
     i
 }

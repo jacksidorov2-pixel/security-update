@@ -12,6 +12,7 @@ type Error=Box<dyn std::error::Error+Send+Sync>;
 #[path="isec-agent/native.rs"] mod native;
 #[path="isec-agent/macos_native.rs"] mod macos_native;
 #[path="isec-agent/homebrew_native.rs"] mod homebrew_native;
+#[path="isec-agent/homebrew_cask_native.rs"] mod homebrew_cask_native;
 #[path="isec-agent/rpm_native.rs"] mod rpm_native;
 #[path="isec-agent/zypper_native.rs"] mod zypper_native;
 #[path="isec-agent/flatpak_native.rs"] mod flatpak_native;

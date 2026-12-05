@@ -34,7 +34,7 @@ fn transaction_plan(raw:&str)->Result<Plan,Error>{
     for (name,(target,is_install)) in incoming{
         let replaced=outgoing.remove(&name);
         let installed=match (is_install,replaced){(true,None)=>String::new(),(false,Some(v))=>v,_=>return Err("DNF replacement does not match the incoming action".into())};
-        plan.updates.push(Update{source:PatchSource::Rpm,name,installed,target,rpm_pin:None});
+        plan.updates.push(Update{source:PatchSource::Rpm,name,installed,target,rpm_pin:None,cask_pin:None});
     }
     if !outgoing.is_empty()||!patch::valid_plan(&plan){return Err("DNF transaction contained a removal, downgrade, install-only package or invalid version".into())}
     Ok(plan)
@@ -172,7 +172,7 @@ pub(super) async fn apply(original:&Plan,effective:&Plan)->Result<(),Error>{
 #[cfg(test)]mod tests{
     use super::*;
     #[test]fn exact_and_expanded_transaction(){
-        let p=Plan{updates:vec![Update{source:PatchSource::Rpm,name:"demo-package.x86_64".into(),installed:"0:1.0-1.fc43".into(),target:"1:2.0-1.fc43".into(),rpm_pin:None}]};
+        let p=Plan{updates:vec![Update{source:PatchSource::Rpm,name:"demo-package.x86_64".into(),installed:"0:1.0-1.fc43".into(),target:"1:2.0-1.fc43".into(),rpm_pin:None,cask_pin:None}]};
         let v=json!({"version":"1.0","rpms":[{"action":"Upgrade","nevra":"demo-package-1:2.0-1.fc43.x86_64","reason":"User","package_path":"packages/demo.rpm"},{"action":"Replaced","nevra":"demo-package-0:1.0-1.fc43.x86_64","reason":"User"}]});
         assert!(patch::same_plan(&p,&check_resolved(&p,&v.to_string()).unwrap()));
         for action in ["Remove","Install","Downgrade","Reinstall","Reason Change"]{let mut b=v.clone();b["rpms"][1]["action"]=json!(action);assert!(check_resolved(&p,&b.to_string()).is_err())}

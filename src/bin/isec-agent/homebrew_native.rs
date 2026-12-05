@@ -89,7 +89,7 @@ pub(super) async fn apply(plan:&Plan)->Result<(i32,String),Error>{
 #[cfg(test)]mod tests{
     use super::*;
     #[test]fn exact_preview_only(){
-        let u=Update{source:PatchSource::HomebrewFormula,name:format!("{}:homebrew/core/tree",std::env::consts::ARCH),installed:"2.1.0".into(),target:"2.2.0_1".into(),rpm_pin:None};
+        let u=Update{source:PatchSource::HomebrewFormula,name:format!("{}:homebrew/core/tree",std::env::consts::ARCH),installed:"2.1.0".into(),target:"2.2.0_1".into(),rpm_pin:None,cask_pin:None};
         assert_eq!(args(&u,false).unwrap(),vec!["upgrade","--formula","--ask","homebrew/core/tree"]);
         assert!(preview_allowed(&u,"==> Would upgrade 1 outdated package:\ntree 2.1.0 -> 2.2.0_1"));
         for bad in ["tree 2.1.0 -> 2.2.0","tree 2.0.0 -> 2.2.0_1","tree 2.1.0 -> 2.2.0_1\nextra 1 -> 2","Would install 1 dependency\ntree 2.1.0 -> 2.2.0_1","tree 2.1.0 -> 2.2.0_1\nWould remove a keg","", "tree 2.1.0 -> 2.2.0_1 -> 3"]{assert!(!preview_allowed(&u,bad),"{bad}")}

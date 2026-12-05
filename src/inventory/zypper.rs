@@ -104,7 +104,7 @@ mod tests {
     use super::*;
     fn installed(name: &str, version: &str) -> Package {
         Package { source: "rpm".into(), name: name.into(), version: version.into(),
-                  source_package: None, source_version: None }
+                  source_package: None, source_version: None,cask_identity:None }
     }
     fn xml(rows: &str) -> String {
         format!(r#"<?xml version="1.0"?><stream><message type="info">Reading installed packages...</message><update-status version="0.6"><update-list>{rows}</update-list></update-status></stream>"#)

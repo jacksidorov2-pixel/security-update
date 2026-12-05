@@ -107,7 +107,7 @@ pub(super) fn approve_in(tx:&Connection,id:&str,plan:Option<Plan>,expected_revis
         let count=combined.len();for mut u in plan.updates{
             let key=(u.source,u.name.clone());
             if let Some(v)=combined.get(&key){
-                if v.installed!=u.installed||v.target!=u.target{return Err(conflict("pending assignment contains a different exact version; review first"))}
+                if v.installed!=u.installed||v.target!=u.target||v.cask_pin!=u.cask_pin{return Err(conflict("pending assignment contains a different exact version; review first"))}
                 match (&v.rpm_pin,&u.rpm_pin){
                     (Some(a),Some(b)) if a!=b=>return Err(conflict("pending assignment pins a different RPM repository; review first")),
                     (Some(a),None)=>u.rpm_pin=Some(a.clone()),

@@ -21,9 +21,9 @@ pub fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_def
 pub enum Platform { Linux, Macos }
 impl Platform { pub fn as_str(self) -> &'static str { match self { Self::Linux=>"linux", Self::Macos=>"macos" } } }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Package { pub source: String, pub name: String, pub version: String, #[serde(default)] pub source_package: Option<String>, #[serde(default)] pub source_version: Option<String> }
+pub struct Package { pub source: String, pub name: String, pub version: String, #[serde(default)] pub source_package: Option<String>, #[serde(default)] pub source_version: Option<String>, #[serde(default,skip_serializing_if="Option::is_none")] pub cask_identity: Option<inventory::cask::Evidence> }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Available { pub source: String, pub name: String, pub target: String }
+pub struct Available { pub source: String, pub name: String, pub target: String, #[serde(default,skip_serializing_if="Option::is_none")] pub cask_pin: Option<inventory::cask::Pin> }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceStatus { pub source: String, pub state: String, pub detail: String }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,8 +88,8 @@ pub fn valid_inventory(i:&Inventory)->bool {
         && i.distro_id.as_ref().is_none_or(|s|valid_text(s,40)) && i.distro_version.as_ref().is_none_or(|s|valid_text(s,40))
         && i.agent_release_key.as_ref().is_none_or(|key|release::valid_public_key(key))
         && i.packages.len()<=MAX_PACKAGES && i.available.len()<=MAX_PACKAGES && i.sources.len()<=40
-        && i.packages.iter().all(|p|valid_text(&p.source,32)&&valid_text(&p.name,300)&&valid_text(&p.version,300)&&p.source_package.as_ref().is_none_or(|v|valid_text(v,300))&&p.source_version.as_ref().is_none_or(|v|valid_text(v,300)))
-        && i.available.iter().all(|p|valid_text(&p.source,32)&&valid_text(&p.name,300)&&valid_text(&p.target,300))
+        && i.packages.iter().all(|p|valid_text(&p.source,32)&&valid_text(&p.name,300)&&valid_text(&p.version,300)&&p.source_package.as_ref().is_none_or(|v|valid_text(v,300))&&p.source_version.as_ref().is_none_or(|v|valid_text(v,300))&&p.cask_identity.as_ref().is_none_or(|e|p.source==inventory::cask::APP&&inventory::cask::valid_evidence(e)))
+        && i.available.iter().all(|p|valid_text(&p.source,32)&&valid_text(&p.name,300)&&valid_text(&p.target,300)&&p.cask_pin.as_ref().is_none_or(|pin|p.source==inventory::cask::APP&&inventory::cask::valid_pin(pin)))
         && i.sources.iter().all(|s|valid_text(&s.source,32)&&matches!(s.state.as_str(),"ok"|"unavailable"|"cached"|"not_supported")&&valid_text(&s.detail,300))
 }
 #[cfg(test)] mod tests { use super::*; #[test] fn protocol_rejects_arbitrary_command(){assert!(serde_json::from_str::<NewJob>(r#"{"kind":"scan","command":"sudo bash"}"#).is_err());assert!(serde_json::from_str::<NewJob>(r#"{"kind":"shell"}"#).is_err());} #[test] fn text_validation(){assert!(!valid_text("bad\nname",30));assert!(!valid_text("",3));assert!(valid_text("Firefox",20));} }
