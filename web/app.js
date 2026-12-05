@@ -2,7 +2,7 @@
 const $=id=>document.getElementById(id);let token='',devices=[],selected=null,detail=null,tab='inventory',busy=false,epoch=0;
 let viewRequest=null,viewGeneration=0,viewLoading=false,viewError='',renderedView=null;
 const viewCache=new Map(),staticViews=new Set(['inventory','updates','changes']);
-const labels={queued:'В очереди',leased:'Получено агентом',awaiting_user:'Ожидает сотрудника',awaiting_operator:'Ожидает повторной отправки',running:'Установка выполняется',succeeded:'Команда завершена',failed:'Ошибка',manual_review:'Ручная проверка',reboot_required:'Нужна перезагрузка',installed_pending_restart:'Ожидает запуска новой версии',cancelled:'Отменено',expired:'Истекло',ok:'Проверено',cached:'Кэш',unavailable:'Не подтверждено',not_supported:'Не поддерживается'};
+const labels={queued:'В очереди',leased:'Получено агентом',awaiting_user:'Ожидает сотрудника',awaiting_operator:'Ожидает повторной отправки',awaiting_store:'Ожидает ручного обновления App Store',running:'Установка выполняется',succeeded:'Команда завершена',failed:'Ошибка',manual_review:'Ручная проверка',reboot_required:'Нужна перезагрузка',installed_pending_restart:'Ожидает запуска новой версии',cancelled:'Отменено',expired:'Истекло',ok:'Проверено',cached:'Кэш',unavailable:'Не подтверждено',not_supported:'Не поддерживается'};
 function el(tag,cls='',text=''){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==''&&text!=null)e.textContent=String(text);return e}
 function add(parent,...children){for(const c of children)parent.append(c);return parent}
 function pill(text,kind=''){return el('span','pill '+kind,text)}
@@ -56,6 +56,10 @@ async function approveUpdates(d,updates){
   if(!confirm('Одобрить '+updates.length+' точных версий? Сотрудник получит окно с предложением установки.'))return;
   try{await api('/devices/'+d.id+'/patches','POST',{updates});checkedUpdates.delete(d.id);viewCache.delete(cacheKey(d.id,'jobs'));if(selected===d.id){switchTab('jobs')}await refresh()}catch(e){error(e)}
 }
+async function approveStore(d,u,name){
+  if(!confirm('Поручить сотруднику ручное обновление '+name+' до '+u.target+' в штатном App Store? Агент не устанавливает приложения. Проверка точной версии — в течение 24 часов.'))return;
+  try{await api('/devices/'+d.id+'/patches/store','POST',{updates:[u]});viewCache.delete(cacheKey(d.id,'jobs'));if(selected===d.id)switchTab('jobs');await refresh()}catch(e){error(e)}
+}
 function drawUpdates(c,d,inv){
   title(c,'Каталог доступных обновлений');
   const checked=checkedUpdates.get(d.id)||new Map();checkedUpdates.set(d.id,checked);
@@ -66,29 +70,31 @@ function drawUpdates(c,d,inv){
   const storeRows=new Map((inv.mac_apps||[]).filter(a=>a.origin==='app_store_receipt'&&a.store_id&&a.bundle_id&&a.store_catalog?.state==='newer').map(a=>[a.store_id+':'+a.bundle_id,a]));
   // Only the server's validated exact candidates can be selected. Multiple
   // installed RPM versions, stale capability flags and unknown sources stay read-only.
-  const eligible=!d.revoked&&d.approval==='approved'?(detail.eligible_updates||[]).filter(u=>u.source!=='app_store_review').map(u=>({...u,source:u.source||'apt'})):[];
+  const storeAllowed=new Map((!d.revoked&&d.approval==='approved'?(detail.app_store_updates||[]):[]).filter(u=>u.source==='app_store_manual').map(u=>[u.name,u]));
+  const eligible=!d.revoked&&d.approval==='approved'?(detail.eligible_updates||[]).filter(u=>!['app_store_review','app_store_manual'].includes(u.source)).map(u=>({...u,source:u.source||'apt'})):[];
   const allowed=new Map(eligible.map(u=>[key(u),u]));
   const samePin=(a,b)=>JSON.stringify(a?.cask_pin||null)===JSON.stringify(b?.cask_pin||null);
-  const selectableUpdate=p=>p.source!=='app_store_review'&&allowed.get(key(p))?.target===p.target&&samePin(allowed.get(key(p)),p);
+  const selectableUpdate=p=>!['app_store_review','app_store_manual'].includes(p.source)&&allowed.get(key(p))?.target===p.target&&samePin(allowed.get(key(p)),p);
   const candidates=inv.available.filter(selectableUpdate);
   const rpmOrigins=new Map();if(inv.sources.some(s=>s.source==='rpm_candidate_origin'&&s.state==='ok'))for(const e of (inv.rpm_candidate_origins||[])){const k=e.name+'|'+e.target;const repos=rpmOrigins.get(k)||new Set();repos.add(e.repo);rpmOrigins.set(k,repos)}
   for(const [name,v] of checked){const current=allowed.get(name);if(!current||current.target!==v.target||current.installed!==v.installed||!samePin(current,v))checked.delete(name)}
   c.append(el('p','muted','Одобряются точные версии APT, Snap, RPM (DNF4/DNF5/Zypper), Flatpak, Apple (macOS, Safari) и ограниченный пилот Homebrew Formula и app-only Cask. Обязательные зависимости APT, DNF и Flatpak учитываются в отчёте; повторного одобрения не требуется. Прочие источники доступны для обзора.'));
-  if(d.platform==='macos'||inv.platform==='macos')c.append(el('p','muted','Apple: точная версия macOS и номер сборки после @, либо версия Safari. Установка в локальном Terminal с системной авторизацией; агент не запрашивает автоматическую перезагрузку. Homebrew: ограниченный пилот официальных CLI Formula и app-only Cask, локальное согласие, повторная проверка и контроль результата. Для Cask необходимы точный SHA-256, receipt, подпись приложения и закрытое приложение. Второй префикс, другие Formula и Cask — только обзор. App Store: публичная версия в регионе системы, только обзор; это не подтверждение предложения для учётной записи сотрудника.'));
+  if(d.platform==='macos'||inv.platform==='macos')c.append(el('p','muted','Apple: точная версия macOS и номер сборки после @, либо версия Safari. Установка в локальном Terminal с системной авторизацией; агент не запрашивает автоматическую перезагрузку. Homebrew: ограниченный пилот официальных CLI Formula и app-only Cask, локальное согласие, повторная проверка и контроль результата. Для Cask необходимы точный SHA-256, receipt, подпись приложения и закрытое приложение. Второй префикс, другие Formula и Cask — только обзор. App Store: публичная версия региона не гарантирует предложение для учётной записи. Pages, Numbers и Keynote могут получить отдельное ручное поручение при проверенной подписи Apple и точном предложении для Mac; остальные — только обзор.'));
   if(!inv.native_snap&&inv.available.some(p=>p.source==='snap'))c.append(el('p','warning','Обновления Snap найдены, но для установки требуется агент 0.4.1 и успешное сканирование Snap.'));
   const zypper=inv.sources.find(s=>s.source==='rpm_updates'&&s.detail?.startsWith('Zypper'));
   if(zypper)c.append(el('p',zypper.state==='cached'?'muted':'warning',zypper.state==='cached'?(inv.native_rpm&&inv.sources.some(s=>s.source==='zypper_native'&&s.state==='ok')?'Zypper: точные пакеты из локального кэша. Установка требует локального согласия и проверки транзакции; dist-upgrade недоступен.':'Zypper: каталог из локального кэша; только обзор для этого агента.'):'Zypper: полный каталог недоступен. Проверьте локальный кэш репозиториев и повторите сканирование.'));
   else if(!inv.native_rpm&&inv.available.some(p=>p.source==='rpm'))c.append(el('p','warning','RPM: для выполнения плана требуется DNF4 с системным Python API или DNF5 и актуальный агент.'));
   if(inv.available.some(p=>p.source.startsWith('flatpak_')&&!allowed.has(key(p))))c.append(el('p','muted','Flatpak: для установки требуется агент 0.7.2+, штатный libflatpak GI и подписанный доступный репозиторий. Пользовательская и системная области обрабатываются отдельно.'));
-  if(!candidates.length)c.append(el('p','muted','Нет доступных для одобрения обновлений. Источники только для обзора не включаются в задание.'));
+  if(!candidates.length)c.append(el('p','muted','Нет доступных для обычного одобрения обновлений. Ручные поручения App Store оформляются отдельно.'));
   const actions=el('div','actions'),count=el('span','muted');
   const approve=button('Одобрить выбранные',()=>approveUpdates(d,Array.from(checked.values())),'primary');
   const updateCount=()=>{count.textContent='Выбрано: '+checked.size;approve.disabled=!checked.size};
   const field=el('input');field.placeholder='Поиск по пакету';const list=el('div','detail-list');
   const draw=()=>{list.replaceChildren();const q=field.value.toLowerCase();const found=inv.available.filter(p=>p.name.toLowerCase().includes(q)||p.source.toLowerCase().includes(q)||(p.source==='app_store_review'&&(storeRows.get(p.name)?.name||'').toLowerCase().includes(q)));for(const p of found.slice(0,300)){
     const k=key(p),item=el('div','list-row'),left=el('div'),selectable=selectableUpdate(p),store=p.source==='app_store_review'?storeRows.get(p.name):null,old=store?.short_version||installed.get(p.source==='homebrew_formula_review'?key({...p,source:'homebrew_formula'}):k);
+    const manual=store&&store.apple_signature_verified&&storeAllowed.get(p.name)?.installed===old&&storeAllowed.get(p.name)?.target===p.target?storeAllowed.get(p.name):null;
     if(selectable){const box=el('input','check');box.type='checkbox';box.checked=checked.has(k);box.setAttribute('aria-label','Выбрать '+p.source+' '+p.name);box.addEventListener('change',()=>{if(box.checked)checked.set(k,allowed.get(k));else checked.delete(k);updateCount()});left.append(box)}
-    left.append(el('b','',store?.name||p.name),el('small','',(store?'App Store':p.source)+(old?' · '+old:'')+(selectable?'':' · только обзор')));if(store)left.append(el('small','muted',store.bundle_id+' · ID '+store.store_id+' · регион '+store.store_catalog.country.toUpperCase()+' · macOS ≥ '+store.store_catalog.minimum_os+' · проверяйте в App Store вручную'));if(p.cask_pin)left.append(el('small','muted',p.cask_pin.bundle_id+' · Team '+p.cask_pin.team_id+' · SHA-256 '+p.cask_pin.sha256.slice(0,16)+'…'));if(p.source==='rpm'&&rpmOrigins.has(p.name+'|'+p.target))left.append(el('small','muted','Версия найдена также в репозиториях: '+[...rpmOrigins.get(p.name+'|'+p.target)].join(', ')));const risks=['apt','apple'].includes(p.source)?(affected.get(p.name)||[]):[];if(risks.length)left.append(el('small','',(p.source==='apple'?'Потенциальных совпадений CVE: ':'Совпадений CVE: ')+risks.length+' · '+[...new Set(risks.map(x=>x.priority))].join(', ')));list.append(add(item,left,el('div','value',p.target)))}
+    left.append(el('b','',store?.name||p.name),el('small','',(store?'App Store':p.source)+(old?' · '+old:'')+(selectable?'':manual?' · ручное поручение':' · только обзор')));if(store)left.append(el('small','muted',store.bundle_id+' · ID '+store.store_id+' · регион '+store.store_catalog.country.toUpperCase()+' · macOS ≥ '+store.store_catalog.minimum_os+' · проверяйте в App Store вручную'));if(p.cask_pin)left.append(el('small','muted',p.cask_pin.bundle_id+' · Team '+p.cask_pin.team_id+' · SHA-256 '+p.cask_pin.sha256.slice(0,16)+'…'));if(p.source==='rpm'&&rpmOrigins.has(p.name+'|'+p.target))left.append(el('small','muted','Версия найдена также в репозиториях: '+[...rpmOrigins.get(p.name+'|'+p.target)].join(', ')));const risks=['apt','apple'].includes(p.source)?(affected.get(p.name)||[]):[];if(risks.length)left.append(el('small','',(p.source==='apple'?'Потенциальных совпадений CVE: ':'Совпадений CVE: ')+risks.length+' · '+[...new Set(risks.map(x=>x.priority))].join(', ')));const right=el('div','value',p.target);if(manual)right.append(button('Поручить обновление в App Store',()=>approveStore(d,manual,store.name),'primary'));list.append(add(item,left,right))}
     if(!found.length)list.append(el('p','empty','Нет найденных обновлений. Проверьте статус индексов.'));if(found.length>300)list.append(el('p','muted','Показано 300 из '+found.length));updateCount()};
   const all=button('Выбрать все доступные',()=>{checked.clear();for(const p of candidates)checked.set(key(p),allowed.get(key(p)));draw()});all.disabled=!candidates.length;
   const approveAll=button('Одобрить все обновления',()=>approveDeviceAll(d),'primary');approveAll.disabled=!candidates.length;actions.append(approveAll,approve,all,button('Снять выбор',()=>{checked.clear();draw()}),count);
@@ -114,6 +120,7 @@ function drawMacApps(c,inv){
       left.append(el('b','',a.name),el('small','',macOrigins[a.origin]||a.origin),el('small','muted',(macScopes[a.scope]||'')+a.relative_path));
       if(a.bundle_id)left.append(el('small','',a.bundle_id));
       left.append(el('small','muted',(macSignatures[a.signature]||a.signature)+(a.team_id?' · Team '+a.team_id:'')+(a.signer?' · '+a.signer:'')));
+      if(a.apple_signature_verified)left.append(el('small','muted','Подпись Apple проверена агентом'));
       if(a.homebrew_receipt)left.append(el('small','muted','Homebrew: '+a.homebrew_receipt.key+' · receipt '+a.homebrew_receipt.version));
       if(a.store_receipt)left.append(el('small','muted','Признак App Store'+(a.store_id?' · ID '+a.store_id:' · ID не найден')));
       if(a.store_catalog){const o=a.store_catalog;left.append(el('small','muted','App Store '+o.country.toUpperCase()+': '+o.version+' · macOS ≥ '+o.minimum_os+' · '+(macStoreStates[o.state]||o.state)+' · только обзор'))}
@@ -197,7 +204,8 @@ const deliveryLabels={received:'Агент получил задание',missin
 function drawPatches(c,d,patches){
   title(c,'Одобренные установки и отчёты');const list=el('div','detail-list');
   for(const p of patches){
-    const block=el('div','list-row'),body=add(el('div'),el('b','',[...new Set(p.plan.updates.map(u=>(u.source||'apt').toUpperCase()))].join(' + ')+' · '+p.plan.updates.length+' пакетов'),el('small','','Одобрено: '+time(p.created_at)),el('small','',p.message||'Ожидает локального согласия'));
+    const store=p.plan.updates.length===1&&p.plan.updates[0].source==='app_store_manual';
+    const block=el('div','list-row'),body=add(el('div'),el('b','',store?'App Store · ручное поручение':[...new Set(p.plan.updates.map(u=>(u.source||'apt').toUpperCase()))].join(' + ')+' · '+p.plan.updates.length+' пакетов'),el('small','','Одобрено: '+time(p.created_at)),el('small','',p.message||'Ожидает локального согласия'));
     if(p.policy_group)body.append(pill('Политика: '+p.policy_group,'ok'));
     if(p.status==='awaiting_user'){body.append(el('small','',p.received_at?(deliveryLabels[p.delivery_state]||'Агент получил задание')+' · '+time(p.delivery_at):'Ожидает подтверждения доставки агентом (0.4.6+)'));body.append(el('small','','Напоминаний: '+p.reminders+' · следующее: '+time(p.next_reminder)));}
     const actual=p.proposal?.updates||p.plan.updates,initial=new Set(p.plan.updates.map(u=>(u.source||'apt')+':'+u.name));
@@ -205,8 +213,10 @@ function drawPatches(c,d,patches){
     if(extra.length)body.append(el('p','muted','Дополнительные обязательные зависимости: '+extra.length+' · отдельного одобрения не требуется'));
     const reports=new Map((p.report?.packages||[]).map(r=>[(r.source||'apt')+':'+r.name,r]));const details=el('div');
     const appendUpdates=(items)=>{for(const u of items){const key=(u.source||'apt')+':'+u.name,r=reports.get(key);details.append(el('small','',(initial.has(key)?'':'Зависимость · ')+(u.source||'apt')+' · '+u.name+': '+(u.installed||'новый пакет')+' → '+u.target+(r?' · факт: '+(r.after??'не проверено'):'')))}};appendUpdates(actual.slice(0,50));body.append(details);if(actual.length>50){const expand=button('Показать все '+actual.length,()=>{appendUpdates(actual.slice(50));expand.remove()});body.append(expand)}
-    if(p.report)body.append(el('small','','Код: '+(p.report.exit_code??'не запускалось')+' · перезагрузка: '+(p.report.reboot_required===true?'да':p.report.reboot_required===false?'нет':'не определено')));
-    const side=add(el('div'),pill(labels[p.status]||p.status,p.status==='succeeded'?'ok':p.status==='failed'?'bad':'warning'));
+    if(store){body.append(el('small','muted',p.status==='awaiting_store'?'Ожидается новая инвентаризация (до 24 часов); агент не устанавливает приложение.':p.status==='succeeded'?'Целевая версия обнаружена. Установка агентом не выполнялась.':'Установка агентом не выполняется.'));}
+    if(p.report&&!store)body.append(el('small','','Код: '+(p.report.exit_code??'не запускалось')+' · перезагрузка: '+(p.report.reboot_required===true?'да':p.report.reboot_required===false?'нет':'не определено')));
+    const side=add(el('div'),pill(store&&p.status==='succeeded'?'Целевая версия подтверждена':store&&p.status==='running'?'Подготовка App Store':labels[p.status]||p.status,p.status==='succeeded'?'ok':p.status==='failed'?'bad':'warning'));
+    if(store&&p.status==='awaiting_store')side.append(button('Закрыть проверку',async()=>{if(confirm('Закрыть наблюдение? Это не отменяет действия сотрудника в App Store.'))try{await api('/devices/'+d.id+'/patches/'+p.id+'/cancel','POST');await refresh()}catch(e){error(e)}}));
     if(p.status==='reboot_required'&&p.plan?.updates?.some(u=>u.source==='apple')){side.append(button('Закрыть запись',async()=>{if(confirm('Закрыть запись о проверке? Это не отменяет обновление, уже подготовленное Apple.'))try{await api('/devices/'+d.id+'/patches/'+p.id+'/cancel','POST');await refresh()}catch(e){error(e)}}));}
     if(['awaiting_user','awaiting_operator'].includes(p.status)||p.status==='manual_review'&&p.message.startsWith('Lease expired'))side.append(button('Закрыть',async()=>{if(confirm('Отозвать задание?'))try{await api('/devices/'+d.id+'/patches/'+p.id+'/cancel','POST');await refresh()}catch(e){error(e)}}));
     if(['failed','manual_review','reboot_required','succeeded'].includes(p.status)){
