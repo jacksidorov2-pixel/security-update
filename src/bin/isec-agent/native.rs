@@ -40,6 +40,10 @@ fn display_plan(plan:&Plan)->String{
     let mut text=format!("Одобрено обновлений: {}\n\n",plan.updates.len());
     for u in &plan.updates{text.push_str(&format!("[{}] {}: {} → {}\n",u.source.as_str(),u.name,if u.installed.is_empty(){"новый пакет (зависимость)"}else{&u.installed},u.target));}
     if patch::is_major_plan(plan){let u=&plan.updates[0];return format!("МАЖОРНОЕ обновление macOS: {} → {}\n\nТекущая версия не должна быть необходима для разработки или работы. Проверьте совместимость ПО, сохраните документы и резервную копию. Установка требует локальной системной авторизации; возможна перезагрузка. Подтвердите VPN или офисную сеть.",u.installed,u.target)}
+    if patch::is_mau_plan(plan){
+        let u=&plan.updates[0];let name=inventory::mau::app_name(&u.name).unwrap_or("Microsoft Office");
+        return format!("Microsoft AutoUpdate: {name} · {} → {}\n\nСохраните работу и полностью закройте приложение. Не открывайте его до окончания проверки. Агент запросит только указанную версию, без принудительного закрытия, sudo, смены канала MAU и перезагрузки. Подтвердите подключение к VPN или офисной сети.",u.installed,u.target)
+    }
     if patch::is_store_plan(plan){
         let u=&plan.updates[0];let name=inventory::macos_apps::manual_app(&u.name).unwrap_or("App Store");
         return format!("Ручное обновление App Store: {name} · {} → {}\n\nСохраните работу и закройте приложение. После согласия откроется штатный App Store. В разделе «Обновления» выберите только {name} версии {}. Не нажимайте «Обновить все». Если версия отличается, не устанавливайте её и сообщите ИБ. Агент не устанавливает приложения и не запрашивает пароль Apple ID. Целевая версия будет проверяться по инвентаризации в течение 24 часов.\nПодтвердите подключение к VPN или офисной сети.",u.installed,u.target,u.target)
@@ -111,7 +115,7 @@ async fn snap_inventory()->Inventory{
     i
 }
 async fn preflight(plan:&Plan,resolve_rpm:bool,ui:Option<&LocalUi>)->Result<Plan,Error>{
-    if !patch::valid_plan(plan)||patch::is_store_plan(plan){return Err("invalid approved native plan".into())}
+    if !patch::valid_plan(plan)||patch::is_store_plan(plan)||patch::is_mau_plan(plan){return Err("invalid approved native plan".into())}
     if plan.updates.iter().all(|u|u.source.is_macos()){
         let apple=patch::only_source(plan,PatchSource::Apple);
         let brew=patch::only_source(plan,PatchSource::HomebrewFormula);
@@ -166,7 +170,7 @@ async fn apply_snap(u:&Update)->Result<(),Error>{
 }
 const INSTALLED_AGENT:&str="/usr/local/bin/isec-agent";
 async fn install(original:&Plan,plan:&Plan,ui:&LocalUi)->Result<(i32,String),Error>{
-    if patch::is_store_plan(original)||patch::is_store_plan(plan){return Err("App Store must not enter the native installer".into())}
+    if patch::is_store_plan(original)||patch::is_store_plan(plan)||patch::is_mau_plan(original)||patch::is_mau_plan(plan){return Err("Separate App Store/Office plan must not enter the generic native installer".into())}
     if plan.updates.iter().all(|u|u.source.is_macos()){
         if !patch::same_plan(original,plan)||!matches!(ui,LocalUi::Terminal){return Err("macOS installation requires the exact consented terminal plan".into())}
         let brew=patch::only_source(plan,PatchSource::HomebrewFormula);
@@ -287,7 +291,7 @@ pub(super) async fn apply_native(mut args:impl Iterator<Item=String>)->Result<()
         PatchSource::Apt|PatchSource::Snap=>!patch::apt_distro(i.distro_id.as_deref()),
         PatchSource::Rpm=>!patch::rpm_distro(i.distro_id.as_deref())&&!(is_resolved&&inventory::zypper_distro(i.distro_id.as_deref())),
         PatchSource::FlatpakSystem=>false,
-        PatchSource::FlatpakUser|PatchSource::Apple|PatchSource::HomebrewFormula|PatchSource::HomebrewCask|PatchSource::AppStoreManual=>true
+        PatchSource::FlatpakUser|PatchSource::Apple|PatchSource::HomebrewFormula|PatchSource::HomebrewCask|PatchSource::AppStoreManual|PatchSource::MicrosoftOffice=>true
     }){return Err("invalid plan or unsupported distribution".into())}
     // Keep Flatpak separate from native OS package manager transactions.
     let flatpak=patch::only_source(&plan,PatchSource::FlatpakSystem);
@@ -375,6 +379,47 @@ impl Agent{
         // Do not repeat open or send a contradictory report if the acknowledgement was lost.
         Err(last.unwrap_or_else(||"App Store handoff acknowledgement unavailable".into()))
     }
+    async fn local_mau_install(&self,lease:&Claim)->Result<(),Error>{
+        let plan=&lease.plan;
+        let before=tokio::time::timeout(Duration::from_secs(600),self.collect_snapshot(self.config.macos_app_store_catalog)).await.ok();
+        let prepared:Result<(),Error>=async{
+            if !cfg!(target_os="macos")||!super::macos_native::active_session().await||!io::stdin().is_terminal()||!io::stdout().is_terminal(){
+                return Err("Office update requires the active employee Terminal".into())
+            }
+            let i=before.as_ref().ok_or("fresh inventory unavailable")?;
+            if !patch::matches_inventory(plan,i){return Err("Office installed build, registration or offered build changed; re-scan and approve again".into())}
+            self.post_snapshot(i,false).await?;
+            Ok(())
+        }.await;
+        let result=match prepared{
+            Ok(())=>inventory::mau::apply(plan).await,
+            Err(e)=>Err(e.to_string()),
+        };
+        let (started,mut exit_code,mut message)=match result{
+            Ok((code,reason))=>(true,code,reason),
+            Err(reason)=>(false,Some(1),format!("MAU not started: {reason}")),
+        };
+        let after=if started{tokio::time::timeout(Duration::from_secs(600),self.collect_snapshot(self.config.macos_app_store_catalog)).await.ok()}else{before.clone()};
+        let mut verified=false;
+        if let Some(i)=&after{
+            verified=patch::plan_verified(plan,i);
+            if let Err(e)=self.post_snapshot(i,false).await{
+                eprintln!("Office post-install inventory delivery failed: {e}");verified=false;
+            }
+        }
+        if started&&!before.as_ref().zip(after.as_ref()).is_some_and(|(b,a)|inventory::mau::other_apps_unchanged(b,a,&plan.updates[0].name)){
+            exit_code=None;
+            message="MAU review required: other pilot Office bundle state changed or could not be verified".into();
+        }
+        let packages=patch::results(plan,after.as_ref());
+        let r=Report{nonce:lease.nonce.clone(),exit_code,message:diagnostic(&message,480),reboot_required:None,inventory_verified:verified,packages};
+        let state=self.patch_report(&lease.id,&r).await?;
+        for p in &r.packages{
+            println!("Microsoft AutoUpdate · {}: {} → {} · факт: {}",inventory::mau::app_name(&p.name).map(str::to_owned).unwrap_or_else(||p.name.clone()),p.before,p.target,p.after.as_deref().unwrap_or("не подтверждён"));
+        }
+        let text=if state=="succeeded"{"Точная сборка Office подтверждена новой инвентаризацией."}else if !started{"Обновление не началось. Закройте приложение или проверьте каталог и повторите одобрение."}else{"Результат MAU требует ручной проверки. Не повторяйте установку до подтверждения состояния штатного обновляющего модуля."};
+        println!("{text}");println!("{}",r.message);inform(&LocalUi::Terminal,text).await;Ok(())
+    }
     pub(super) async fn local_patch(&self,manual:bool,config:&Path)->Result<(),Error>{
         if !cfg!(any(target_os="linux",target_os="macos")){return Err("unsupported platform".into())}
         let Some(assignment)=self.patch_pending().await?else{if manual{println!("Одобренных обновлений нет.");}return Ok(())};
@@ -433,6 +478,7 @@ impl Agent{
         // Consent is explicit, never inferred from a timer or remote payload.
         let lease:Claim=self.call(Method::POST,&format!("/patches/{}/claim",assignment.id),Some(&json!({"consent":true,"network_confirmed":true,"plan":assignment.plan}))).await?;
         if lease.id!=assignment.id||lease.plan!=assignment.plan||!valid_text(&lease.nonce,128){return Err("invalid patch lease".into())}
+        if patch::is_mau_plan(&lease.plan){return self.local_mau_install(&lease).await}
         if patch::is_store_plan(&lease.plan){return self.local_store_handoff(&lease).await}
         let before=tokio::time::timeout(Duration::from_secs(600),self.collect_snapshot(self.config.macos_app_store_catalog)).await.ok();
         let preflight=if before.as_ref().is_some_and(|i|patch::matches_installed(&lease.plan,i)&&(!patch::is_major_plan(&lease.plan)||patch::matches_inventory(&lease.plan,i))){

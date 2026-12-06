@@ -48,6 +48,7 @@ jobs:
       - run: python3 tests/homebrew_cask_smoke.py
       - run: python3 tests/macos_apps_smoke.py
       - run: python3 tests/macos_mau_smoke.py
+      - run: python3 tests/macos_mau_native_smoke.py
       - run: python3 tests/macos_store_smoke.py
       - run: python3 tests/apple_advisory_smoke.py
       - run: python3 tests/release_targets_smoke.py
@@ -185,6 +186,7 @@ jobs:
       - run: python3 tests/homebrew_cask_smoke.py
       - run: python3 tests/macos_apps_smoke.py
       - run: python3 tests/macos_mau_smoke.py
+      - run: python3 tests/macos_mau_native_smoke.py
       - run: python3 tests/macos_store_smoke.py
       - run: python3 tests/apple_advisory_smoke.py
       - run: python3 tests/release_targets_smoke.py

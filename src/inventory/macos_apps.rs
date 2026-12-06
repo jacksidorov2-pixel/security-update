@@ -60,6 +60,7 @@ pub struct Application{
     pub homebrew_receipt:Option<HomebrewReceipt>,pub store_catalog:Option<StoreObservation>,
     #[serde(default,skip_serializing_if="is_false")] pub apple_signature_verified:bool,
     #[serde(default,skip_serializing_if="Option::is_none")] pub microsoft_update:Option<super::mau::Observation>,
+    #[serde(default,skip_serializing_if="is_false")] pub microsoft_signature_verified:bool,
 }
 #[derive(Debug,Clone)]
 pub(super) struct BrewPath{pub path:PathBuf,pub receipt:HomebrewReceipt}
@@ -299,11 +300,17 @@ async fn inspect(p:BundlePath)->Option<(PathBuf,Application)>{
     let name=Path::new(&p.relative).file_stem()?.to_str()?.to_owned();
     let origin=if p.scope==Scope::System{Origin::System}else if receipt{Origin::AppStoreReceipt}else{Origin::Unattributed};
     let mut a=Application{name,scope:p.scope,relative_path:p.relative,bundle_id:id,short_version:short,build_version:build,
-        signature:sig.0,team_id:sig.1,signer:sig.2,origin,store_receipt:receipt,store_id:sid,homebrew_receipt:None,store_catalog:None,apple_signature_verified:false,microsoft_update:None};
+        signature:sig.0,team_id:sig.1,signer:sig.2,origin,store_receipt:receipt,store_id:sid,homebrew_receipt:None,store_catalog:None,apple_signature_verified:false,microsoft_update:None,microsoft_signature_verified:false};
     if manual_identity(&a){
         a.apple_signature_verified=apple_signed_bundle(&p.path,a.bundle_id.as_deref().unwrap_or("")).await;
     }
     Some((p.path,a))
+}
+pub(super) async fn inspect_global(name:&str)->Option<Application>{
+    let relative=format!("{name}.app");
+    let path=PathBuf::from("/Applications").join(&relative);
+    if !directory(&path){return None}
+    inspect(BundlePath{scope:Scope::Global,path,relative}).await.map(|(_,a)|a)
 }
 fn associate(path:&Path,a:&mut Application,brew:&[BrewPath]){
     if a.scope==Scope::System{return}
@@ -462,7 +469,7 @@ pub(super) async fn collect(i:&mut Inventory,brew:&[BrewPath],store_enabled:bool
 
 #[cfg(test)]mod tests{
     use super::*;use serde_json::json;
-    fn app()->Application{Application{name:"Demo".into(),scope:Scope::Global,relative_path:"Demo.app".into(),bundle_id:Some("org.example.demo".into()),short_version:Some("1.9".into()),build_version:Some("123".into()),signature:Signature::SignedMetadata,team_id:Some("AB12345678".into()),signer:Some("Developer ID Application: Demo".into()),origin:Origin::AppStoreReceipt,store_receipt:true,store_id:Some("1234567".into()),homebrew_receipt:None,store_catalog:None,apple_signature_verified:false,microsoft_update:None}}
+    fn app()->Application{Application{name:"Demo".into(),scope:Scope::Global,relative_path:"Demo.app".into(),bundle_id:Some("org.example.demo".into()),short_version:Some("1.9".into()),build_version:Some("123".into()),signature:Signature::SignedMetadata,team_id:Some("AB12345678".into()),signer:Some("Developer ID Application: Demo".into()),origin:Origin::AppStoreReceipt,store_receipt:true,store_id:Some("1234567".into()),homebrew_receipt:None,store_catalog:None,apple_signature_verified:false,microsoft_update:None,microsoft_signature_verified:false}}
     #[test]fn identities_and_catalog(){
         let mut a=app();assert!(valid_app(&a,"15.2"));assert_eq!(a.store_key().unwrap(),"1234567:org.example.demo");
         let req=BTreeMap::from([("1234567".into(),"org.example.demo".into())]);

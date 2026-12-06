@@ -8,7 +8,7 @@ const ctx=vm.createContext({assert,console,E,flatten,contents,document:{createEl
 vm.runInContext(src.slice(src.indexOf('function el('),src.indexOf('async function api('))+src.slice(src.indexOf('function title('),src.indexOf('function title(')+src.slice(src.indexOf('function title(')).indexOf('\n',src.slice(src.indexOf('function title(')).indexOf('\n')+1))+src.slice(src.indexOf('function majorPolicyText('),src.indexOf('function appleAdvisoryUrl(')),ctx);
 vm.runInContext(`
 const checkedUpdates=new Map();let detail={eligible_updates:[{source:'app_store_review',name:'123:org.example.demo',installed:'1.9',target:'1.10'}]};
-let approved,majorApproved;function approveMajor(d,u){majorApproved={d,u}}function approveStore(d,u,name){approved={d,u,name}}function approveUpdates(){throw Error('unexpected approval')}function approveDeviceAll(){throw Error('unexpected approval')}
+let approved,majorApproved,mauApproved;function approveMau(d,u,name){mauApproved={d,u,name}}function approveMajor(d,u){majorApproved={d,u}}function approveStore(d,u,name){approved={d,u,name}}function approveUpdates(){throw Error('unexpected approval')}function approveDeviceAll(){throw Error('unexpected approval')}
 const app={name:'Demo <script>',scope:'global',relative_path:'Demo <script>.app',bundle_id:'org.example.demo',team_id:'AB12345678',signer:'Example',signature:'signed_metadata',origin:'app_store_receipt',store_receipt:true,store_id:'123',short_version:'1.9',build_version:'42',store_catalog:{country:'us',version:'1.10',minimum_os:'14.0',state:'newer'}};
 const inv={platform:'macos',mac_apps:[app],packages:[],sources:[],available:[{source:'app_store_review',name:'123:org.example.demo',target:'1.10'}]};
 const ui=E('div');drawMacApps(ui,inv);assert.ok(contents(ui).includes('Demo <script>'));assert.ok(contents(ui).includes('Сборка 42'));assert.ok(contents(ui).includes('Team AB12345678'));assert.ok(contents(ui).includes('только обзор'));
@@ -48,5 +48,15 @@ assert.ok(contents(m).includes('Microsoft Word'));assert.ok(contents(m).includes
 assert.ok(contents(m).includes('только обзор'));assert.equal(flatten(m).filter(e=>e.type==='checkbox').length,0);
 assert.equal(flatten(m).find(e=>e.textContent==='Одобрить все обновления').disabled,true);
 const mi=E('div');drawMacApps(mi,office);assert.ok(contents(mi).includes('подпись Microsoft проверена'));
+const ready={...mau,microsoft_signature_verified:true,microsoft_update:{...mau.microsoft_update,native_ready:true}};
+const nu={source:'microsoft_office',name:'MSWD2019',installed:ready.microsoft_update.installed,target:ready.microsoft_update.target};
+detail={eligible_updates:[nu],microsoft_office_updates:[nu]};
+for(const [approved,revoked,app] of [['approved',false,ready],['pending',false,ready],['approved',true,ready],['approved',false,mau]]){
+  const root=E('div');drawUpdates(root,{id:'mac-office',platform:'macos',approval:approved,revoked},{...office,mac_apps:[app]});
+  const btn=flatten(root).find(e=>e.textContent==='Одобрить обновление Office');
+  assert.equal(!!btn,approved==='approved'&&!revoked&&app===ready);
+  assert.equal(flatten(root).filter(e=>e.type==='checkbox').length,0);
+  if(btn){btn.click();assert.deepEqual(mauApproved.u,nu);assert.equal(mauApproved.name,'Microsoft Word')}
+}
 console.log('PASS: macOS inventory filtering, literal app names, regional review and no approval controls for App Store');
 `,ctx);

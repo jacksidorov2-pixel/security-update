@@ -208,11 +208,14 @@ fn processes_match(ps:&str,app:&str)->bool{
 const WORKSPACE:&str=r#"ObjC.import('AppKit');var a=$.NSWorkspace.sharedWorkspace.runningApplications;var r=[];for(var i=0;i<a.count;i++){var p=a.objectAtIndex(i);var id='',path='';try{id=ObjC.unwrap(p.bundleIdentifier)||''}catch(e){};try{path=ObjC.unwrap(p.bundleURL.path)||''}catch(e){};r.push([id,path]);}JSON.stringify(r)"#;
 pub async fn idle(name:&str,pin:&Pin)->bool{
     let Some(app)=app_name(name)else{return false};
+    bundle_idle(app,&pin.bundle_id).await
+}
+pub(super) async fn bundle_idle(app:&str,bundle:&str)->bool{
     let Some(ps)=text("/bin/ps",&["-ww","-axo","comm="]).await else{return false};
     if ps.is_empty()||processes_match(&ps,app){return false}
     let Some(t)=text("/usr/bin/osascript",&["-l","JavaScript","-e",WORKSPACE]).await else{return false};
     let Ok(rows)=serde_json::from_str::<Vec<[String;2]>>(&t)else{return false};
-    !rows.is_empty()&&!rows.iter().any(|r|r[0]==pin.bundle_id||processes_match(&r[1],app))
+    !rows.is_empty()&&!rows.iter().any(|r|r[0].eq_ignore_ascii_case(bundle)||processes_match(&r[1],app))
 }
 pub fn verify_archive(path:&Path,expected:&str)->bool{
     use std::io::Read;

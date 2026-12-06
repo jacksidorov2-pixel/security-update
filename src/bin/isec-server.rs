@@ -236,6 +236,7 @@ fn operator_routes()->Router<App>{
         .route("/api/v1/admin/devices/{id}/releases/{job}/cancel",post(release_api::cancel))
         .route("/api/v1/admin/devices/{id}/patches",post(patch_api::approve_plan))
         .route("/api/v1/admin/devices/{id}/patches/all",post(patch_api::approve_all_device))
+        .route("/api/v1/admin/devices/{id}/patches/microsoft",post(patch_api::approve_mau))
         .route("/api/v1/admin/devices/{id}/patches/store",post(patch_api::approve_store))
         .route("/api/v1/admin/devices/{id}/patches/major",post(patch_api::approve_major))
         .route("/api/v1/admin/updates",get(registry::updates))
