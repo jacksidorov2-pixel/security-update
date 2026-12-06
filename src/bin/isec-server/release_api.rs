@@ -95,7 +95,7 @@ fn approval_block(c:&Connection,id:&str,m:&Manifest)->Result<Option<&'static str
     if !h.eligible(m,platform){return Ok(Some("incompatible"))}
     let active:i64=c.query_row(&format!("SELECT count(*) FROM agent_releases WHERE device_id=?1 AND (status IN {ACTIVE} OR status='manual_review')"),[id],|r|r.get(0))?;
     if active>0{return Ok(Some("release_active"))}
-    let patches:i64=c.query_row("SELECT count(*) FROM patch_assignments WHERE device_id=?1 AND (status IN ('awaiting_user','awaiting_operator','running','awaiting_store') OR (status='reboot_required' AND ?2) OR (status='manual_review' AND message LIKE 'Lease expired%'))",params![id,platform==Platform::Macos],|r|r.get(0))?;
+    let patches:i64=c.query_row("SELECT count(*) FROM patch_assignments WHERE device_id=?1 AND (status IN ('awaiting_user','awaiting_operator','running','awaiting_store') OR (status='reboot_required' AND ?2) OR (status='manual_review' AND (message LIKE 'Lease expired%' OR message LIKE 'MAU review required:%')))",params![id,platform==Platform::Macos],|r|r.get(0))?;
     if patches>0{return Ok(Some("patch_active"))}
     Ok(None)
 }
