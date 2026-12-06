@@ -61,6 +61,7 @@ fn pin(v:&str)->Option<String>{
 }
 pub fn native_upgrade(id:&str,old:&str,target:&str)->bool{
     app_name(id).is_some()&&native_version(old)&&native_version(target)&&pin(target).is_some()&&newer(old,target)
+        &&version(old).zip(version(target)).is_some_and(|((om,_,op),(tm,_,tp))|(tm,tp)>=(om,op))
 }
 fn installed(a:&Application)->Option<String>{
     let s=a.short_version.as_deref()?;
@@ -148,7 +149,7 @@ fn newer(old:&str,target:&str)->bool{
     match (version(old),version(target)){
         // Do not treat a different display patch number with the same
         // actual build as an update, or a smaller build as an upgrade.
-        (Some((om,ob,op)),Some((tm,tb,tp)))=>(tm,tp)>=(om,op)&&tb>ob,
+        (Some((om,ob,_)),Some((tm,tb,_)))=>tm>=om&&tb>ob,
         _=>false,
     }
 }
@@ -388,7 +389,8 @@ mod tests{
         let mut duplicate=good.clone();duplicate["/tmp/other.app"]=json!({"Application ID":"mswd2019"});
         assert!(!registered(&duplicate,"MSWD2019"));
         assert_eq!(canonical("16.40.0@20081000").unwrap(),"16.40@20081000");
-        assert!(!newer("16.40.2@20071300","16.40@20081000"));
+        assert!(newer("16.40.2@20071300","16.40@20081000")); // legacy review only
+        assert!(!native_upgrade("MSWD2019","16.40.2@20071300","16.40@20081000"));
     }
     #[test]fn version_order(){
         assert!(newer("16.9@19010100","16.10@19020100"));
