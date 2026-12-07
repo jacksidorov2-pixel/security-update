@@ -91,7 +91,7 @@ const REASONS:&[(&str,&[&str])]=&[
     ("repository/download/network error",&["failed to download","failed to load repository","cannot download","all mirrors were tried","curl error","status code:","failed to synchronize cache","failed to fetch","error downloading"]),
     ("permission denied",&["permission denied","operation not permitted"]),
 ];
-#[derive(Default)]
+#[derive(Debug,Default)]
 struct DnfEvidence{flags:u16}
 impl DnfEvidence{
     fn observe(&mut self,bytes:&[u8]){
@@ -117,7 +117,7 @@ async fn read_evidence(mut stream:impl tokio::io::AsyncRead+Unpin)->Result<DnfEv
     }
     Ok(evidence)
 }
-async fn capture_dnf(mut cmd:Command,timeout:Option<Duration>,stage:&str,count:usize)->Result<(),Error>{
+async fn capture_dnf(mut cmd:Command,timeout:Option<Duration>,stage:&str,count:usize)->Result<DnfEvidence,Error>{
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(timeout.is_some());
     let mut child=cmd.spawn().map_err(|e|format!("DNF5 {stage}: could not start ({e})"))?;
     let stdout=child.stdout.take().ok_or("DNF5 stdout unavailable")?;
@@ -132,11 +132,11 @@ async fn capture_dnf(mut cmd:Command,timeout:Option<Duration>,stage:&str,count:u
             Err(_)=>{let _=child.kill().await;return Err(format!("DNF5 {stage}: timed out after {} s; approved {count} RPMs",limit.as_secs()).into())}
         }
     }else{task.await?};
+    let evidence=DnfEvidence{flags:out.flags|err.flags};
     if !status.success(){
-        let evidence=DnfEvidence{flags:out.flags|err.flags};
         return Err(format!("DNF5 {stage}: exit {}; approved {count} RPMs; {}",status.code().unwrap_or(-1),evidence.summary()).into())
     }
-    Ok(())
+    Ok(evidence)
 }
 fn transaction_dir(root:bool)->Result<tempfile::TempDir,Error>{
     // /tmp may be a small tmpfs on Fedora. A private, uniquely named
@@ -153,10 +153,13 @@ async fn stored_transaction(original:&Plan,dir:&Path,root:bool)->Result<String,E
     // Keep plan-native-rpm stdout strictly JSON.
     if root{println!("DNF5: {stage}, {count} RPMs (limit {} s)",timeout.as_secs());}
     else{eprintln!("DNF5: {stage}, {count} RPMs (limit {} s)",timeout.as_secs());}
-    let mut cmd=dnf_command(root);cmd.arg("upgrade").arg(store).args(specs);
-    capture_dnf(cmd,Some(timeout),stage,count).await?;
+    let mut cmd=dnf_command(root);
+    // Fedora or local drop-ins may set best=False. Require exact upgrades
+    // or an explicit failure, never silently omit unavailable/broken targets.
+    cmd.args(["--setopt=best=True","--setopt=skip_broken=False","--setopt=skip_unavailable=False"]).arg("upgrade").arg(store).args(specs);
+    let evidence=capture_dnf(cmd,Some(timeout),stage,count).await?;
     let manifest=dir.join("transaction.json");
-    let f=std::fs::symlink_metadata(&manifest).map_err(|e|format!("DNF5 {stage}: stored manifest unavailable ({e}); approved {count} RPMs; re-scan and inspect local DNF logs"))?;
+    let f=std::fs::symlink_metadata(&manifest).map_err(|e|format!("DNF5 {stage}: exit 0; approved {count} RPMs; {}; stored manifest unavailable ({e}); no installation started",evidence.summary()))?;
     if !f.is_file()||f.len()>patch::MAX_PLAN_JSON as u64{return Err(format!("DNF5 {stage}: invalid stored transaction file; approved {count} RPMs").into())}
     std::fs::read_to_string(manifest).map_err(|e|format!("DNF5 {stage}: cannot read stored manifest ({e})").into())
 }
@@ -314,6 +317,9 @@ pub(super) async fn apply(original:&Plan,effective:&Plan)->Result<(),Error>{
         let e=capture_dnf(cmd,Some(Duration::from_secs(5)),"test",1045).await.unwrap_err().to_string();
         assert!(e.contains("exit 1; approved 1045 RPMs"));
         assert!(e.contains("insufficient disk space; dependency or package conflict"));
+        let mut cmd=Command::new("/bin/sh");
+        cmd.args(["-c","printf 'Nothing provides foo' >&2; exit 0"]);
+        assert_eq!(capture_dnf(cmd,Some(Duration::from_secs(5)),"test",1).await.unwrap().summary(),"dependency or package conflict");
         let mut cmd=Command::new("/bin/sleep");cmd.arg("5");
         let e=capture_dnf(cmd,Some(Duration::from_millis(50)),"test",1).await.unwrap_err().to_string();
         assert!(e.contains("timed out"));
