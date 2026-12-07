@@ -27,7 +27,7 @@ jobs:
   linux:
     needs: flatpak-fixture
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - run: rustup default stable
@@ -105,7 +105,11 @@ jobs:
           mkdir -p target/release
           cp target/x86_64-unknown-linux-musl/release/isec-agent target/x86_64-unknown-linux-musl/release/isec-server target/release/
           file target/release/isec-agent target/release/isec-server
-      - name: Verify real signed RPM dependency transaction in Fedora (DNF5)
+      - name: Verify real signed RPM dependency transaction in pilot Fedora 43 (DNF5)
+        run: |
+          docker run --rm -v "$PWD/target/release/isec-agent:/isec-agent:ro" -v "$PWD/tests/dnf5_fixture.sh:/dnf5_fixture.sh:ro" fedora:43 bash /dnf5_fixture.sh dnf5
+        timeout-minutes: 7
+      - name: Verify real signed RPM dependency transaction in Fedora 44 (DNF5)
         run: |
           docker run --rm -v "$PWD/target/release/isec-agent:/isec-agent:ro" -v "$PWD/tests/dnf5_fixture.sh:/dnf5_fixture.sh:ro" fedora:44 bash /dnf5_fixture.sh dnf5
         timeout-minutes: 7

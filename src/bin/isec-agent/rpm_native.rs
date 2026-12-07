@@ -89,6 +89,7 @@ const REASONS:&[(&str,&[&str])]=&[
     ("dependency or package conflict",&["nothing provides","conflicting requests","cannot install both","cannot install the best","problem:","cannot resolve dependencies","conflicts with"]),
     ("approved package unavailable",&["no match for argument","no packages to upgrade","no match for","unable to find a match","not available"]),
     ("repository/download/network error",&["failed to download","failed to load repository","cannot download","all mirrors were tried","curl error","status code:","failed to synchronize cache","failed to fetch","error downloading"]),
+    ("superuser privileges required",&["requires superuser privileges","user has insufficient privileges","must be run as root"]),
     ("permission denied",&["permission denied","operation not permitted"]),
 ];
 #[derive(Debug,Default)]
@@ -156,7 +157,11 @@ async fn stored_transaction(original:&Plan,dir:&Path,root:bool)->Result<String,E
     let mut cmd=dnf_command(root);
     // Fedora or local drop-ins may set best=False. Require exact upgrades
     // or an explicit failure, never silently omit unavailable/broken targets.
-    cmd.args(["--setopt=best=True","--setopt=skip_broken=False","--setopt=skip_unavailable=False"]).arg("upgrade").arg(store).args(specs);
+    cmd.args(["--setopt=best=True","--setopt=skip_broken=False","--setopt=skip_unavailable=False"]).arg("upgrade").arg("--downloadonly").arg(store).args(specs);
+    // DNF5 5.2.17 (Fedora 43) considers --store alone privileged.
+    // --downloadonly explicitly permits unprivileged preparation; the
+    // --store branch still writes the complete transaction and RPMs first.
+    // This is never passed to replay, which remains separately elevated.
     let evidence=capture_dnf(cmd,Some(timeout),stage,count).await?;
     let manifest=dir.join("transaction.json");
     let f=std::fs::symlink_metadata(&manifest).map_err(|e|format!("DNF5 {stage}: exit 0; approved {count} RPMs; {}; stored manifest unavailable ({e}); no installation started",evidence.summary()))?;
@@ -309,6 +314,9 @@ pub(super) async fn apply(original:&Plan,effective:&Plan)->Result<(),Error>{
         second.observe(b"No space left on device; password=fake-secret");
         second.observe(b"Failed to download https://user:fake-secret@example.invalid");
         assert_eq!(second.summary(),"insufficient disk space; repository/download/network error");
+        let mut privilege=DnfEvidence::default();
+        privilege.observe(b"The requested operation requires superuser privileges. Please log in as a user with elevated rights");
+        assert_eq!(privilege.summary(),"superuser privileges required");
     }
     #[cfg(unix)]
     #[tokio::test]async fn subprocess_exit_and_deadline(){
