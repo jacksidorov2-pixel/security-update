@@ -9,36 +9,58 @@ pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
         CREATE TABLE IF NOT EXISTS nvd_app_generation(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL);
         INSERT OR IGNORE INTO nvd_app_generation VALUES(1,0);")
 }
-// Only uncomplicated OR alternatives, not AND prerequisites, negation,
-// edition-specific or escaped CPEs. Unsupported conditions are coverage gaps.
+// A new marker forces a one-time backfill without dropping the existing index.
+pub(super) const INDEX_PREFIX:&str="app2:";
+fn parsed(m:&Value)->Option<Vec<&str>>{
+    let cpe=m["criteria"].as_str()?;let p:Vec<_>=cpe.split(':').collect();
+    if p.len()!=13||p[..2]!=["cpe","2.3"]||!matches!(p[2],"a"|"o")||cpe.contains('\\')||!p[3..5].iter().all(|s|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_.-".contains(&b)))||![6,7,8,9,11,12].iter().all(|n|matches!(p[*n],"*"|"-"))||!matches!(p[10],"*"|"-"|"macos"|"mac_os_x"|"os_x"|"linux"){return None}
+    if p[5]!="*"&&numeric(p[5]).is_none(){return None}
+    let bounds=["versionStartIncluding","versionStartExcluding","versionEndIncluding","versionEndExcluding"];
+    if bounds.iter().any(|k|m.get(*k).is_some_and(|v|v.as_str().and_then(numeric).is_none())){return None}
+    if m.get(bounds[0]).is_some()&&m.get(bounds[1]).is_some()||m.get(bounds[2]).is_some()&&m.get(bounds[3]).is_some(){return None}
+    Some(p)
+}
+fn mac_os(p:&[&str])->bool{p[2]=="o"&&p[3]=="apple"&&matches!(p[4],"macos"|"mac_os_x"|"os_x")}
+fn known_prerequisite(m:&Value)->bool{m["vulnerable"]==false&&parsed(m).is_some_and(|p|mac_os(&p))}
+// OR alternatives and AND configurations with independently checkable macOS
+// prerequisites. Never flatten unknown requirements or negated conditions.
 fn simple_criteria(configurations:&[Value])->Vec<(String,String,Value)>{
     let mut out=Vec::new();
     for config in configurations{
         let Some(nodes)=config["nodes"].as_array()else{continue};
-        if config["negate"]==true||!(config["operator"]=="OR"||config["operator"].is_null()&&nodes.len()==1){continue}
-        for node in nodes{
-            if node["operator"]!="OR"||node["negate"]==true||node.get("children").is_some(){continue}
-            let Some(matches)=node["cpeMatch"].as_array()else{continue};
-            for m in matches{
+        if config["negate"]==true||nodes.is_empty(){continue}
+        let and=config["operator"]=="AND";
+        if !(and||config["operator"]=="OR"||config["operator"].is_null()&&nodes.len()==1){continue}
+        if and&&nodes.len()<2{continue}
+        let groups=nodes.iter().map(|n|{
+            if n["operator"]!="OR"||n["negate"]==true||n.get("children").is_some(){None}else{n["cpeMatch"].as_array().filter(|v|!v.is_empty())}
+        }).collect::<Vec<_>>();
+        for (index,group) in groups.iter().enumerate(){
+            let Some(matches)=group else{continue};
+            let mut required:Vec<Vec<Value>>=Vec::new();
+            if and{
+                let mut supported=true;
+                for (j,other) in groups.iter().enumerate(){if j!=index{
+                    if let Some(other)=other.as_ref().filter(|g|g.iter().all(known_prerequisite)){required.push((*other).to_vec())}else{supported=false;break}
+                }}
+                if !supported{continue}
+            }
+            for m in *matches{
                 if m["vulnerable"]!=true{continue}
-                let Some(cpe)=m["criteria"].as_str()else{continue};
-                let p:Vec<_>=cpe.split(':').collect();
-                if p.len()!=13||p[..2]!=["cpe","2.3"]||!(p[2]=="a"||p[2]=="o"&&p[3]=="linux"&&p[4]=="linux_kernel")||cpe.contains('\\')||!p[3..5].iter().all(|s|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_.-".contains(&b)))||![6,7,8,9,11,12].iter().all(|n|p[*n]=="*")||!matches!(p[10],"*"|"macos"|"mac_os_x"|"linux"){continue}
-                if p[5]!="*"&&numeric(p[5]).is_none(){continue}
-                let bounds=["versionStartIncluding","versionStartExcluding","versionEndIncluding","versionEndExcluding"];
-                if bounds.iter().any(|k|m.get(*k).is_some_and(|v|v.as_str().and_then(numeric).is_none())){continue}
-                if p[5]=="*"&&!bounds.iter().any(|k|m.get(*k).is_some()){continue}
-                if m.get(bounds[0]).is_some()&&m.get(bounds[1]).is_some()||m.get(bounds[2]).is_some()&&m.get(bounds[3]).is_some(){continue}
-                out.push((p[3].to_owned(),p[4].to_owned(),m.clone()));
+                let Some(p)=parsed(m)else{continue};
+                if p[2]!="a"&&!mac_os(&p)&&!(p[3]=="linux"&&p[4]=="linux_kernel"){continue}
+                if p[5]=="*"&&!["versionStartIncluding","versionStartExcluding","versionEndIncluding","versionEndExcluding"].iter().any(|k|m.get(*k).is_some()){continue}
+                let mut m=m.clone();if and{m["requires_macos"]=json!(required)}
+                out.push((p[3].to_owned(),p[4].to_owned(),m));
             }
         }
     }
     out
 }
 pub(super) fn replace(c:&Connection,id:&str,status:&str,configs:&[Value])->rusqlite::Result<()>{
-    c.execute("DELETE FROM nvd_app_match WHERE cve=?1",[id])?;
+    c.prepare_cached("DELETE FROM nvd_app_match WHERE cve=?1")?.execute([id])?;
     if status.eq_ignore_ascii_case("Rejected"){return Ok(())}
-    let mut q=c.prepare("INSERT OR IGNORE INTO nvd_app_match VALUES(?1,?2,?3,?4)")?;
+    let mut q=c.prepare_cached("INSERT OR IGNORE INTO nvd_app_match VALUES(?1,?2,?3,?4)")?;
     for (vendor,product,m) in simple_criteria(configs){q.execute(params![id,vendor,product,m.to_string()])?;}
     Ok(())
 }
@@ -50,8 +72,8 @@ fn numeric(v:&str)->Option<Vec<u64>>{
 fn compare(a:&str,b:&str)->Option<Ordering>{Some(numeric(a)?.cmp(&numeric(b)?))}
 fn applicable(m:&Value,version:&str,platform:Platform)->bool{
     let Some(cpe)=m["criteria"].as_str()else{return false};let p:Vec<_>=cpe.split(':').collect();
-    if p.len()!=13||numeric(version).is_none(){return false}
-    let target_matches=match platform{Platform::Macos=>matches!(p[10],"*"|"macos"|"mac_os_x"),Platform::Linux=>matches!(p[10],"*"|"linux")};
+    if p.len()!=13||numeric(version).is_none()||mac_os(&p)&&platform!=Platform::Macos||p[2]=="o"&&p[3]=="linux"&&platform!=Platform::Linux{return false}
+    let target_matches=match platform{Platform::Macos=>matches!(p[10],"*"|"-"|"macos"|"mac_os_x"|"os_x"),Platform::Linux=>matches!(p[10],"*"|"-"|"linux")};
     if !target_matches{return false}
     if p[5]!="*"&&compare(version,p[5])!=Some(Ordering::Equal){return false}
     for (key,direction,inclusive) in [("versionStartIncluding",Ordering::Greater,true),("versionStartExcluding",Ordering::Greater,false),("versionEndIncluding",Ordering::Less,true),("versionEndExcluding",Ordering::Less,false)]{
@@ -61,16 +83,21 @@ fn applicable(m:&Value,version:&str,platform:Platform)->bool{
 // Explicit aliases, never fuzzy matching a display name to an arbitrary CPE.
 // Linux upstream versions are only leads: distro backports may already fix them.
 fn mac_identity(id:&str)->Option<(&'static str,&'static str)>{
-    Some(match id{
-        "com.google.Chrome"=>("google","chrome"),
+    Some(match id.to_ascii_lowercase().as_str(){
+        "com.google.chrome"=>("google","chrome"),
         "org.mozilla.firefox"=>("mozilla","firefox"),
         "org.mozilla.thunderbird"=>("mozilla","thunderbird"),
         "com.microsoft.edgemac"=>("microsoft","edge"),
-        "com.microsoft.VSCode"=>("microsoft","visual_studio_code"),
+        "com.microsoft.vscode"=>("microsoft","visual_studio_code"),
         "us.zoom.xos"=>("zoom","zoom"),
         "org.videolan.vlc"=>("videolan","vlc_media_player"),
-        "com.adobe.Reader"=>("adobe","acrobat_reader"),
-        "com.microsoft.Word"|"com.microsoft.Excel"|"com.microsoft.Powerpoint"|"com.microsoft.Outlook"|"com.microsoft.onenote.mac"=>("microsoft","365_apps"),
+        "com.adobe.reader"=>("adobe","acrobat_reader"),
+        "com.microsoft.word"|"com.microsoft.excel"|"com.microsoft.powerpoint"|"com.microsoft.outlook"|"com.microsoft.onenote.mac"=>("microsoft","365_apps"),
+        "com.apple.safari"=>("apple","safari"),"com.apple.dt.xcode"=>("apple","xcode"),
+        "com.microsoft.teams"|"com.microsoft.teams2"=>("microsoft","teams"),
+        "com.microsoft.onedrive"=>("microsoft","onedrive"),"com.apple.itunes"=>("apple","itunes"),
+        "org.libreoffice.script"=>("libreoffice","libreoffice"),"com.operasoftware.opera"=>("opera","opera_browser"),
+        "com.brave.browser"=>("brave","brave"),"com.docker.docker"=>("docker","desktop"),
         _=>return None,
     })
 }
@@ -96,87 +123,125 @@ fn rpm_upstream(evr:&str)->Option<&str>{
     let (_,v)=evr.split_once(':')?;let (v,_)=v.rsplit_once('-')?;numeric(v)?;Some(v)
 }
 #[derive(Clone,PartialEq,Eq,PartialOrd,Ord)]
-struct Product{vendor:&'static str,product:&'static str,name:String,version:String,observed:String}
-fn products(i:&Inventory)->(BTreeSet<Product>,usize,usize){
-    let mut out=BTreeSet::new();let(mut total,mut mapped)=(0,0);
-    if i.platform==Platform::Macos{
-        for a in &i.mac_apps{
-            total+=1;
-            let Some((vendor,product))=a.bundle_id.as_deref().and_then(mac_identity)else{continue};
-            let Some(v)=a.observed_version().filter(|v|numeric(v).is_some())else{continue};
-            if a.signature!=isec_update_center::inventory::macos_apps::Signature::SignedMetadata{continue}
-            mapped+=1;
-            out.insert(Product{vendor,product,name:a.name.clone(),version:v.into(),observed:v.into()});
-        }
-    }else if i.distro_id.as_deref()==Some("fedora"){
-        for p in i.packages.iter().filter(|p|p.source=="rpm"){
-            total+=1;
-            let name=p.name.rsplit_once('.').map(|x|x.0).unwrap_or(&p.name);
-            let Some((vendor,product))=p.source_package.as_deref().and_then(rpm_identity).or_else(||rpm_identity(name))else{continue};
-            let Some(v)=rpm_upstream(&p.version)else{continue};
-            mapped+=1;
-            out.insert(Product{vendor,product,name:p.name.clone(),version:v.into(),observed:p.version.clone()});
-        }
-    }
-    (out,total,mapped)
+struct Product{vendor:String,product:String,name:String,version:String,observed:String,exact_build:Option<String>}
+fn product(vendor:&str,product:&str,name:&str,version:&str,observed:&str,exact_build:Option<String>)->Product{
+    Product{vendor:vendor.into(),product:product.into(),name:name.into(),version:version.into(),observed:observed.into(),exact_build}
 }
-fn priority(score:Option<f64>)->&'static str{match score{Some(v) if v>=9.0=>"critical",Some(v) if v>=7.0=>"high",Some(v) if v>=4.0=>"medium",Some(v) if v>0.0=>"low",_=>"unknown"}}
-fn lookup(path:&std::path::Path,i:&Inventory,products:&BTreeSet<Product>)->Result<(Vec<Value>,usize),Box<dyn std::error::Error+Send+Sync>>{
-    let mut c=Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    c.busy_timeout(std::time::Duration::from_secs(3))?;
-    let tx=c.transaction()?;
-    let years:usize=tx.query_row("SELECT COUNT(*) FROM risk_meta WHERE source LIKE 'app:2%'",[],|r|r.get(0))?;
-    let mut q=tx.prepare("SELECT m.cve,m.criteria,n.score FROM nvd_app_match m JOIN nvd n ON n.cve=m.cve WHERE m.vendor=?1 AND m.product=?2 AND n.status!='Rejected'")?;
-    let mut out=BTreeMap::new();
-    for p in products{
-        let mut rows=q.query(params![p.vendor,p.product])?;
-        while let Some(r)=rows.next()?{
-            let id:String=r.get(0)?;let criteria:Value=serde_json::from_str(&r.get::<_,String>(1)?)?;
-            if !applicable(&criteria,&p.version,i.platform){continue}
-            let score:Option<f64>=r.get(2)?;
-            let key=(id.clone(),p.name.clone(),p.observed.clone());
-            out.entry(key).or_insert_with(||json!({"cve":id,"priority":priority(score),"source_package":p.name,"source_version":p.observed,
-                "fixed_source_version":Value::Null,"binaries":[p.name],"state":"reported_needs_review","vendor":"nvd",
-                "evidence":"nvd_applicability_review","cpe":criteria["criteria"],"upstream_version":p.version}));
-        }
-    }
-    Ok((out.into_values().collect(),years))
-}
-// Vendor bulletin has a database-date condition, not a pure product version.
-// Keep a review finding unless future inventory can independently verify it.
-fn kaspersky(i:&Inventory)->Vec<Value>{
-    let mut found=BTreeSet::new();
-    if i.platform==Platform::Macos{
-        for a in &i.mac_apps{
-            if !(a.name.eq_ignore_ascii_case("Kaspersky Endpoint Security")||a.name.eq_ignore_ascii_case("Kaspersky Endpoint Security for Mac")){continue}
-            if !a.bundle_id.as_deref().is_some_and(|v|v.to_ascii_lowercase().starts_with("com.kaspersky."))&&!a.signer.as_deref().is_some_and(|v|v.to_ascii_lowercase().contains("kaspersky")){continue}
-            let known=["12.0.0.325","12.1.0.553","12.2.0.694"];
-            let combined=a.short_version.as_deref().zip(a.build_version.as_deref()).map(|(s,b)|format!("{s}.{b}"));
-            let v=a.build_version.as_deref().filter(|v|known.contains(v)).or_else(||a.short_version.as_deref().filter(|v|known.contains(v))).or_else(||combined.as_deref().filter(|v|known.contains(v)));
-            if let Some(v)=v{found.insert((a.name.clone(),v.to_owned()));}
-        }
-    }else{
-        for p in i.packages.iter().filter(|p|p.source=="rpm"||p.source=="apt"){
-            if p.name=="kesl"||p.source=="rpm"&&p.name.rsplit_once('.').is_some_and(|(n,_)|n=="kesl"){
-                found.insert((p.name.clone(),p.version.clone()));
+fn normalized(v:&str)->String{v.to_ascii_lowercase().split(|c:char|!c.is_ascii_alphanumeric()).filter(|s|!s.is_empty()).collect::<Vec<_>>().join("_")}
+fn mac_candidates(a:&isec_update_center::inventory::macos_apps::Application)->BTreeSet<(String,String)>{
+    let mut out=BTreeSet::new();let Some(id)=a.bundle_id.as_deref()else{return out};
+    if let Some((v,p))=mac_identity(id){out.insert((v.into(),p.into()));}
+    // Exact catalog keys, not fuzzy matches: signed reverse-domain identity
+    // and normalized product name (with/without vendor prefix and Mac suffix).
+    let id=id.to_ascii_lowercase();let parts=id.split('.').collect::<Vec<_>>();
+    if parts.len()>=3&&matches!(parts[0],"com"|"org"|"net"|"io"){
+        let vendor=normalized(parts[1]);let name=normalized(&a.name);
+        if !vendor.is_empty(){
+            for n in [name.as_str(),name.strip_suffix("_for_mac").unwrap_or(&name),name.strip_suffix("_for_macos").unwrap_or(&name)]{
+                let prefix=format!("{vendor}_");
+                for key in [n,n.strip_prefix(prefix.as_str()).unwrap_or(n)]{if !key.is_empty(){
+                    out.insert((vendor.clone(),key.into()));
+                    if !key.ends_with("_for_mac")&&!key.ends_with("_for_macos"){
+                        out.insert((vendor.clone(),format!("{key}_for_mac")));out.insert((vendor.clone(),format!("{key}_for_macos")));
+                    }
+                }}
             }
         }
     }
-    found.into_iter().map(|(name,v)|json!({"cve":"CVE-2025-64984","priority":"medium","source_package":name,"source_version":v,"fixed_source_version":Value::Null,"binaries":[name],
-        "state":"reported_needs_review","vendor":"kaspersky","evidence":"kaspersky_advisory_review","advisory_url":"https://support.kaspersky.com/vulnerability/list-of-advisories/12430#181125",
-        "detail":"Vendor bulletin 2025-11-18: antivirus database release date and applicable build must be verified; no patch is authorized."})).collect()
+    out
+}
+fn apple_version<'a>(i:&'a Inventory,name:&str)->Option<&'a str>{
+    let mut found=i.packages.iter().filter(|p|p.source=="apple"&&p.name==name);let p=found.next()?;
+    if found.next().is_some()||!isec_update_center::inventory::apple::installed_valid(name,&p.version){return None}Some(&p.version)
+}
+fn products(i:&Inventory)->(BTreeSet<Product>,BTreeSet<String>){
+    let mut out=BTreeSet::new();let mut names=BTreeSet::new();
+    if i.platform==Platform::Macos{
+        for p in i.packages.iter().filter(|p|p.source=="apple"){
+            let (version,aliases):(&str,&[&str])=match p.name.as_str(){"macOS"=>(p.version.split('@').next().unwrap_or(""),&["macos","mac_os_x","os_x"]),"Safari"=>(p.version.as_str(),&["safari"]),_=>continue};
+            names.insert(p.name.clone());if apple_version(i,&p.name).is_none()||numeric(version).is_none(){continue}
+            for alias in aliases{out.insert(product("apple",alias,&p.name,version,&p.version,None));}
+        }
+        for a in &i.mac_apps{
+            names.insert(a.name.clone());
+            if a.signature!=isec_update_center::inventory::macos_apps::Signature::SignedMetadata{continue}
+            let Some(v)=a.observed_version().filter(|v|numeric(v).is_some())else{continue};
+            // Do not substitute an unrelated build for a marketing version in
+            // ranges. A full numeric build or concatenation is an exact-only lead.
+            let exact_build=a.build_version.as_deref().filter(|b|*b!=v&&numeric(b).is_some()).and_then(|b|{
+                if b.starts_with(&format!("{v}.")){Some(b.to_owned())}else if !b.contains('.')&&a.short_version.as_deref()==Some(v){Some(format!("{v}.{b}"))}else{None}
+            });
+            for (vendor,key) in mac_candidates(a){out.insert(product(&vendor,&key,&a.name,v,v,exact_build.clone()));}
+        }
+    }else if i.distro_id.as_deref()==Some("fedora"){
+        for p in i.packages.iter().filter(|p|p.source=="rpm"){
+            names.insert(p.name.clone());
+            let name=p.name.rsplit_once('.').map(|x|x.0).unwrap_or(&p.name);
+            let Some(v)=rpm_upstream(&p.version)else{continue};
+            if let Some((vendor,key))=p.source_package.as_deref().and_then(rpm_identity).or_else(||rpm_identity(name)){
+                out.insert(product(vendor,key,&p.name,v,&p.version,None));
+            }else{
+                let key=normalized(p.source_package.as_deref().unwrap_or(name));
+                if !key.is_empty(){out.insert(product(&key,&key,&p.name,v,&p.version,None));}
+            }
+        }
+    }
+    (out,names)
+}
+fn priority(score:Option<f64>)->&'static str{match score{Some(v) if v>=9.0=>"critical",Some(v) if v>=7.0=>"high",Some(v) if v>=4.0=>"medium",Some(v) if v>0.0=>"low",_=>"unknown"}}
+fn prerequisites(m:&Value,i:&Inventory)->bool{
+    let Some(groups)=m["requires_macos"].as_array()else{return true};
+    if i.platform!=Platform::Macos{return false}
+    let Some(os)=apple_version(i,"macOS").and_then(|v|v.split('@').next()).filter(|v|numeric(v).is_some())else{return false};
+    groups.iter().all(|g|g.as_array().is_some_and(|g|g.iter().any(|r|known_prerequisite(r)&&applicable(r,os,i.platform))))
+}
+fn lookup(path:&std::path::Path,i:&Inventory,products:&BTreeSet<Product>)->Result<(Vec<Value>,usize,bool,BTreeSet<String>),Box<dyn std::error::Error+Send+Sync>>{
+    let mut c=Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    c.busy_timeout(std::time::Duration::from_secs(3))?;
+    let tx=c.transaction()?;
+    let years:usize=tx.query_row("SELECT COUNT(*) FROM risk_meta WHERE source LIKE 'app2:2%'",[],|r|r.get(0))?;
+    let ready:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM risk_meta WHERE source LIKE 'app:%' OR source LIKE 'app2:%')",[],|r|r.get(0))?;
+    let mut q=tx.prepare("SELECT m.cve,m.criteria,n.score FROM nvd_app_match m JOIN nvd n ON n.cve=m.cve WHERE m.vendor=?1 AND m.product=?2 AND n.status!='Rejected'")?;
+    let mut out=BTreeMap::new();let mut mapped=BTreeSet::new();
+    // Read each CPE product once even when many RPM subpackages share it.
+    let mut grouped:BTreeMap<(&str,&str),Vec<&Product>>=BTreeMap::new();
+    for p in products{grouped.entry((&p.vendor,&p.product)).or_default().push(p);}
+    for ((vendor,product),ps) in grouped{
+        let mut rows=q.query(params![vendor,product])?;
+        while let Some(r)=rows.next()?{
+            for p in &ps{mapped.insert(p.name.clone());}
+            let id:String=r.get(0)?;let criteria:Value=serde_json::from_str(&r.get::<_,String>(1)?)?;
+            if !prerequisites(&criteria,i){continue}
+            let score:Option<f64>=r.get(2)?;
+            for p in &ps{
+                let version=if applicable(&criteria,&p.version,i.platform){p.version.as_str()}else if let Some(build)=p.exact_build.as_deref().filter(|b|parsed(&criteria).is_some_and(|c|c[5]!="*"&&compare(b,c[5])==Some(Ordering::Equal))&&applicable(&criteria,b,i.platform)){build}else{continue};
+                let key=(id.clone(),p.name.clone(),p.observed.clone());
+                out.entry(key).or_insert_with(||json!({"cve":id,"priority":priority(score),"source_package":p.name,"source_version":p.observed,
+                    "fixed_source_version":Value::Null,"binaries":[p.name],"state":"reported_needs_review","vendor":"nvd",
+                    "evidence":"nvd_applicability_review","cpe":criteria["criteria"],"upstream_version":version}));
+            }
+        }
+    }
+    Ok((out.into_values().collect(),years,ready,mapped))
 }
 pub(super) fn is_review(v:&Value)->bool{matches!(v["evidence"].as_str(),Some("nvd_applicability_review"|"kaspersky_advisory_review"))}
 pub(super) fn merge(path:&std::path::Path,i:&Inventory,mut base:Value)->Value{
-    let (products,total,mapped)=products(i);
-    let mut supplemental=kaspersky(i);
-    let vendor_matches=supplemental.len();
-    let (state,years,nvd_matches)=match lookup(path,i,&products){
-        Ok((rows,years))=>{let n=rows.len();supplemental.extend(rows);("partial",years,n)},
-        Err(_)=>("feed_unavailable",0,0),
+    let (products,names)=products(i);let total=names.len();
+    let (supplemental,years,state,mapped)=match lookup(path,i,&products){
+        Ok((rows,years,ready,mapped))=>(rows,years,if ready{"partial"}else{"index_pending"},mapped),
+        Err(_)=>(vec![],0,"feed_unavailable",BTreeSet::new()),
     };
-    base["supplemental"]=json!({"status":state,"nvd_years":years,"inventory_records":total,"mapped_records":mapped,"unmapped_records":total.saturating_sub(mapped),"nvd_matches":nvd_matches,"kaspersky_matches":vendor_matches,"coverage":"explicit_product_aliases_and_simple_numeric_cpe_only"});
-    if supplemental.is_empty(){return base}
+    let unmapped=names.difference(&mapped).take(100).cloned().collect::<Vec<_>>();
+    base["supplemental"]=json!({"status":state,"nvd_years":years,"inventory_records":total,"mapped_records":mapped.len(),"unmapped_records":total.saturating_sub(mapped.len()),"unmapped_examples":unmapped,"nvd_matches":supplemental.len(),"coverage":"exact_catalog_identities_numeric_cpe_and_macos_prerequisites"});
+    if supplemental.is_empty(){
+        // If a valid inventory has been evaluated against at least some NVD
+        // data, expose partial coverage even when Apple/DNF has no snapshot.
+        if state=="partial"&&!mapped.is_empty()&&base["items"].as_array().is_some_and(|v|v.is_empty())&&!matches!(base["status"].as_str(),Some("ok"|"partial"|"stale")){
+            base["primary_status"]=base["status"].clone();base["status"]=json!("partial");
+            for key in ["total","cve_count","critical","high","review_cves","review_total"]{base[key]=json!(0);}
+        }
+        return base
+    }
     let mut items=base["items"].as_array().cloned().unwrap_or_default();
     let mut keys=items.iter().map(|x|(x["cve"].as_str().unwrap_or("").to_owned(),x["source_package"].as_str().unwrap_or("").to_owned(),x["source_version"].as_str().unwrap_or("").to_owned())).collect::<BTreeSet<_>>();
     for v in supplemental{

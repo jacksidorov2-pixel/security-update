@@ -205,14 +205,14 @@ async fn refresh_inner(path:PathBuf,state:&SyncState)->Result<usize,Error>{
     let raw=fetch(&client,INDEX).await?;
     let items=parse_index(&raw)?;let mut bytes=raw.len() as u64;
     let mut rows=BTreeSet::new();
-    // Four concurrent requests, no unbounded task creation or external URLs.
-    for batch in items.chunks(4){
-        let mut jobs=tokio::task::JoinSet::new();
-        for a in batch{jobs.spawn(fetch_article(client.clone(),a.clone()));}
-        while let Some(result)=jobs.join_next().await{
-            let(size,found)=result??;bytes+=size as u64;state.progress(bytes,None);
-            rows.extend(found);if rows.len()>MAX_ROWS{return Err("Apple snapshot row limit".into())}
-        }
+    // Rolling window: a slow locale fallback no longer blocks the other
+    // slots in a batch. Preserve the same four-request concurrency cap.
+    let mut jobs=tokio::task::JoinSet::new();let mut pending=items.iter();
+    for a in pending.by_ref().take(4){jobs.spawn(fetch_article(client.clone(),a.clone()));}
+    while let Some(result)=jobs.join_next().await{
+        let(size,found)=result??;bytes+=size as u64;state.progress(bytes,None);
+        rows.extend(found);if rows.len()>MAX_ROWS{return Err("Apple snapshot row limit".into())}
+        if let Some(a)=pending.next(){jobs.spawn(fetch_article(client.clone(),a.clone()));}
     }
     state.importing();
     tokio::task::spawn_blocking(move||save(&path,&items,&rows)).await?
