@@ -164,7 +164,8 @@ pub(super) fn import_nvd(path:&FsPath,label:&str,gz:&FsPath,meta_path:&FsPath)->
         if changed>0{app_cve::replace(&tx,&v.id,&v.vuln_status,&v.configurations)?;}
     }}
     metadata(&tx,&format!("nvd:{label}"),Some(&meta.date),n,Some(&meta.sha))?;
-    metadata(&tx,&format!("app:{label}"),Some(&meta.date),n,Some(&meta.sha))?;tx.commit()?;Ok(n)
+    metadata(&tx,&format!("app:{label}"),Some(&meta.date),n,Some(&meta.sha))?;
+    tx.execute("UPDATE nvd_app_generation SET revision=revision+1 WHERE id=1",[])?;tx.commit()?;Ok(n)
 }
 #[derive(Clone)]pub(super) struct StateHandle{pub path:PathBuf,enabled:bool,queued:Arc<Mutex<BTreeSet<String>>>,activity:Arc<Mutex<BTreeMap<String,Value>>>,intervals:Arc<Mutex<BTreeMap<String,i64>>>,wake:Arc<tokio::sync::Notify>}
 const SOURCES:[&str;4]=["kev","epss","nvd:modified","nvd:annual"];
@@ -297,7 +298,7 @@ pub(super) fn lookup(path:&FsPath,ids:&BTreeSet<String>)->BTreeMap<String,Info>{
     }result
 }
 pub(super) fn app_generation(path:&FsPath)->Option<i64>{
-    let c=read(path).ok()?;c.query_row("SELECT COALESCE(SUM(checked_at),0) FROM risk_meta WHERE source LIKE 'app:%'",[],|r|r.get(0)).ok()
+    let c=read(path).ok()?;c.query_row("SELECT revision FROM nvd_app_generation WHERE id=1",[],|r|r.get(0)).ok()
 }
 pub(super) fn priority_rank(p:&str)->u8{match p{"p1"=>4,"p2"=>3,"p3"=>2,"p4"=>1,_=>0}}
 pub(super) fn describe(info:Option<&Info>,vendor:&str)->Value{
