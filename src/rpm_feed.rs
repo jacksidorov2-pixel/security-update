@@ -241,11 +241,12 @@ pub async fn maintain(path:PathBuf,state:SyncState,needed:impl Fn()->BTreeSet<Sc
 }
 fn findings(path:&Path,i:&Inventory,scope:&Scope)->Result<Vec<Value>,Error>{
     let c=open(path)?;let mut q=c.prepare("SELECT cve,fixed,severity,repo FROM entries WHERE scope=?1 AND name=?2")?;
+    // Every distinct installed EVR is relevant to assessment (including
+    // install-only kernels). This does not make multi-version updates eligible.
     let mut installed=BTreeMap::new();
-    for p in i.packages.iter().filter(|p|p.source=="rpm"){installed.entry(p.name.as_str()).and_modify(|v|*v=None).or_insert(Some(p));}
+    for p in i.packages.iter().filter(|p|p.source=="rpm"){installed.entry((p.name.as_str(),p.version.as_str())).or_insert(p);}
     let mut out=Vec::new();
-    for (name,p) in installed{
-        let Some(p)=p else{continue};
+    for ((name,_),p) in installed{
         if !p.source_package.as_ref().is_some_and(|s|patch::rpm_name(&format!("{s}.noarch")))||!ordinary_release(&p.version,&scope.vendor,&scope.release){continue}
         // All packages in an advisory may not be vulnerable to every CVE.
         // Select the earliest known fix for this exact binary / architecture.
@@ -271,8 +272,8 @@ pub fn assess(path:&Path,i:&Inventory,limit:usize)->Value{
     if meta.is_none(){return finish(a)}
     let central=match findings(path,i,&scope){Ok(v)=>v,Err(e)=>{eprintln!("RPM assessment {}: {e}",scope.key());a["central_status"]=json!("feed_unavailable");return finish(a)}};
     let mut items=a["items"].as_array().cloned().unwrap_or_default();
-    let keys=items.iter().filter_map(|x|Some((x["cve"].as_str()?.to_owned(),x["binaries"].get(0)?.as_str()?.to_owned()))).collect::<BTreeSet<_>>();
-    for v in central{let key=(v["cve"].as_str().unwrap_or("").to_owned(),v["binaries"][0].as_str().unwrap_or("").to_owned());if !keys.contains(&key){items.push(v)}}
+    let keys=items.iter().filter_map(|x|Some((x["cve"].as_str()?.to_owned(),x["binaries"].get(0)?.as_str()?.to_owned(),x["source_version"].as_str()?.to_owned()))).collect::<BTreeSet<_>>();
+    for v in central{let key=(v["cve"].as_str().unwrap_or("").to_owned(),v["binaries"][0].as_str().unwrap_or("").to_owned(),v["source_version"].as_str().unwrap_or("").to_owned());if !keys.contains(&key){items.push(v)}}
     let(mut all,mut critical,mut high,mut review)=(BTreeSet::new(),BTreeSet::new(),BTreeSet::new(),BTreeSet::new());
     for x in &items{let id=x["cve"].as_str().unwrap_or("");all.insert(id);if x["priority"]=="critical"{critical.insert(id);}else if x["priority"]=="high"{high.insert(id);}if x["evidence"]=="central_rpm_updateinfo"{review.insert(id);}}
     a["status"]=json!(if a["status"]=="stale"||a["central_status"]=="stale"{"stale"}else{"partial"});a["coverage"]=json!("native_and_central_repository_advisories");a["total"]=json!(items.len());a["cve_count"]=json!(all.len());a["critical"]=json!(critical.len());a["high"]=json!(high.len());a["review_cves"]=json!(review.len());a["review_total"]=json!(review.len());a["items"]=json!(items);finish(a)
