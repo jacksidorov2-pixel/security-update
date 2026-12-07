@@ -23,6 +23,7 @@ fn open(path:&FsPath)->R<Connection>{
     CREATE TABLE IF NOT EXISTS kev(cve TEXT PRIMARY KEY,date_added TEXT NOT NULL,due_date TEXT NOT NULL,ransomware TEXT,triage TEXT);
     CREATE TABLE IF NOT EXISTS epss(cve TEXT PRIMARY KEY,score REAL NOT NULL,percentile REAL NOT NULL);
     CREATE TABLE IF NOT EXISTS nvd(cve TEXT PRIMARY KEY,year INTEGER NOT NULL,score REAL,version TEXT,vector TEXT,source TEXT,metric_type TEXT,modified TEXT NOT NULL,status TEXT NOT NULL,seen_at INTEGER NOT NULL);")?;
+    app_cve::initialize(&c)?;
     Ok(c)
 }
 fn read(path:&FsPath)->R<Connection>{
@@ -113,7 +114,7 @@ pub(super) fn import_epss(path:&FsPath,source:&FsPath)->R<usize>{
 #[derive(Deserialize)]struct NvdFeed{vulnerabilities:Vec<NvdItem>}
 #[derive(Deserialize)]struct NvdItem{cve:NvdCve}
 #[derive(Deserialize)]#[serde(rename_all="camelCase")]
-struct NvdCve{id:String,last_modified:String,vuln_status:String,#[serde(default)]metrics:NvdMetrics}
+struct NvdCve{id:String,last_modified:String,vuln_status:String,#[serde(default)]metrics:NvdMetrics,#[serde(default)]configurations:Vec<Value>}
 #[derive(Default,Deserialize)]#[serde(rename_all="camelCase")]
 struct NvdMetrics{#[serde(default,rename="cvssMetricV40")]cvss_metric_v40:Vec<Metric>,#[serde(default,rename="cvssMetricV31")]cvss_metric_v31:Vec<Metric>,#[serde(default,rename="cvssMetricV30")]cvss_metric_v30:Vec<Metric>,#[serde(default,rename="cvssMetricV2")]cvss_metric_v2:Vec<Metric>}
 #[derive(Deserialize)]#[serde(rename_all="camelCase")]
@@ -148,8 +149,8 @@ pub(super) fn import_nvd(path:&FsPath,label:&str,gz:&FsPath,meta_path:&FsPath)->
     let year=nvd_label(label).ok_or("invalid NVD feed label")?;let meta=nvd_meta(meta_path)?;
     let file=bounded_file(gz,128*1024*1024)?;if file.metadata()?.len()!=meta.gz_size{return Err("NVD compressed length mismatch".into())}
     let mut reader=BufReader::with_capacity(128*1024,DigestReader{inner:GzDecoder::new(file),hash:Sha256::new(),n:0,max:meta.size});
-    // Only minimal CVSS fields are deserialized. Configurations, references,
-    // descriptions, CPEs and other large data are ignored by serde.
+    // Keep applicability configurations for the local supplemental review index.
+    // Descriptions and references remain ignored.
     let feed:NvdFeed=serde_json::from_reader(&mut reader)?;
     let hash=reader.into_inner();if hash.n!=meta.size||release::hex(&hash.hash.finalize())!=meta.sha{return Err("NVD uncompressed size or SHA-256 mismatch".into())}
     let n=feed.vulnerabilities.len();if n==0||n>200_000{return Err("invalid NVD feed count".into())}
@@ -159,9 +160,12 @@ pub(super) fn import_nvd(path:&FsPath,label:&str,gz:&FsPath,meta_path:&FsPath)->
         let v=v.cve;let y=cve_year(&v.id).ok_or("invalid NVD CVE")?.max(2002);
         if year.is_some_and(|expected|expected!=y)||!seen.insert(v.id.clone())||!valid_text(&v.last_modified,100)||v.last_modified.get(..10).and_then(date_epoch).is_none()||!valid_text(&v.vuln_status,100){return Err("incorrect or duplicate NVD record".into())}
         let metric=if v.vuln_status.eq_ignore_ascii_case("Rejected"){None}else{choose_metric(&v.metrics)};
-        q.execute(params![v.id,y,metric.map(|m|m.cvss_data.base_score),metric.map(|m|m.cvss_data.version.as_str()),metric.map(|m|m.cvss_data.vector_string.as_str()),metric.map(|m|m.source.as_str()),metric.map(|m|m.kind.as_str()),v.last_modified,v.vuln_status,now()])?;
+        let changed=q.execute(params![v.id,y,metric.map(|m|m.cvss_data.base_score),metric.map(|m|m.cvss_data.version.as_str()),metric.map(|m|m.cvss_data.vector_string.as_str()),metric.map(|m|m.source.as_str()),metric.map(|m|m.kind.as_str()),v.last_modified,v.vuln_status,now()])?;
+        if changed>0{app_cve::replace(&tx,&v.id,&v.vuln_status,&v.configurations)?;}
     }}
-    metadata(&tx,&format!("nvd:{label}"),Some(&meta.date),n,Some(&meta.sha))?;tx.commit()?;Ok(n)
+    metadata(&tx,&format!("nvd:{label}"),Some(&meta.date),n,Some(&meta.sha))?;
+    metadata(&tx,&format!("app:{label}"),Some(&meta.date),n,Some(&meta.sha))?;
+    tx.execute("UPDATE nvd_app_generation SET revision=revision+1 WHERE id=1",[])?;tx.commit()?;Ok(n)
 }
 #[derive(Clone)]pub(super) struct StateHandle{pub path:PathBuf,enabled:bool,queued:Arc<Mutex<BTreeSet<String>>>,activity:Arc<Mutex<BTreeMap<String,Value>>>,intervals:Arc<Mutex<BTreeMap<String,i64>>>,wake:Arc<tokio::sync::Notify>}
 const SOURCES:[&str;4]=["kev","epss","nvd:modified","nvd:annual"];
@@ -223,7 +227,8 @@ async fn sync_kind(state:&StateHandle,client:&reqwest::Client,key:&str)->R<usize
     let base=format!("{NVD_BASE}{label}");
     let meta_file=download(client,&format!("{base}.meta"),8192).await?;
     let meta=nvd_meta(meta_file.path())?;
-    let old=read(&path).and_then(|c|metas(&c)).ok().and_then(|m|m.get(key).cloned());
+    let all=read(&path).and_then(|c|metas(&c)).unwrap_or_default();
+    let old=all.get(key).cloned().filter(|_|all.get(&format!("app:{label}")).and_then(|m|m.digest.as_deref())==Some(meta.sha.as_str()));
     if let Some(old)=old.filter(|o|o.digest.as_deref()==Some(meta.sha.as_str())){
         let c=open(&path)?;metadata(&c,key,Some(&meta.date),old.records as usize,Some(&meta.sha))?;return Ok(old.records as usize)
     }
@@ -254,7 +259,7 @@ pub(super) async fn maintain(state:StateHandle){
         let m=read(&state.path).and_then(|c|metas(&c)).unwrap_or_default();
         for key in ["kev","epss","nvd:modified"]{
             let force=requests.contains(key);let interval=state.interval(key);
-            if (force||!checked(m.get(key),interval))&&(force||attempts.get(key).is_none_or(|t|now()-t>=3600)){
+            if (force||!checked(m.get(key),interval)||key=="nvd:modified"&&!m.contains_key("app:modified"))&&(force||attempts.get(key).is_none_or(|t|now()-t>=3600)){
                 attempts.insert(key.to_owned(),now());sync_one(&state,&client,key,key).await;
             }
         }
@@ -262,7 +267,7 @@ pub(super) async fn maintain(state:StateHandle){
         let years:Vec<_>=(2002..=current_year()).rev().map(|y|format!("nvd:{y}")).collect();
         let eligible=|k:&String|attempts.get(k).is_none_or(|t|now()-t>=3600);
         let force_annual=requests.contains("nvd:annual");
-        let next=years.iter().find(|k|!m.contains_key(*k)&&(force_annual||eligible(k))).or_else(||years.iter().filter(|k|eligible(k)||force_annual).filter(|k|force_annual||!checked(m.get(*k),state.interval("nvd:annual"))).min_by_key(|k|m.get(*k).map(|v|v.checked_at).unwrap_or(0)));
+        let next=years.iter().find(|k|(!m.contains_key(*k)||!m.contains_key(&format!("app:{}",k.trim_start_matches("nvd:"))))&&(force_annual||eligible(k))).or_else(||years.iter().filter(|k|eligible(k)||force_annual).filter(|k|force_annual||!checked(m.get(*k),state.interval("nvd:annual"))).min_by_key(|k|m.get(*k).map(|v|v.checked_at).unwrap_or(0)));
         if let Some(key)=next{attempts.insert(key.clone(),now());sync_one(&state,&client,key,"nvd:annual").await;}
         tokio::select!{_=tokio::time::sleep(Duration::from_secs(60))=>{},_=state.wake.notified()=>{}}
     }
@@ -291,6 +296,9 @@ pub(super) fn lookup(path:&FsPath,ids:&BTreeSet<String>)->BTreeMap<String,Info>{
         });
         if let Ok(v)=row{result.insert(id.clone(),v);}
     }result
+}
+pub(super) fn app_generation(path:&FsPath)->Option<i64>{
+    let c=read(path).ok()?;c.query_row("SELECT revision FROM nvd_app_generation WHERE id=1",[],|r|r.get(0)).ok()
 }
 pub(super) fn priority_rank(p:&str)->u8{match p{"p1"=>4,"p2"=>3,"p3"=>2,"p4"=>1,_=>0}}
 pub(super) fn describe(info:Option<&Info>,vendor:&str)->Value{

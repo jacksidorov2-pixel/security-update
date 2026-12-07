@@ -41,6 +41,7 @@ jobs:
       - run: python3 tests/smoke.py
       - run: python3 tests/policy_smoke.py
       - run: python3 tests/risk_smoke.py
+      - run: python3 tests/application_cve_smoke.py
       - run: python3 tests/linux_expansion_smoke.py
       - run: python3 tests/macos_smoke.py
       - run: python3 tests/macos_major_smoke.py

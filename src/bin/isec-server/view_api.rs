@@ -12,7 +12,7 @@ async fn assess(s:&App,raw:Option<String>)->Value{
         if let Some((_,_,v))=c.iter().find(|(old,at,_)|old==k&&at.elapsed()<Duration::from_secs(300)){return v.clone()}
     }}
     let copy=s.clone();
-    let value=tokio::task::spawn_blocking(move||{let inv=raw.and_then(|r|serde_json::from_str::<Inventory>(&r).ok());vendor_assessment(&copy,inv.as_ref(),false)}).await.unwrap_or_else(|_|json!({"status":"feed_unavailable","items":[]}));
+    let value=tokio::task::spawn_blocking(move||{let inv=raw.and_then(|r|serde_json::from_str::<Inventory>(&r).ok());vendor_assessment(&copy,inv.as_ref(),true)}).await.unwrap_or_else(|_|json!({"status":"feed_unavailable","items":[]}));
     if matches!(value.get("status").and_then(Value::as_str),Some("ok"|"stale"|"partial"|"release_not_covered")){
         if let (Some(k),Ok(mut c))=(key,s.assessment_cache.lock()){
             c.retain(|(old,_,_)|old!=&k);c.push_front((k,Instant::now(),value.clone()));c.truncate(24);
