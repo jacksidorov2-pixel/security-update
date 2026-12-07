@@ -69,7 +69,18 @@ createrepo_c /tmp/isec-repo
 # RPMs rather than falling back to an existing file:// repo during replay.
 python3 -m http.server 18879 --bind 127.0.0.1 --directory /tmp/isec-repo >/tmp/isec-http.log 2>&1 &
 HTTP_PID=$!
-trap 'kill "$HTTP_PID" 2>/dev/null || true' EXIT
+cleanup() {
+  local rc=$?
+  if [ "$rc" -ne 0 ] && [ "$MODE" = dnf5 ]; then
+    # CI container only; fixture repo URLs and names are synthetic.
+    for log in /var/log/dnf5.log /var/log/libdnf5.log /tmp/isec-http.log; do
+      if [ -f "$log" ]; then echo "=== $log ==="; tail -n 100 "$log"; fi
+    done
+  fi
+  kill "$HTTP_PID" 2>/dev/null || true
+  return "$rc"
+}
+trap cleanup EXIT
 sleep 1
 # Actual native updateinfo metadata in a disposable signed package repository.
 # Fixture repo IDs match the relevant supported layout only in this container.
