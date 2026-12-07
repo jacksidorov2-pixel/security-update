@@ -156,7 +156,7 @@ fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
     let (snap,feed,devices)=current(s)?;let mut map=BTreeMap::<String,Summary>::new();let(mut evaluated,mut affected,mut indexing,mut stale)=(0,0,0,0);
     for m in &devices{let Some(e)=display_entry(&snap,m)else{if m.inventory_at.is_some(){indexing+=1}continue};let current=matching(&snap,m,&feed).is_some();if !current{indexing+=1}if !assessed(e){continue}evaluated+=1;if e.status=="stale"||!current{stale+=1}if !e.findings.is_empty(){affected+=1}
         for (cve,items) in &e.findings{let x=map.entry(cve.clone()).or_default();let p=strongest(items);if rank(&p)>=rank(&x.priority){x.priority=p}x.devices+=1;
-            if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"kaspersky_advisory_review"))){x.review_devices+=1;}
+            if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"nvd_cna_affected_review"|"kaspersky_advisory_review"))){x.review_devices+=1;}
             if let Some(v)=e.fixes.get(cve).filter(|v|current&&!v.is_empty()){x.fixable+=1;x.updates+=v.len();}
         }
     }
@@ -180,7 +180,7 @@ fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
 
 pub(super) async fn detail(State(s):State<App>,h:HeaderMap,Path(cve):Path<String>)->Api{
     admin(&s,&h)?;let(snap,feed,devices)=current(&s)?;let mut rows=Vec::new();let mut fixable=0;let mut review_devices=0;let mut priority=String::new();
-    for m in &devices{let Some(e)=display_entry(&snap,m)else{continue};let current=matching(&snap,m,&feed).is_some();let Some(items)=e.findings.get(&cve)else{continue};if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"kaspersky_advisory_review"))){review_devices+=1;}let p=strongest(items);if rank(&p)>=rank(&priority){priority=p}let fixes=if current{e.fixes.get(&cve).cloned().unwrap_or_default()}else{vec![]};if !fixes.is_empty(){fixable+=1}rows.push(json!({"device_id":m.id,"label":m.label,"os":e.os,"status":if current{e.status.as_str()}else{"stale"},"refreshing":!current,"findings":items,"updates":fixes,"inventory_at":m.inventory_at}));}
+    for m in &devices{let Some(e)=display_entry(&snap,m)else{continue};let current=matching(&snap,m,&feed).is_some();let Some(items)=e.findings.get(&cve)else{continue};if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"nvd_cna_affected_review"|"kaspersky_advisory_review"))){review_devices+=1;}let p=strongest(items);if rank(&p)>=rank(&priority){priority=p}let fixes=if current{e.fixes.get(&cve).cloned().unwrap_or_default()}else{vec![]};if !fixes.is_empty(){fixable+=1}rows.push(json!({"device_id":m.id,"label":m.label,"os":e.os,"status":if current{e.status.as_str()}else{"stale"},"refreshing":!current,"findings":items,"updates":fixes,"inventory_at":m.inventory_at}));}
     if rows.is_empty(){return Err(missing())}
     let path=s.risk.path.clone();let id=cve.clone();let vendor=priority.clone();
     let r=tokio::task::spawn_blocking(move||{let infos=risk::lookup(&path,&BTreeSet::from([id.clone()]));risk::describe(infos.get(&id),&vendor)}).await.map_err(|_|bad("risk enrichment unavailable"))?;

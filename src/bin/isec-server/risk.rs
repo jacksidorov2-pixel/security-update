@@ -143,7 +143,7 @@ impl<'de,F:FnMut(NvdItem)->R<()>> Visitor<'de> for NvdFeed<F>{
 }
 #[derive(Deserialize)]struct NvdItem{cve:NvdCve}
 #[derive(Deserialize)]#[serde(rename_all="camelCase")]
-struct NvdCve{id:String,last_modified:String,vuln_status:String,#[serde(default)]metrics:NvdMetrics,#[serde(default)]configurations:Vec<Value>}
+struct NvdCve{id:String,last_modified:String,vuln_status:String,#[serde(default)]source_identifier:Option<String>,#[serde(default)]affected:Vec<Value>,#[serde(default)]metrics:NvdMetrics,#[serde(default)]configurations:Vec<Value>}
 #[derive(Default,Deserialize)]#[serde(rename_all="camelCase")]
 struct NvdMetrics{#[serde(default,rename="cvssMetricV40")]cvss_metric_v40:Vec<Metric>,#[serde(default,rename="cvssMetricV31")]cvss_metric_v31:Vec<Metric>,#[serde(default,rename="cvssMetricV30")]cvss_metric_v30:Vec<Metric>,#[serde(default,rename="cvssMetricV2")]cvss_metric_v2:Vec<Metric>}
 #[derive(Deserialize)]#[serde(rename_all="camelCase")]
@@ -186,7 +186,7 @@ pub(super) fn import_nvd(path:&FsPath,label:&str,gz:&FsPath,meta_path:&FsPath)->
             if year.is_some_and(|expected|expected!=y)||!seen.insert(v.id.clone())||!valid_text(&v.last_modified,100)||v.last_modified.get(..10).and_then(date_epoch).is_none()||!valid_text(&v.vuln_status,100){return Err("incorrect or duplicate NVD record".into())}
             let metric=if v.vuln_status.eq_ignore_ascii_case("Rejected"){None}else{choose_metric(&v.metrics)};
             let changed=q.execute(params![v.id,y,metric.map(|m|m.cvss_data.base_score),metric.map(|m|m.cvss_data.version.as_str()),metric.map(|m|m.cvss_data.vector_string.as_str()),metric.map(|m|m.source.as_str()),metric.map(|m|m.kind.as_str()),v.last_modified,v.vuln_status,now()])?;
-            if changed>0{app_cve::replace(&tx,&v.id,&v.vuln_status,&v.configurations)?;}Ok(())
+            if changed>0{app_cve::replace(&tx,&v.id,&v.vuln_status,&v.configurations,v.source_identifier.as_deref(),&v.affected)?;}Ok(())
         }).deserialize(&mut de)?;de.end()?;n};
     let hash=reader.into_inner();if hash.n!=meta.size||release::hex(&hash.hash.finalize())!=meta.sha{return Err("NVD uncompressed size or SHA-256 mismatch".into())}
     metadata(&tx,&format!("nvd:{label}"),Some(&meta.date),n,Some(&meta.sha))?;
