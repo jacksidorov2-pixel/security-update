@@ -23,6 +23,31 @@ with tempfile.TemporaryDirectory() as work:
         v['cve']['configurations'][0]['nodes'].append({'operator':'OR','cpeMatch':[{'vulnerable':False,'criteria':f'cpe:2.3:o:{os_vendor}:{os_product}:*:*:*:*:*:*:*:*','versionEndExcluding':os_end}]})
         return v
     records += [conditional(13010,'15'),conditional(13011,'14'),conditional(13012,'15','microsoft','windows_11')]
+    # NVD 2.0 affected/affectedData schema (introduced June 2026).
+    # No CPE configuration is required for a CNA-only record. A full
+    # numeric build can be an exact hit, but cannot establish a fix by itself.
+    cna_source='security@example.invalid'
+    def affected_record(n,status='affected',version='12.2.0.694',platform='MacOS',source=cna_source,**extra):
+        product=dict(vendor='ExampleVendor',product='ExampleVendor Endpoint Security',platforms=[platform],
+            defaultStatus='unaffected',versions=[dict(version=version,status=status)])
+        product.update(extra)
+        return {'cve':dict(id=f'CVE-2025-{n}',lastModified='2025-11-18T00:00:00.000',vulnStatus='Received',
+            sourceIdentifier=cna_source,affected=[dict(source=source,affectedData=[product])])}
+    records += [
+        affected_record(13014),affected_record(13015,status='unknown'),
+        affected_record(13016,status='unaffected'),affected_record(13017,version='12.2.0.695'),
+        affected_record(13018,platform='Windows'),affected_record(13019,source='other@example.invalid'),
+        affected_record(13020,versions=[dict(version='12.0.0',lessThan='13.0.0',versionType='semver',status='affected'),dict(version='12.2.0',status='unaffected')]),
+        affected_record(13021,versions=[dict(version='12.0.0',lessThan='13.0.0',versionType='semver',status='affected')]),
+        affected_record(13022,versions=[dict(version='12.2.0.694',status='affected',changes=[dict(at='12.3.0',status='unaffected')])]),
+        affected_record(13023,product='Unrelated application'),
+        affected_record(13024,versions=[dict(version='12.2.0.694',status='unknown'),dict(version='12.2.0.694',status='unaffected')]),
+    ]
+    # A CPE and source affected row for the same CVE/package deduplicate.
+    for entry in records:
+        if entry['cve']['id']=='CVE-2025-13008':
+            cna=affected_record(13008)['cve']
+            entry['cve'].update(sourceIdentifier=cna['sourceIdentifier'],affected=cna['affected'])
     def import_records(records,label='2025',bad_hash=False):
         raw=json.dumps({'vulnerabilities':records}).encode()
         gz=root/'nvd.gz';gz.write_bytes(gzip.compress(raw))
@@ -33,7 +58,7 @@ with tempfile.TemporaryDirectory() as work:
     import_records([record(14001,'google','chrome','macos')],bad_hash=True)
     with sqlite3.connect(str(root/'test.db.risk.sqlite')) as c:
         assert c.execute("SELECT COUNT(*) FROM nvd WHERE cve='CVE-2025-14001'").fetchone()[0]==0
-        assert c.execute("SELECT COUNT(*) FROM risk_meta WHERE source='app2:2025'").fetchone()[0]==1
+        assert c.execute("SELECT COUNT(*) FROM risk_meta WHERE source='app3:2025'").fetchone()[0]==1
     p=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL)
     def call(path,token=admin,body=None):
         req=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
@@ -58,13 +83,19 @@ with tempfile.TemporaryDirectory() as work:
         mac,ma,mt=device(dict(protocol=1,agent_version='0.8.13',platform='macos',hostname='MAC-APP-CVE',os_version='14.7.2',arch='aarch64',packages=[pkg('apple','macOS','14.7.2@23H311'),pkg('apple','Safari','18.2'),pkg('app_bundle',chrome['name'],'120.0.1'),pkg('app_bundle',kes['name'],'12.2.0')],mac_apps=[chrome,kes],available=[],sources=sources('apple','apple_updates','apple_native','app_bundle'),reboot_required=None))
         fed,fa,ft=device(dict(protocol=1,agent_version='0.8.13',platform='linux',hostname='FEDORA-APP-CVE',os_version='Fedora 44',arch='x86_64',distro_id='fedora',distro_version='44',packages=[pkg('rpm','firefox.x86_64','0:120.0.1-1.fc44',source_package='firefox'),pkg('rpm','kesl.x86_64','0:12.4.0-1225')],available=[],sources=sources('rpm','rpm_updates'),reboot_required=False))
         m=call(mac+'/view/vulnerabilities')['assessment'];f=call(fed+'/view/vulnerabilities')['assessment']
-        expected={f'CVE-2025-{n}' for n in range(10000,12005)}|{f'CVE-2025-{n}' for n in (13006,13007,13008,13010)}
+        expected={f'CVE-2025-{n}' for n in range(10000,12005)}|{f'CVE-2025-{n}' for n in (13006,13007,13008,13010,13014,13015,13021)}
         assert {x['cve'] for x in m['items']}==expected,(len(m['items']),m['supplemental'])
         assert {x['cve'] for x in f['items']}=={'CVE-2025-13001'},f
-        assert m['cve_count']==2009 and not m['truncated'] and m['supplemental']['nvd_matches']==2009
+        assert m['cve_count']==2012 and not m['truncated'] and m['supplemental']['nvd_matches']==2012
+        cna={x['cve']:x for x in m['items'] if x['evidence']=='nvd_cna_affected_review'}
+        assert set(cna)=={'CVE-2025-13008','CVE-2025-13014','CVE-2025-13015','CVE-2025-13021'},cna
+        assert cna['CVE-2025-13015']['affected_status']=='unknown'
+        assert cna['CVE-2025-13014']['upstream_version']=='12.2.0.694'
+        assert cna['CVE-2025-13021']['upstream_version']=='12.2.0'
+        assert m['supplemental']['cna_matches']==4 and m['supplemental']['affected_years']==1
         assert all(x['state']=='reported_needs_review' for x in m['items']+f['items'])
         assert call(ap+'/risk-feeds')['nvd_years_indexed']==1
-        route=ap+'/vulnerabilities/CVE-2025-13008'
+        route=ap+'/vulnerabilities/CVE-2025-13014'
         for _ in range(100):
             try:d=call(route)
             except urllib.error.HTTPError as e:
@@ -81,19 +112,25 @@ with tempfile.TemporaryDirectory() as work:
         # between feed commit and registry rebuild. All review rows stay non-actionable.
         for _ in range(100):
             fleet=call(ap+'/vulnerabilities')
-            if fleet['unique_cves']==2010 and fleet['affected']==2:break
+            if fleet['unique_cves']==2013 and fleet['affected']==2:break
             time.sleep(.15)
         else:raise AssertionError(fleet)
         new=record(13013,'google','chrome','macos')
         import_records([new],label='modified')
         fleet=call(ap+'/vulnerabilities')
-        assert fleet['unique_cves']>=2010 and fleet['affected']==2,fleet
-        assert call(mac+'/view/vulnerabilities')['assessment']['cve_count']==2010
+        assert fleet['unique_cves']>=2013 and fleet['affected']==2,fleet
+        assert call(mac+'/view/vulnerabilities')['assessment']['cve_count']==2013
         for _ in range(100):
             refreshed=call(ap+'/vulnerabilities')
-            if refreshed['unique_cves']==2011:break
+            if refreshed['unique_cves']==2014:break
             time.sleep(.15)
         else:raise AssertionError(refreshed)
-        print('PASS: Mac OS/Safari, exact generic bundle build, AND platform scope, >2000 CVEs, digest rollback, retained fleet assessment and no approval')
+        # Rejected/newer data removes a previous CNA-only row, never leaves
+        # stale positive applicability after a source update.
+        rejected=affected_record(13014);rejected['cve']['vulnStatus']='Rejected';rejected['cve']['lastModified']='2025-11-19T00:00:00.000'
+        import_records([rejected],label='modified')
+        refreshed=call(mac+'/view/vulnerabilities')['assessment']
+        assert 'CVE-2025-13014' not in {x['cve'] for x in refreshed['items']}
+        print('PASS: Mac OS/Safari, CPE + CNA affected exact build, numeric range, explicit unknown, platform/source exclusions, rejection, >2000 CVEs, digest rollback, retained fleet assessment and no approval')
     finally:
         p.terminate();p.wait(timeout=10)

@@ -276,11 +276,13 @@ pub fn assess(path:&Path,i:&Inventory,limit:usize)->Value{
         let rows=q.query_map([m],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?;
         // Deduplicate repeated entries by earliest known fix *within* the OS
         // branch and product. Never transfer an OS fix across major releases.
+        let mut latest=BTreeMap::<String,(Vec<u32>,String)>::new();
         let mut fixes=BTreeMap::<(String,String),(Vec<u32>,String,String)>::new();
         for row in rows{
             let(product,id,fixed,article)=row?;
             let Some(v)=version_parts(&fixed)else{return Err("invalid cached Apple fix".into())};
             if !vendor_evidence::cve(&id)||article_id(&format!("{HOST}{article}")).is_none()||!matches!(product.as_str(),"macOS"|"Safari")||product=="macOS"&&v[0]!=m{return Err("invalid cached Apple advisory".into())}
+            latest.entry(product.clone()).and_modify(|f|{if v>f.0{*f=(v.clone(),fixed.clone())}}).or_insert((v.clone(),fixed.clone()));
             fixes.entry((product,id)).and_modify(|f|{if v<f.0{*f=(v.clone(),fixed.clone(),article.clone())}}).or_insert((v,fixed,article));
         }
         let mut items=Vec::new();let mut unique=BTreeSet::new();
@@ -294,7 +296,10 @@ pub fn assess(path:&Path,i:&Inventory,limit:usize)->Value{
         }
         let total=items.len();items.truncate(limit);
         Ok(json!({"status":if fresh(at){"partial"}else{"stale"},"vendor":"apple","coverage":SCOPE,"fetched_at":at,
-            "release":m,"os_build":build,"safari_version":safari,"macos_covered":mac_covered,"safari_covered":safari_covered&&safari.is_some(),
+            "release":m,"os_version":os_version,"os_build":build,"safari_version":safari,"macos_covered":mac_covered,"safari_covered":safari_covered&&safari.is_some(),
+            "latest_macos_fix":latest.get("macOS").map(|v|&v.1),"latest_safari_fix":latest.get("Safari").map(|v|&v.1),
+            "macos_at_or_after_latest_fix":latest.get("macOS").is_some_and(|v|version_parts(os_version).is_some_and(|current|current>=v.0)),
+            "safari_at_or_after_latest_fix":safari.is_some_and(|s|latest.get("Safari").is_some_and(|v|version_parts(s).is_some_and(|current|current>=v.0))),
             "total":total,"cve_count":unique.len(),"review_cves":unique.len(),"review_total":unique.len(),
             "critical":Value::Null,"high":Value::Null,"truncated":items.len()<total,"items":items}))
     })();

@@ -55,6 +55,14 @@ build_rpm isec-ci-vendor 1.0 '' "$RELEASE" "$VENDOR"
 build_rpm isec-ci-vendor 2.0 '' "$RELEASE" "$VENDOR"
 rpm -i "$TOP/RPMS/noarch/isec-ci-vendor-1.0-$RELEASE.noarch.rpm"
 cp "$TOP/RPMS/noarch/isec-ci-vendor-2.0-$RELEASE.noarch.rpm" /tmp/isec-repo/
+if [ "$MODE" = dnf5 ]; then
+  # Candidate exists in signed repo metadata but its exact dependency cannot
+  # be satisfied. Neither the unprivileged nor root phase may apply anything.
+  build_rpm isec-ci-broken 1.0 ''
+  build_rpm isec-ci-broken 2.0 'Requires: isec-ci-absent-dependency >= 9'
+  rpm -i "$TOP/RPMS/noarch/isec-ci-broken-1.0-1.noarch.rpm"
+  cp "$TOP/RPMS/noarch/isec-ci-broken-2.0-1.noarch.rpm" /tmp/isec-repo/
+fi
 createrepo_c /tmp/isec-repo
 # Use HTTP in the disposable container so DNF5 stores real downloaded
 # RPMs rather than falling back to an existing file:// repo during replay.
@@ -139,6 +147,21 @@ bad=json.loads(json.dumps(original));bad['updates'][0]['rpm_pin']['repo']='third
 with open('/tmp/pinned-wrong.json','w') as f:json.dump(bad,f)
 print('PASS: native DNF security advisory discovered from actual updateinfo.xml; severity:',repr(severity),'->',expected)
 PYCODE
+if [ "$MODE" = dnf5 ]; then
+  broken='{"updates":[{"source":"rpm","name":"isec-ci-broken.noarch","installed":"0:1.0-1","target":"0:2.0-1"}]}'
+  if printf '%s' "$broken" | runuser -u isec-fixture-user -- /isec-agent plan-native-rpm --stdin-plan >/tmp/broken-plan.json 2>/tmp/broken-user.log; then
+    echo 'ERROR: unsatisfiable RPM plan accepted'; exit 1
+  fi
+  cat /tmp/broken-user.log
+  grep -E 'DNF5 user preparation/download: exit [0-9]+; approved 1 RPMs; .*dependency or package conflict' /tmp/broken-user.log
+  if printf '%s' "$broken" | /isec-agent apply-native-apt --stdin-plan >/tmp/broken-root.out 2>/tmp/broken-root.log; then
+    echo 'ERROR: unsatisfiable RPM plan installed'; exit 1
+  fi
+  cat /tmp/broken-root.log
+  grep -E 'DNF5 root preparation/download: exit [0-9]+; approved 1 RPMs; .*dependency or package conflict' /tmp/broken-root.log
+  test "$(rpm -q --qf '%{VERSION}' isec-ci-broken)" = 1.0
+  echo 'PASS: DNF5 user/root diagnostics identify unsatisfiable dependency without installing'
+fi
 original='{"updates":[{"source":"rpm","name":"isec-ci-fixture.noarch","installed":"0:1.0-1","target":"0:2.0-1"}]}'
 # Resolve as a real unprivileged user, which must not change installed RPMs.
 printf '%s' "$original" | runuser -u isec-fixture-user -- /isec-agent plan-native-rpm --stdin-plan >/tmp/resolved.json

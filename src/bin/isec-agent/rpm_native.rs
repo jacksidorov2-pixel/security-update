@@ -26,7 +26,7 @@ fn transaction_plan(raw:&str)->Result<Plan,Error>{
         let duplicated=match action{
             "Upgrade"|"Install"=>incoming.insert(name,(version,action=="Install")).is_some(),
             "Replaced"=>outgoing.insert(name,version).is_some(),
-            _=>return Err(format!("DNF action {action} is not allowed").into())
+            _=>return Err("DNF action is not allowed".into())
         };
         if duplicated{return Err("DNF duplicated a package action".into())}
     }
@@ -45,17 +45,23 @@ fn validate_original(original:&Plan)->Result<(),Error>{
 fn check_resolved(original:&Plan,raw:&str)->Result<Plan,Error>{
     validate_original(original)?;
     let mut plan=transaction_plan(raw)?;
-    let record:Value=serde_json::from_str(raw)?;
-    for requested in original.updates.iter().filter(|u|u.rpm_pin.is_some()){
-        let pin=requested.rpm_pin.as_ref().unwrap();
-        let wanted=patch::rpm_nevra(&requested.name,&requested.target).ok_or("invalid pinned RPM")?;
-        let row=record["rpms"].as_array().and_then(|rows|rows.iter().find(|r|r["action"]=="Upgrade"&&r["nevra"].as_str().and_then(patch::parse_nevra)==Some((requested.name.clone(),requested.target.clone())))).ok_or_else(||format!("Pinned RPM not resolved: {wanted}"))?;
-        let repo=row["repo_id"].as_str().ok_or("DNF did not report pinned RPM repository")?;
-        // DNF5 --store mangles repository IDs for replay. DNF4
-        // uses the real repo ID; its Python helper checks source/vendor too.
-        if repo!=pin.repo&&repo!=format!("@stored_transaction({})",pin.repo){return Err(format!("RPM repository changed for {wanted}; expected {}",pin.repo).into())}
-        let u=plan.updates.iter_mut().find(|u|u.name==requested.name).ok_or("Pinned RPM omitted")?;
-        u.rpm_pin=Some(pin.clone());
+    if original.updates.iter().any(|u|u.rpm_pin.is_some()){
+        let record:Value=serde_json::from_str(raw)?;
+        let rows=record["rpms"].as_array().ok_or("DNF transaction RPMs missing")?;
+        let repos:BTreeMap<_,_>=rows.iter().filter(|r|r["action"]=="Upgrade")
+            .filter_map(|r|Some((patch::parse_nevra(r["nevra"].as_str()?)?,r["repo_id"].as_str()))).collect();
+        let indices:BTreeMap<_,_>=plan.updates.iter().enumerate().map(|(i,u)|(u.name.clone(),i)).collect();
+        for requested in original.updates.iter().filter(|u|u.rpm_pin.is_some()){
+            let pin=requested.rpm_pin.as_ref().unwrap();
+            let wanted=patch::rpm_nevra(&requested.name,&requested.target).ok_or("invalid pinned RPM")?;
+            let repo=repos.get(&(requested.name.clone(),requested.target.clone())).copied().flatten()
+                .ok_or_else(||format!("Pinned RPM not resolved with repository: {wanted}"))?;
+            // DNF5 --store mangles repository IDs for replay. DNF4
+            // uses the real repo ID; its Python helper checks source/vendor too.
+            if repo!=pin.repo&&repo!=format!("@stored_transaction({})",pin.repo){return Err(format!("RPM repository changed for {wanted}; expected {}",pin.repo).into())}
+            let i=*indices.get(&requested.name).ok_or("Pinned RPM omitted")?;
+            plan.updates[i].rpm_pin=Some(pin.clone());
+        }
     }
     if !patch::same_plan(original,&plan)&&!patch::extends_plan(original,&plan){return Err("DNF changed an approved package/version; no installation started".into())}
     Ok(plan)
@@ -68,21 +74,100 @@ fn dnf_command(root:bool)->Command{
         .stdin(Stdio::null()).stdout(if root{Stdio::inherit()}else{Stdio::null()}).stderr(Stdio::inherit());
     c
 }
+// Allow large downloads to complete without silently splitting the approved set.
+fn storage_timeout(count:usize)->Duration{
+    Duration::from_secs(if count>=1000{3600}else if count>=100{1800}else{600})
+}
+// Never transmit raw package-manager output: repo URLs, proxy settings,
+// credentials and local paths may occur even in ordinary error messages.
+// Scan both streams as they arrive, keep only fixed, safe diagnostic labels.
+// Bound the buffer even when DNF emits a giant line or progress without LF.
+const REASONS:&[(&str,&[&str])]=&[
+    ("insufficient disk space",&["no space left on device","not enough space","insufficient disk space","disk space error","needs more space"]),
+    ("package signature/trust error",&["gpg check failed","gpg signature verification failed","public key is not installed","signature verification failed","not signed","bad gpg signature"]),
+    ("package manager lock",&["another app is currently holding","could not acquire lock","failed to acquire lock","rpmdb is locked","cannot acquire lock","waiting for process with pid"]),
+    ("dependency or package conflict",&["nothing provides","conflicting requests","cannot install both","cannot install the best","problem:","cannot resolve dependencies","conflicts with"]),
+    ("approved package unavailable",&["no match for argument","no packages to upgrade","no match for","unable to find a match","not available"]),
+    ("repository/download/network error",&["failed to download","failed to load repository","cannot download","all mirrors were tried","curl error","status code:","failed to synchronize cache","failed to fetch","error downloading"]),
+    ("permission denied",&["permission denied","operation not permitted"]),
+];
+#[derive(Debug,Default)]
+struct DnfEvidence{flags:u16}
+impl DnfEvidence{
+    fn observe(&mut self,bytes:&[u8]){
+        let line=String::from_utf8_lossy(bytes).to_ascii_lowercase();
+        for (i,(_,patterns)) in REASONS.iter().enumerate(){
+            if patterns.iter().any(|p|line.contains(*p)){self.flags|=1<<i;}
+        }
+    }
+    fn summary(&self)->String{
+        let labels:Vec<_>=REASONS.iter().enumerate().filter(|(i,_)|self.flags&(1<<*i)!=0).map(|(_, (label,_))|*label).collect();
+        if labels.is_empty(){"unclassified failure; inspect local DNF logs".into()}else{labels.join("; ")}
+    }
+}
+async fn read_evidence(mut stream:impl tokio::io::AsyncRead+Unpin)->Result<DnfEvidence,Error>{
+    use tokio::io::AsyncReadExt;
+    let mut evidence=DnfEvidence::default();
+    let mut buf=[0u8;8192];let mut overlap=Vec::new();
+    loop{
+        let n=stream.read(&mut buf).await?;if n==0{break}
+        overlap.extend_from_slice(&buf[..n]);evidence.observe(&overlap);
+        // Keep enough overlap to detect a keyword split at a read boundary.
+        let tail=overlap.len().saturating_sub(128);overlap.drain(..tail);
+    }
+    Ok(evidence)
+}
+async fn capture_dnf(mut cmd:Command,timeout:Option<Duration>,stage:&str,count:usize)->Result<DnfEvidence,Error>{
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(timeout.is_some());
+    let mut child=cmd.spawn().map_err(|e|format!("DNF5 {stage}: could not start ({e})"))?;
+    let stdout=child.stdout.take().ok_or("DNF5 stdout unavailable")?;
+    let stderr=child.stderr.take().ok_or("DNF5 stderr unavailable")?;
+    let task=async{
+        let (status,out,err)=tokio::join!(child.wait(),read_evidence(stdout),read_evidence(stderr));
+        Ok::<_,Error>((status?,out?,err?))
+    };
+    let (status,out,err)=if let Some(limit)=timeout{
+        match tokio::time::timeout(limit,task).await{
+            Ok(result)=>result?,
+            Err(_)=>{let _=child.kill().await;return Err(format!("DNF5 {stage}: timed out after {} s; approved {count} RPMs",limit.as_secs()).into())}
+        }
+    }else{task.await?};
+    let evidence=DnfEvidence{flags:out.flags|err.flags};
+    if !status.success(){
+        return Err(format!("DNF5 {stage}: exit {}; approved {count} RPMs; {}",status.code().unwrap_or(-1),evidence.summary()).into())
+    }
+    Ok(evidence)
+}
+fn transaction_dir(root:bool)->Result<tempfile::TempDir,Error>{
+    // /tmp may be a small tmpfs on Fedora. A private, uniquely named
+    // directory in /var/tmp is removed on exit; root never trusts user data.
+    tempfile::Builder::new().prefix(if root{"isec-rpm-"}else{"isec-rpm-resolve-"})
+        .tempdir_in("/var/tmp").map_err(|e|format!("DNF5 {} storage directory: {e}",if root{"root"}else{"user"}).into())
+}
 async fn stored_transaction(original:&Plan,dir:&Path,root:bool)->Result<String,Error>{
     validate_original(original)?;
     let store=format!("--store={}",dir.display());
     let specs=original.updates.iter().map(|u|patch::rpm_nevra(&u.name,&u.target).ok_or("invalid RPM target")).collect::<Result<Vec<_>,_>>()?;
-    let status=tokio::time::timeout(Duration::from_secs(600),dnf_command(root).arg("upgrade").arg(store).args(specs).kill_on_drop(true).status()).await.map_err(|_|"DNF5 transaction storage timed out")??;
-    if !status.success(){return Err(format!("DNF5 transaction storage exited {}",status.code().unwrap_or(-1)).into())}
+    let count=specs.len();let timeout=storage_timeout(count);
+    let stage=if root{"root preparation/download"}else{"user preparation/download"};
+    // Keep plan-native-rpm stdout strictly JSON.
+    if root{println!("DNF5: {stage}, {count} RPMs (limit {} s)",timeout.as_secs());}
+    else{eprintln!("DNF5: {stage}, {count} RPMs (limit {} s)",timeout.as_secs());}
+    let mut cmd=dnf_command(root);
+    // Fedora or local drop-ins may set best=False. Require exact upgrades
+    // or an explicit failure, never silently omit unavailable/broken targets.
+    cmd.args(["--setopt=best=True","--setopt=skip_broken=False","--setopt=skip_unavailable=False"]).arg("upgrade").arg(store).args(specs);
+    let evidence=capture_dnf(cmd,Some(timeout),stage,count).await?;
     let manifest=dir.join("transaction.json");
-    let f=std::fs::symlink_metadata(&manifest)?;
-    if !f.is_file()||f.len()>patch::MAX_PLAN_JSON as u64{return Err("invalid DNF5 stored transaction file".into())}
-    Ok(std::fs::read_to_string(manifest)?)
+    let f=std::fs::symlink_metadata(&manifest).map_err(|e|format!("DNF5 {stage}: exit 0; approved {count} RPMs; {}; stored manifest unavailable ({e}); no installation started",evidence.summary()))?;
+    if !f.is_file()||f.len()>patch::MAX_PLAN_JSON as u64{return Err(format!("DNF5 {stage}: invalid stored transaction file; approved {count} RPMs").into())}
+    std::fs::read_to_string(manifest).map_err(|e|format!("DNF5 {stage}: cannot read stored manifest ({e})").into())
 }
 async fn verify_stored_payloads(dir:&Path,raw:&str,original:&Plan)->Result<(),Error>{
     let data:Value=serde_json::from_str(raw)?;
     let root=dir.canonicalize()?;
     let mut seen=std::collections::BTreeSet::new();
+    let pins:BTreeMap<_,_>=original.updates.iter().filter_map(|u|Some(((u.name.as_str(),u.target.as_str()),u.rpm_pin.as_ref()?))).collect();
     for row in data["rpms"].as_array().ok_or("DNF5 RPM manifest missing")?.iter().filter(|r|matches!(r["action"].as_str(),Some("Upgrade"|"Install"))){
         let rel=row["package_path"].as_str().ok_or("Pinned replay requires every inbound RPM to be stored locally")?;
         let path=dir.join(rel);let canonical=path.canonicalize()?;
@@ -98,7 +183,7 @@ async fn verify_stored_payloads(dir:&Path,raw:&str,original:&Plan)->Result<(),Er
             return Err("Stored RPM signature is absent, untrusted or invalid; no installation started".into())
         }
         let (name,target)=patch::parse_nevra(row["nevra"].as_str().ok_or("RPM NEVRA missing")?).ok_or("Invalid RPM NEVRA")?;
-        if let Some(p)=original.updates.iter().find(|u|u.name==name&&u.target==target).and_then(|u|u.rpm_pin.as_ref()){
+        if let Some(p)=pins.get(&(name.as_str(),target.as_str())).copied(){
             // Read the downloaded binary's actual header in addition to
             // the repository metadata used during the exact solver step.
             let output=Command::new("/usr/bin/rpm").env_clear().env("PATH","/usr/bin:/bin").env("LC_ALL","C").args(["-qp","--qf","%{NAME}.%{ARCH}\t%{EPOCH}:%{VERSION}-%{RELEASE}\t%{SOURCERPM}\t%{VENDOR}\t%{MODULARITYLABEL}\n"]).arg(&canonical).kill_on_drop(true).output().await?;
@@ -136,7 +221,7 @@ async fn dnf4(original:&Plan,effective:Option<&Plan>)->Result<String,Error>{
 }
 pub(super) async fn resolve(original:&Plan)->Result<Plan,Error>{
     let raw=if Path::new("/usr/bin/dnf5").is_file(){
-        let dir=tempfile::Builder::new().prefix("isec-rpm-resolve-").tempdir()?;
+        let dir=transaction_dir(false)?;
         stored_transaction(original,&dir.path().join("transaction"),false).await?
     }else{dnf4(original,None).await?};
     check_resolved(original,&raw)
@@ -145,22 +230,26 @@ pub(super) async fn apply(original:&Plan,effective:&Plan)->Result<(),Error>{
     validate_original(original)?;
     if !patch::same_plan(original,effective)&&!patch::extends_plan(original,effective){return Err("invalid expanded RPM plan".into())}
     if Path::new("/usr/bin/dnf5").is_file(){
-        let dir=tempfile::Builder::new().prefix("isec-rpm-").tempdir()?;
+        let dir=transaction_dir(true)?;
         let transaction=dir.path().join("transaction");
         let raw=stored_transaction(original,&transaction,true).await?;
-        let fresh=check_resolved(original,&raw)?;
+        let fresh=check_resolved(original,&raw).map_err(|e|format!("DNF5 root manifest verification: {e}"))?;
         if !patch::same_plan(&fresh,effective){return Err("DNF5 transaction changed after consent; no installation started".into())}
         // Strict replay of root-owned, freshly generated transaction. No
         // ignore-extras, ignore-installed, skip-broken or skip-unavailable.
         let pinned=original.updates.iter().any(|u|u.rpm_pin.is_some());
-        if pinned{verify_stored_payloads(&transaction,&raw,original).await?;}
+        println!("DNF5: verifying exact transaction ({} RPMs)",fresh.updates.len());
+        if pinned{verify_stored_payloads(&transaction,&raw,original).await.map_err(|e|format!("DNF5 root signature/pin verification: {e}"))?;}
         let mut cmd=dnf_command(true);
         // Pinning is meaningful only if replay cannot obtain a same-NEVRA
         // substitute from an enabled live repository. Stored repos are
         // reconstructed by libdnf5 from the freshly downloaded local files.
         if pinned{cmd.arg("--disable-repo=*");}
-        let status=cmd.arg("replay").arg(transaction).status().await?;
-        if !status.success(){return Err(format!("DNF5 exact replay exited {}",status.code().unwrap_or(-1)).into())}
+        println!("DNF5: installing exact transaction ({} RPMs)",fresh.updates.len());
+        cmd.arg("replay").arg(transaction);
+        // Do not impose a new timeout on a running RPM install: interruption
+        // may leave an inconsistent system. Report observed versions afterward.
+        capture_dnf(cmd,None,"root exact replay",fresh.updates.len()).await?;
     }else{
         // DNF4 compares the resolved action tuples inside the same process,
         // before invoking the normal signed RPM transaction.
@@ -187,5 +276,52 @@ pub(super) async fn apply(original:&Plan,effective:&Plan)->Result<(),Error>{
         assert!(patch::same_plan(&pinned,&check_resolved(&pinned,&b.to_string()).unwrap()));
         b["rpms"][0]["repo_id"]=json!("@stored_transaction(third-party)");
         assert!(check_resolved(&pinned,&b.to_string()).is_err());
+    }
+
+    #[test]fn large_pinned_transaction_is_exact(){
+        let mut original=Plan{updates:vec![]};
+        let mut rows=vec![];
+        for i in 0..1045{
+            let name=format!("isec-scale-{i}");
+            original.updates.push(Update{source:PatchSource::Rpm,name:format!("{name}.noarch"),installed:"0:1-1.fc43".into(),target:"0:2-1.fc43".into(),rpm_pin:Some(isec_update_center::vendor_evidence::RpmPin{repo:"updates".into(),source_package:name.clone(),vendor:"Fedora Project".into()}),cask_pin:None});
+            rows.push(json!({"action":"Upgrade","nevra":format!("{name}-0:2-1.fc43.noarch"),"repo_id":"@stored_transaction(updates)"}));
+            rows.push(json!({"action":"Replaced","nevra":format!("{name}-0:1-1.fc43.noarch")}));
+        }
+        let mut record=json!({"version":"1.0","rpms":rows});
+        assert!(patch::same_plan(&original,&check_resolved(&original,&record.to_string()).unwrap()));
+        assert_eq!(storage_timeout(1045).as_secs(),3600);
+        assert_eq!(storage_timeout(3).as_secs(),600);
+        record["rpms"][2088]["repo_id"]=json!("third-party");
+        assert!(check_resolved(&original,&record.to_string()).is_err());
+    }
+    #[tokio::test]async fn bounded_diagnostics_from_both_streams(){
+        // Output includes deliberately fake sensitive strings. Only fixed
+        // labels must survive; even a giant line is processed in bounded space.
+        let (mut writer,reader)=tokio::io::duplex(8192);
+        let write=async move{
+            use tokio::io::AsyncWriteExt;
+            writer.write_all(&vec![b'x';200_000]).await.unwrap();
+            writer.write_all(b"nothing provides private-package https://user:fake-secret@example.invalid/").await.unwrap();
+        };
+        let ((),result)=tokio::join!(write,read_evidence(reader));
+        assert_eq!(result.unwrap().summary(),"dependency or package conflict");
+        let mut second=DnfEvidence::default();
+        second.observe(b"No space left on device; password=fake-secret");
+        second.observe(b"Failed to download https://user:fake-secret@example.invalid");
+        assert_eq!(second.summary(),"insufficient disk space; repository/download/network error");
+    }
+    #[cfg(unix)]
+    #[tokio::test]async fn subprocess_exit_and_deadline(){
+        let mut cmd=Command::new("/bin/sh");
+        cmd.args(["-c","printf 'Nothing provides foo'; printf 'No space left on device' >&2; exit 1"]);
+        let e=capture_dnf(cmd,Some(Duration::from_secs(5)),"test",1045).await.unwrap_err().to_string();
+        assert!(e.contains("exit 1; approved 1045 RPMs"));
+        assert!(e.contains("insufficient disk space; dependency or package conflict"));
+        let mut cmd=Command::new("/bin/sh");
+        cmd.args(["-c","printf 'Nothing provides foo' >&2; exit 0"]);
+        assert_eq!(capture_dnf(cmd,Some(Duration::from_secs(5)),"test",1).await.unwrap().summary(),"dependency or package conflict");
+        let mut cmd=Command::new("/bin/sleep");cmd.arg("5");
+        let e=capture_dnf(cmd,Some(Duration::from_millis(50)),"test",1).await.unwrap_err().to_string();
+        assert!(e.contains("timed out"));
     }
 }

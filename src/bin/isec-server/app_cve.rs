@@ -10,7 +10,7 @@ pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
         INSERT OR IGNORE INTO nvd_app_generation VALUES(1,0);")
 }
 // A new marker forces a one-time backfill without dropping the existing index.
-pub(super) const INDEX_PREFIX:&str="app2:";
+pub(super) const INDEX_PREFIX:&str="app3:";
 fn parsed(m:&Value)->Option<Vec<&str>>{
     let cpe=m["criteria"].as_str()?;let p:Vec<_>=cpe.split(':').collect();
     if p.len()!=13||p[..2]!=["cpe","2.3"]||!matches!(p[2],"a"|"o")||cpe.contains('\\')||!p[3..5].iter().all(|s|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_.-".contains(&b)))||![6,7,8,9,11,12].iter().all(|n|matches!(p[*n],"*"|"-"))||!matches!(p[10],"*"|"-"|"macos"|"mac_os_x"|"os_x"|"linux"){return None}
@@ -57,11 +57,78 @@ fn simple_criteria(configurations:&[Value])->Vec<(String,String,Value)>{
     }
     out
 }
-pub(super) fn replace(c:&Connection,id:&str,status:&str,configs:&[Value])->rusqlite::Result<()>{
+// NVD has carried the CVE Program's structured "affected" records since
+// June 2026. They are distinct from NVD CPE enrichment. Use only the
+// originating source, exact product identity and explicitly supported scope.
+fn mac_scope(s:&str)->bool{
+    matches!(normalized(s).as_str(),"macos"|"mac_os"|"mac_os_x"|"os_x"|"osx"|"mac"|"darwin")
+}
+fn affected_version_rule(v:&Value)->bool{
+    let Some(start)=v["version"].as_str().filter(|v|numeric(v).is_some())else{return false};
+    if !matches!(v["status"].as_str(),Some("affected"|"unaffected"|"unknown"|"fixed"))||
+        v.get("changes").is_some_and(|c|!c.as_array().is_some_and(|a|a.is_empty())){return false}
+    let lt=v.get("lessThan");let le=v.get("lessThanOrEqual");
+    if lt.is_some()&&le.is_some(){return false}
+    if let Some(end)=lt.or(le){
+        // No guessed RPM/custom ordering or arbitrary textual inequalities.
+        if v["versionType"]!="semver"&&v["versionType"]!="numeric"{return false}
+        let Some(end)=end.as_str().filter(|v|numeric(v).is_some())else{return false};
+        return compare(start,end).is_some_and(|o|o==Ordering::Less||le.is_some()&&o==Ordering::Equal);
+    }
+    true
+}
+fn affected_criteria(source:Option<&str>,records:&[Value])->Vec<(String,String,Value)>{
+    let Some(source)=source.filter(|s|valid_text(s,200))else{return vec![]};
+    let mut out=Vec::new();
+    for record in records{
+        if !record["source"].as_str().is_some_and(|s|s.eq_ignore_ascii_case(source)){continue}
+        let Some(products)=record["affectedData"].as_array()else{continue};
+        for p in products{
+            let Some(vendor)=p["vendor"].as_str().filter(|v|valid_text(v,200))else{continue};
+            let Some(product)=p["product"].as_str().filter(|v|valid_text(v,200))else{continue};
+            let vendor=normalized(vendor);let product=normalized(product);
+            if vendor.is_empty()||product.is_empty()||matches!(vendor.as_str(),"n_a"|"unknown")||matches!(product.as_str(),"n_a"|"unknown"){continue}
+            // A Windows/Linux-only affected item cannot cross into macOS.
+            // If platform is omitted, accept only an explicitly Mac-named
+            // product. Generic ecosystem/libraries and components are not
+            // inferred to be an installed application.
+            let mac=match p.get("platforms"){
+                Some(v)=>v.as_array().is_some_and(|a|a.iter().any(|s|s.as_str().is_some_and(mac_scope))),
+                None=>product.ends_with("_for_mac")||product.ends_with("_for_macos"),
+            };
+            if !mac||["packageName","packageURL","collectionURL","modules","programRoutines","repo"].iter().any(|k|p.get(k).is_some_and(|v|!v.is_null()&&v.as_array().is_none_or(|a|!a.is_empty()))){continue}
+            let Some(rules)=p["versions"].as_array().filter(|v|!v.is_empty()&&v.len()<=256&&v.iter().all(affected_version_rule))else{continue};
+            let prefix=format!("{vendor}_");let key=product.strip_prefix(prefix.as_str()).unwrap_or(&product);
+            let mut keys=BTreeSet::from([product.as_str(),key]);
+            // Same vendor/product literal identity; Mac suffix is retained or
+            // removed only because that scope is explicitly present.
+            for k in [product.as_str(),key]{for suffix in ["_for_mac","_for_macos"]{if let Some(stripped)=k.strip_suffix(suffix){keys.insert(stripped);}}}
+            let evidence=json!({"kind":"cna_affected","source":source,"vendor":vendor,"product":product,"versions":rules});
+            for key in keys.into_iter().filter(|k|!k.is_empty()){let mut row=evidence.clone();row["key"]=json!(key);out.push((vendor.clone(),key.into(),row));}
+        }
+    }
+    out
+}
+fn affected_status(m:&Value,version:&str,exact_only:bool)->Option<&'static str>{
+    let mut affected=false;let mut unknown=false;let mut unaffected=false;
+    for rule in m["versions"].as_array()?{
+        let start=rule["version"].as_str()?;
+        let Some(cmp)=compare(version,start)else{continue};
+        let end=rule["lessThan"].as_str().or_else(||rule["lessThanOrEqual"].as_str());
+        let matched=if let Some(end)=end{
+            !exact_only&&cmp!=Ordering::Less&&compare(version,end).is_some_and(|o|o==Ordering::Less||rule.get("lessThanOrEqual").is_some()&&o==Ordering::Equal)
+        }else{cmp==Ordering::Equal};
+        if matched{match rule["status"].as_str(){Some("affected")=>affected=true,Some("unknown")=>unknown=true,Some("unaffected"|"fixed")=>unaffected=true,_=>{}}}
+    }
+    // Never use defaultStatus to infer an unlisted version. Conflicting
+    // explicit rules do not produce a positive finding.
+    if unaffected{Some("unaffected")}else if affected&&!unknown{Some("affected")}else if affected||unknown{Some("unknown")}else{None}
+}
+pub(super) fn replace(c:&Connection,id:&str,status:&str,configs:&[Value],source:Option<&str>,affected:&[Value])->rusqlite::Result<()>{
     c.prepare_cached("DELETE FROM nvd_app_match WHERE cve=?1")?.execute([id])?;
     if status.eq_ignore_ascii_case("Rejected"){return Ok(())}
     let mut q=c.prepare_cached("INSERT OR IGNORE INTO nvd_app_match VALUES(?1,?2,?3,?4)")?;
-    for (vendor,product,m) in simple_criteria(configs){q.execute(params![id,vendor,product,m.to_string()])?;}
+    for (vendor,product,m) in simple_criteria(configs).into_iter().chain(affected_criteria(source,affected)){q.execute(params![id,vendor,product,m.to_string()])?;}
     Ok(())
 }
 fn numeric(v:&str)->Option<Vec<u64>>{
@@ -148,6 +215,24 @@ fn mac_candidates(a:&isec_update_center::inventory::macos_apps::Application)->BT
             }
         }
     }
+    if parts.len()>=3&&matches!(parts[0],"com"|"org"|"net"|"io"){
+        let vendor=normalized(parts[1]);
+        // Signed bundle identifier provides an additional exact product key.
+        let leaf=normalized(parts[parts.len()-1]);
+        if !vendor.is_empty()&&leaf.len()>2{out.insert((vendor,leaf));}
+    }
+    if let Some(signer)=a.signer.as_deref(){
+        // Codesign authority is metadata, not trusted installation proof.
+        // Match only the normalized full organization and exact display name.
+        let signer=signer.strip_prefix("Developer ID Application: ").or_else(||signer.strip_prefix("Apple Development: ")).unwrap_or(signer);
+        let signer=signer.split_once(" (").map(|x|x.0).unwrap_or(signer);
+        let vendor=normalized(signer);let name=normalized(&a.name);
+        if !vendor.is_empty()&&!name.is_empty(){
+            let prefix=format!("{vendor}_");
+            out.insert((vendor.clone(),name.clone()));
+            if let Some(key)=name.strip_prefix(prefix.as_str()).filter(|k|!k.is_empty()){out.insert((vendor,key.into()));}
+        }
+    }
     out
 }
 fn apple_version<'a>(i:&'a Inventory,name:&str)->Option<&'a str>{
@@ -195,24 +280,43 @@ fn prerequisites(m:&Value,i:&Inventory)->bool{
     let Some(os)=apple_version(i,"macOS").and_then(|v|v.split('@').next()).filter(|v|numeric(v).is_some())else{return false};
     groups.iter().all(|g|g.as_array().is_some_and(|g|g.iter().any(|r|known_prerequisite(r)&&applicable(r,os,i.platform))))
 }
-fn lookup(path:&std::path::Path,i:&Inventory,products:&BTreeSet<Product>)->Result<(Vec<Value>,usize,bool,BTreeSet<String>),Box<dyn std::error::Error+Send+Sync>>{
+fn lookup(path:&std::path::Path,i:&Inventory,products:&BTreeSet<Product>)->Result<(Vec<Value>,usize,usize,bool,BTreeSet<String>),Box<dyn std::error::Error+Send+Sync>>{
     let mut c=Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     c.busy_timeout(std::time::Duration::from_secs(3))?;
     let tx=c.transaction()?;
-    let years:usize=tx.query_row("SELECT COUNT(*) FROM risk_meta WHERE source LIKE 'app2:2%'",[],|r|r.get(0))?;
-    let ready:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM risk_meta WHERE source LIKE 'app:%' OR source LIKE 'app2:%')",[],|r|r.get(0))?;
+    let years:usize=tx.query_row("SELECT COUNT(DISTINCT substr(source,6)) FROM risk_meta WHERE source LIKE 'app2:2%' OR source LIKE 'app3:2%'",[],|r|r.get(0))?;
+    let affected_years:usize=tx.query_row("SELECT COUNT(*) FROM risk_meta WHERE source LIKE 'app3:2%'",[],|r|r.get(0))?;
+    let ready:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM risk_meta WHERE source LIKE 'app:%' OR source LIKE 'app2:%' OR source LIKE 'app3:%')",[],|r|r.get(0))?;
     let mut q=tx.prepare("SELECT m.cve,m.criteria,n.score FROM nvd_app_match m JOIN nvd n ON n.cve=m.cve WHERE m.vendor=?1 AND m.product=?2 AND n.status!='Rejected'")?;
-    let mut out=BTreeMap::new();let mut mapped=BTreeSet::new();
+    let mut out=BTreeMap::new();let mut cna=BTreeMap::<_,Value>::new();let mut cna_unaffected=BTreeSet::new();let mut mapped=BTreeSet::new();
     // Read each CPE product once even when many RPM subpackages share it.
     let mut grouped:BTreeMap<(&str,&str),Vec<&Product>>=BTreeMap::new();
     for p in products{grouped.entry((&p.vendor,&p.product)).or_default().push(p);}
     for ((vendor,product),ps) in grouped{
         let mut rows=q.query(params![vendor,product])?;
         while let Some(r)=rows.next()?{
-            for p in &ps{mapped.insert(p.name.clone());}
             let id:String=r.get(0)?;let criteria:Value=serde_json::from_str(&r.get::<_,String>(1)?)?;
-            if !prerequisites(&criteria,i){continue}
             let score:Option<f64>=r.get(2)?;
+            if criteria["kind"]=="cna_affected"{
+                if i.platform!=Platform::Macos{continue}
+                for p in &ps{
+                    mapped.insert(p.name.clone());
+                    // Prefer a separately observed exact build only for
+                    // explicit exact-version CNA rows, never for a range.
+                    let build=p.exact_build.as_deref().and_then(|b|affected_status(&criteria,b,true).map(|s|(b,s)));
+                    let Some((version,status))=build.or_else(||affected_status(&criteria,&p.version,false).map(|s|(p.version.as_str(),s)))else{continue};
+                    let key=(id.clone(),p.name.clone(),p.observed.clone());
+                    if status=="unaffected"{cna_unaffected.insert(key);continue}
+                    if !matches!(status,"affected"|"unknown"){continue}
+                    let finding=json!({"cve":id,"priority":priority(score),"source_package":p.name,"source_version":p.observed,
+                        "fixed_source_version":Value::Null,"binaries":[p.name],"state":"reported_needs_review","vendor":"nvd",
+                        "evidence":"nvd_cna_affected_review","affected_source":criteria["source"],"affected_status":status,"upstream_version":version});
+                    cna.entry(key).and_modify(|previous|{if status=="unknown"{*previous=finding.clone()}}).or_insert(finding);
+                }
+                continue
+            }
+            for p in &ps{mapped.insert(p.name.clone());}
+            if !prerequisites(&criteria,i){continue}
             for p in &ps{
                 let version=if applicable(&criteria,&p.version,i.platform){p.version.as_str()}else if let Some(build)=p.exact_build.as_deref().filter(|b|parsed(&criteria).is_some_and(|c|c[5]!="*"&&compare(b,c[5])==Some(Ordering::Equal))&&applicable(&criteria,b,i.platform)){build}else{continue};
                 let key=(id.clone(),p.name.clone(),p.observed.clone());
@@ -222,17 +326,18 @@ fn lookup(path:&std::path::Path,i:&Inventory,products:&BTreeSet<Product>)->Resul
             }
         }
     }
-    Ok((out.into_values().collect(),years,ready,mapped))
+    for (key,finding) in cna{if !cna_unaffected.contains(&key){out.insert(key,finding);}}
+    Ok((out.into_values().collect(),years,affected_years,ready,mapped))
 }
-pub(super) fn is_review(v:&Value)->bool{matches!(v["evidence"].as_str(),Some("nvd_applicability_review"|"kaspersky_advisory_review"))}
+pub(super) fn is_review(v:&Value)->bool{matches!(v["evidence"].as_str(),Some("nvd_applicability_review"|"nvd_cna_affected_review"|"kaspersky_advisory_review"))}
 pub(super) fn merge(path:&std::path::Path,i:&Inventory,mut base:Value)->Value{
     let (products,names)=products(i);let total=names.len();
-    let (supplemental,years,state,mapped)=match lookup(path,i,&products){
-        Ok((rows,years,ready,mapped))=>(rows,years,if ready{"partial"}else{"index_pending"},mapped),
-        Err(_)=>(vec![],0,"feed_unavailable",BTreeSet::new()),
+    let (supplemental,years,affected_years,state,mapped)=match lookup(path,i,&products){
+        Ok((rows,years,affected_years,ready,mapped))=>(rows,years,affected_years,if ready{"partial"}else{"index_pending"},mapped),
+        Err(_)=>(vec![],0,0,"feed_unavailable",BTreeSet::new()),
     };
     let unmapped=names.difference(&mapped).take(100).cloned().collect::<Vec<_>>();
-    base["supplemental"]=json!({"status":state,"nvd_years":years,"inventory_records":total,"mapped_records":mapped.len(),"unmapped_records":total.saturating_sub(mapped.len()),"unmapped_examples":unmapped,"nvd_matches":supplemental.len(),"coverage":"exact_catalog_identities_numeric_cpe_and_macos_prerequisites"});
+    base["supplemental"]=json!({"status":state,"nvd_years":years,"affected_years":affected_years,"cna_matches":supplemental.iter().filter(|v|v["evidence"]=="nvd_cna_affected_review").count(),"inventory_records":total,"mapped_records":mapped.len(),"unmapped_records":total.saturating_sub(mapped.len()),"unmapped_examples":unmapped,"nvd_matches":supplemental.len(),"coverage":"exact_catalog_identities_numeric_cpe_macos_prerequisites_and_cna_affected"});
     if supplemental.is_empty(){
         // If a valid inventory has been evaluated against at least some NVD
         // data, expose partial coverage even when Apple/DNF has no snapshot.
@@ -276,9 +381,9 @@ pub(super) fn merge(path:&std::path::Path,i:&Inventory,mut base:Value)->Value{
     #[test]fn replace_is_transactional_and_rejection_removes_matches(){
         let c=Connection::open_in_memory().unwrap();initialize(&c).unwrap();
         let m=json!({"vulnerable":true,"criteria":"cpe:2.3:a:mozilla:firefox:*:*:*:*:*:*:*:*","versionEndExcluding":"123"});
-        replace(&c,"CVE-2025-1234","Analyzed",&config(m)).unwrap();
+        replace(&c,"CVE-2025-1234","Analyzed",&config(m),None,&[]).unwrap();
         assert_eq!(c.query_row("SELECT COUNT(*) FROM nvd_app_match",[],|r|r.get::<_,i64>(0)).unwrap(),1);
-        replace(&c,"CVE-2025-1234","Rejected",&[]).unwrap();
+        replace(&c,"CVE-2025-1234","Rejected",&[],None,&[]).unwrap();
         assert_eq!(c.query_row("SELECT COUNT(*) FROM nvd_app_match",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     }
 }
