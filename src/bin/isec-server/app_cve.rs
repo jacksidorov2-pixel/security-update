@@ -5,7 +5,9 @@ use std::cmp::Ordering;
 
 pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
     c.execute_batch("CREATE TABLE IF NOT EXISTS nvd_app_match(cve TEXT NOT NULL,vendor TEXT NOT NULL,product TEXT NOT NULL,criteria TEXT NOT NULL,PRIMARY KEY(cve,criteria));
-        CREATE INDEX IF NOT EXISTS nvd_app_product ON nvd_app_match(vendor,product);")
+        CREATE INDEX IF NOT EXISTS nvd_app_product ON nvd_app_match(vendor,product);
+        CREATE TABLE IF NOT EXISTS nvd_app_generation(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL);
+        INSERT OR IGNORE INTO nvd_app_generation VALUES(1,0);")
 }
 // Only uncomplicated OR alternatives, not AND prerequisites, negation,
 // edition-specific or escaped CPEs. Unsupported conditions are coverage gaps.
@@ -21,7 +23,7 @@ fn simple_criteria(configurations:&[Value])->Vec<(String,String,Value)>{
                 if m["vulnerable"]!=true{continue}
                 let Some(cpe)=m["criteria"].as_str()else{continue};
                 let p:Vec<_>=cpe.split(':').collect();
-                if p.len()!=13||p[..3]!=["cpe","2.3","a"]||cpe.contains('\\')||!p[3..5].iter().all(|s|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_.-".contains(&b)))||![6,7,8,9,11,12].iter().all(|n|p[*n]=="*")||!matches!(p[10],"*"|"macos"|"mac_os_x"|"linux"){continue}
+                if p.len()!=13||p[..2]!=["cpe","2.3"]||!(p[2]=="a"||p[2]=="o"&&p[3]=="linux"&&p[4]=="linux_kernel")||cpe.contains('\\')||!p[3..5].iter().all(|s|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_.-".contains(&b)))||![6,7,8,9,11,12].iter().all(|n|p[*n]=="*")||!matches!(p[10],"*"|"macos"|"mac_os_x"|"linux"){continue}
                 if p[5]!="*"&&numeric(p[5]).is_none(){continue}
                 let bounds=["versionStartIncluding","versionStartExcluding","versionEndIncluding","versionEndExcluding"];
                 if bounds.iter().any(|k|m.get(*k).is_some_and(|v|v.as_str().and_then(numeric).is_none())){continue}
@@ -48,10 +50,12 @@ fn numeric(v:&str)->Option<Vec<u64>>{
 fn compare(a:&str,b:&str)->Option<Ordering>{Some(numeric(a)?.cmp(&numeric(b)?))}
 fn applicable(m:&Value,version:&str,platform:Platform)->bool{
     let Some(cpe)=m["criteria"].as_str()else{return false};let p:Vec<_>=cpe.split(':').collect();
-    if p.len()!=13||numeric(version).is_none()||!match platform{Platform::Macos=>matches!(p[10],"*"|"macos"|"mac_os_x"),Platform::Linux=>matches!(p[10],"*"|"linux")}{return false}
+    if p.len()!=13||numeric(version).is_none(){return false}
+    let target_matches=match platform{Platform::Macos=>matches!(p[10],"*"|"macos"|"mac_os_x"),Platform::Linux=>matches!(p[10],"*"|"linux")};
+    if !target_matches{return false}
     if p[5]!="*"&&compare(version,p[5])!=Some(Ordering::Equal){return false}
-    for (key,allowed) in [("versionStartIncluding",[Ordering::Equal,Ordering::Greater].as_slice()),("versionStartExcluding",[Ordering::Greater].as_slice()),("versionEndIncluding",[Ordering::Equal,Ordering::Less].as_slice()),("versionEndExcluding",[Ordering::Less].as_slice())]{
-        if let Some(v)=m.get(key){if !v.as_str().and_then(|b|compare(version,b)).is_some_and(|o|allowed.contains(&o)){return false}}
+    for (key,direction,inclusive) in [("versionStartIncluding",Ordering::Greater,true),("versionStartExcluding",Ordering::Greater,false),("versionEndIncluding",Ordering::Less,true),("versionEndExcluding",Ordering::Less,false)]{
+        if let Some(v)=m.get(key){if !v.as_str().and_then(|b|compare(version,b)).is_some_and(|o|o==direction||inclusive&&o==Ordering::Equal){return false}}
     }true
 }
 // Explicit aliases, never fuzzy matching a display name to an arbitrary CPE.
@@ -147,7 +151,8 @@ fn kaspersky(i:&Inventory)->Vec<Value>{
             if !(a.name.eq_ignore_ascii_case("Kaspersky Endpoint Security")||a.name.eq_ignore_ascii_case("Kaspersky Endpoint Security for Mac")){continue}
             if !a.bundle_id.as_deref().is_some_and(|v|v.to_ascii_lowercase().starts_with("com.kaspersky."))&&!a.signer.as_deref().is_some_and(|v|v.to_ascii_lowercase().contains("kaspersky")){continue}
             let known=["12.0.0.325","12.1.0.553","12.2.0.694"];
-            let v=a.build_version.as_deref().filter(|v|known.contains(v)).or_else(||a.short_version.as_deref().filter(|v|known.contains(v)));
+            let combined=a.short_version.as_deref().zip(a.build_version.as_deref()).map(|(s,b)|format!("{s}.{b}"));
+            let v=a.build_version.as_deref().filter(|v|known.contains(v)).or_else(||a.short_version.as_deref().filter(|v|known.contains(v))).or_else(||combined.as_deref().filter(|v|known.contains(v)));
             if let Some(v)=v{found.insert((a.name.clone(),v.to_owned()));}
         }
     }else{
