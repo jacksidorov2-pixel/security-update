@@ -237,12 +237,23 @@ async fn install_elevated(original:&Plan,plan:&Plan,ui:&LocalUi)->Result<(i32,St
     let raw=if plan.updates.iter().any(|u|u.source==PatchSource::Rpm||u.source.is_flatpak()){
         cmd.arg("--stdin-resolved-plan");serde_json::to_vec(&json!({"original":original,"effective":plan}))?
     }else{cmd.arg("--stdin-plan");serde_json::to_vec(plan)?};if raw.len()>patch::MAX_PLAN_JSON{return Err("update plan too large".into())}
-    cmd.stdin(Stdio::piped()).stdout(Stdio::inherit()).stderr(if matches!(ui,LocalUi::Terminal){Stdio::inherit()}else{Stdio::piped()});
+    let dnf5=Path::new("/usr/bin/dnf5").is_file()&&plan.updates.iter().any(|u|u.source==PatchSource::Rpm);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::inherit()).stderr(if matches!(ui,LocalUi::Terminal)&&!dnf5{Stdio::inherit()}else{Stdio::piped()});
     use tokio::io::AsyncWriteExt;
     let mut child=cmd.kill_on_drop(true).spawn()?;let mut stdin=child.stdin.take().ok_or("plan input unavailable")?;
     let (sent,out)=tokio::join!(async move{let result=stdin.write_all(&raw).await;drop(stdin);result},child.wait_with_output());
     let out=out?;if out.status.success(){sent?;}
-    let reason=diagnostic(&String::from_utf8_lossy(&out.stderr),350);
+    let stderr=String::from_utf8_lossy(&out.stderr);
+    // Keep the safe DNF5 stage/error even when sudo/pkexec emitted a warning.
+    let reason=if dnf5{
+        let detail=stderr.lines().rev().find_map(|line|line.strip_prefix("Error: \"DNF5 ").and_then(|s|s.strip_suffix('"')))
+            .map(|s|format!("DNF5 {s}"));
+        // Rust main's error rendering depends on the boxed error type. Avoid
+        // forwarding arbitrary helper output if the structured DNF5 error
+        // is not available (authentication failures or other native tools).
+        detail.or_else(||stderr.lines().any(|l|l=="Error: \"RPM versions changed after consent; no installation started\"").then(||"RPM versions changed after consent; no installation started".into()))
+            .map_or_else(||"Check local agent / native updater logs".into(),|s|diagnostic(&s,350))
+    }else{diagnostic(&stderr,350)};
     Ok((out.status.code().unwrap_or(-1),reason))
 
 }
@@ -480,10 +491,19 @@ impl Agent{
         if lease.id!=assignment.id||lease.plan!=assignment.plan||!valid_text(&lease.nonce,128){return Err("invalid patch lease".into())}
         if patch::is_mau_plan(&lease.plan){return self.local_mau_install(&lease).await}
         if patch::is_store_plan(&lease.plan){return self.local_store_handoff(&lease).await}
+        let dnf5=Path::new("/usr/bin/dnf5").is_file()&&lease.plan.updates.iter().any(|u|u.source==PatchSource::Rpm);
+        let mut preparing=if dnf5{
+            println!("DNF5: проверка актуальности пакетов, расчёт зависимостей и загрузка…");
+            if matches!(&ui,LocalUi::Desktop(_)){
+                let mut cmd=Command::new("/usr/bin/zenity");ui_env(&mut cmd,&ui);
+                cmd.args(["--progress","--pulsate","--auto-close","--no-cancel","--title=ISEC · Подготовка RPM","--text=Проверка версий, расчёт зависимостей и загрузка пакетов. Установка ещё не началась."]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn().ok()
+            }else{None}
+        }else{None};
         let before=tokio::time::timeout(Duration::from_secs(600),self.collect_snapshot(self.config.macos_app_store_catalog)).await.ok();
         let preflight=if before.as_ref().is_some_and(|i|patch::matches_installed(&lease.plan,i)&&(!patch::is_major_plan(&lease.plan)||patch::matches_inventory(&lease.plan,i))){
             preflight(&lease.plan,true,Some(&ui)).await
         }else{Err("installed package state changed or inventory unavailable; re-scan and approve again".into())};
+        if let Some(child)=preparing.as_mut(){drop(child.stdin.take());let _=child.kill().await;}
         let zypper=before.as_ref().is_some_and(|i|inventory::zypper_distro(i.distro_id.as_deref()))&&lease.plan.updates.iter().any(|u|u.source==PatchSource::Rpm);
         let mut effective=lease.plan.clone();
         let preflight=match preflight{
