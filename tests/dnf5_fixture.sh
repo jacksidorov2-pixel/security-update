@@ -4,11 +4,12 @@ set -euo pipefail
 test -f /.dockerenv
 MODE="${1:-dnf5}"
 case "$MODE" in
-  dnf5) DNF=/usr/bin/dnf5; REPO=updates; ADVISORY=FEDORA-2026-isecfixture; VENDOR="Fedora Project"; RELEASE=1.fc44 ;;
+  dnf5) DNF=/usr/bin/dnf5; REPO=updates; ADVISORY=FEDORA-2026-isecfixture; VENDOR="Fedora Project"; RELEASE="1.fc$(rpm -E %fedora)" ;;
   dnf4) DNF=/usr/bin/dnf; REPO=rhel-9-for-x86_64-baseos-rpms; ADVISORY=RHSA-2026:1234; VENDOR="Red Hat, Inc."; RELEASE=1.el9 ;;
   *) exit 2 ;;
 esac
 test -x "$DNF"
+"$DNF" --version
 "$DNF" -y --setopt=install_weak_deps=False install rpm-build rpm-sign gnupg2 createrepo_c shadow-utils util-linux python3
 export GNUPGHOME=/tmp/isec-gpg
 mkdir -m 700 "$GNUPGHOME"
@@ -68,7 +69,18 @@ createrepo_c /tmp/isec-repo
 # RPMs rather than falling back to an existing file:// repo during replay.
 python3 -m http.server 18879 --bind 127.0.0.1 --directory /tmp/isec-repo >/tmp/isec-http.log 2>&1 &
 HTTP_PID=$!
-trap 'kill "$HTTP_PID" 2>/dev/null || true' EXIT
+cleanup() {
+  local rc=$?
+  if [ "$rc" -ne 0 ] && [ "$MODE" = dnf5 ]; then
+    # CI container only; fixture repo URLs and names are synthetic.
+    for log in /var/log/dnf5.log /var/log/libdnf5.log /tmp/isec-http.log; do
+      if [ -f "$log" ]; then echo "=== $log ==="; tail -n 100 "$log"; fi
+    done
+  fi
+  kill "$HTTP_PID" 2>/dev/null || true
+  return "$rc"
+}
+trap cleanup EXIT
 sleep 1
 # Actual native updateinfo metadata in a disposable signed package repository.
 # Fixture repo IDs match the relevant supported layout only in this container.
@@ -148,6 +160,17 @@ with open('/tmp/pinned-wrong.json','w') as f:json.dump(bad,f)
 print('PASS: native DNF security advisory discovered from actual updateinfo.xml; severity:',repr(severity),'->',expected)
 PYCODE
 if [ "$MODE" = dnf5 ]; then
+  # The pilot uses 5.2.17.0, whose CLI privilege check rejects --store
+  # alone unless the invocation is explicitly non-mutating. Exercise both
+  # flags in a genuinely unprivileged process and require the manifest.
+  probe="$(mktemp -d /var/tmp/isec-dnf5-probe.XXXXXX)"
+  chown isec-fixture-user "$probe"
+  runuser -u isec-fixture-user -- "$DNF" -y --setopt=gpgcheck=1 \
+    --setopt=install_weak_deps=False upgrade --downloadonly --store="$probe/transaction" isec-ci-fixture-0:2.0-1.noarch
+  test -s "$probe/transaction/transaction.json"
+  test "$(rpm -q --qf '%{VERSION}' isec-ci-fixture)" = 1.0
+  rm -rf "$probe"
+  echo 'PASS: DNF5 --downloadonly + --store produced a manifest without elevation or RPM installation'
   broken='{"updates":[{"source":"rpm","name":"isec-ci-broken.noarch","installed":"0:1.0-1","target":"0:2.0-1"}]}'
   if printf '%s' "$broken" | runuser -u isec-fixture-user -- /isec-agent plan-native-rpm --stdin-plan >/tmp/broken-plan.json 2>/tmp/broken-user.log; then
     echo 'ERROR: unsatisfiable RPM plan accepted'; exit 1

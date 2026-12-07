@@ -89,6 +89,7 @@ const REASONS:&[(&str,&[&str])]=&[
     ("dependency or package conflict",&["nothing provides","conflicting requests","cannot install both","cannot install the best","problem:","cannot resolve dependencies","conflicts with"]),
     ("approved package unavailable",&["no match for argument","no packages to upgrade","no match for","unable to find a match","not available"]),
     ("repository/download/network error",&["failed to download","failed to load repository","cannot download","all mirrors were tried","curl error","status code:","failed to synchronize cache","failed to fetch","error downloading"]),
+    ("superuser privileges required",&["requires superuser privileges","user has insufficient privileges","must be run as root"]),
     ("permission denied",&["permission denied","operation not permitted"]),
 ];
 #[derive(Debug,Default)]
@@ -156,42 +157,71 @@ async fn stored_transaction(original:&Plan,dir:&Path,root:bool)->Result<String,E
     let mut cmd=dnf_command(root);
     // Fedora or local drop-ins may set best=False. Require exact upgrades
     // or an explicit failure, never silently omit unavailable/broken targets.
-    cmd.args(["--setopt=best=True","--setopt=skip_broken=False","--setopt=skip_unavailable=False"]).arg("upgrade").arg(store).args(specs);
+    cmd.args(["--setopt=best=True","--setopt=skip_broken=False","--setopt=skip_unavailable=False"]).arg("upgrade").arg("--downloadonly").arg(store).args(specs);
+    // DNF5 5.2.17 (Fedora 43) considers --store alone privileged.
+    // --downloadonly explicitly permits unprivileged preparation; the
+    // --store branch still writes the complete transaction and RPMs first.
+    // This is never passed to replay, which remains separately elevated.
     let evidence=capture_dnf(cmd,Some(timeout),stage,count).await?;
     let manifest=dir.join("transaction.json");
     let f=std::fs::symlink_metadata(&manifest).map_err(|e|format!("DNF5 {stage}: exit 0; approved {count} RPMs; {}; stored manifest unavailable ({e}); no installation started",evidence.summary()))?;
     if !f.is_file()||f.len()>patch::MAX_PLAN_JSON as u64{return Err(format!("DNF5 {stage}: invalid stored transaction file; approved {count} RPMs").into())}
     std::fs::read_to_string(manifest).map_err(|e|format!("DNF5 {stage}: cannot read stored manifest ({e})").into())
 }
+// Older DNF5 stores the *live* repository ID in transaction.json, then
+// accidentally reuses that AVAILABLE repository during replay. Newer DNF5
+// already mangles IDs as @stored_transaction(repo). Normalize only inbound
+// rows, AFTER verification against the approved original repository. This
+// gives the stored RPMs a distinct COMMANDLINE repo; no live substitution.
+fn isolated_replay_manifest(raw:&str)->Result<String,Error>{
+    let mut data:Value=serde_json::from_str(raw)?;
+    for row in data["rpms"].as_array_mut().ok_or("DNF5 RPM manifest missing")?.iter_mut().filter(|r|matches!(r["action"].as_str(),Some("Upgrade"|"Install"))){
+        let repo=row["repo_id"].as_str().ok_or("Stored RPM repository missing")?;
+        if repo.is_empty()||repo=="@System"{return Err("Invalid stored RPM repository".into())}
+        if !repo.starts_with("@stored_transaction(")||!repo.ends_with(')'){
+            row["repo_id"]=json!(format!("@stored_transaction({repo})"));
+        }
+    }
+    Ok(serde_json::to_string(&data)?)
+}
 async fn verify_stored_payloads(dir:&Path,raw:&str,original:&Plan)->Result<(),Error>{
     let data:Value=serde_json::from_str(raw)?;
     let root=dir.canonicalize()?;
-    let mut seen=std::collections::BTreeSet::new();
+    let mut seen=std::collections::BTreeSet::new();let mut payloads=Vec::new();
     let pins:BTreeMap<_,_>=original.updates.iter().filter_map(|u|Some(((u.name.as_str(),u.target.as_str()),u.rpm_pin.as_ref()?))).collect();
     for row in data["rpms"].as_array().ok_or("DNF5 RPM manifest missing")?.iter().filter(|r|matches!(r["action"].as_str(),Some("Upgrade"|"Install"))){
-        let rel=row["package_path"].as_str().ok_or("Pinned replay requires every inbound RPM to be stored locally")?;
+        let rel=row["package_path"].as_str().ok_or("Exact replay requires every inbound RPM to be stored locally")?;
         let path=dir.join(rel);let canonical=path.canonicalize()?;
         if !canonical.starts_with(&root)||!std::fs::symlink_metadata(&path)?.is_file()||!seen.insert(canonical.clone()){
             return Err("Missing, duplicate or unsafe stored RPM file".into())
         }
-        // A stored synthetic repository is created after normal repo
-        // configuration. Independently require trusted RPM signatures, not
-        // merely an unsigned package with valid content digests.
-        let sig=Command::new("/usr/bin/rpmkeys").env_clear().env("PATH","/usr/bin:/bin").env("LC_ALL","C").arg("--checksig").arg(&canonical).kill_on_drop(true).output().await?;
+        let (name,target)=patch::parse_nevra(row["nevra"].as_str().ok_or("RPM NEVRA missing")?).ok_or("Invalid RPM NEVRA")?;
+        payloads.push((canonical,name,target));
+    }
+    // A stored synthetic repository is created after normal repo config.
+    // Independently verify all signatures AND exact headers. Batch bounded
+    // queries to avoid starting 2,090 separate processes for 1,045 RPMs.
+    for batch in payloads.chunks(64){
+        let paths=batch.iter().map(|(p,_,_)|p);
+        let sig=Command::new("/usr/bin/rpmkeys").env_clear().env("PATH","/usr/bin:/bin").env("LC_ALL","C").arg("--checksig").args(paths.clone()).kill_on_drop(true).output().await?;
         let verified=String::from_utf8_lossy(&sig.stdout);
-        if !sig.status.success()||!verified.lines().any(|l|l.trim_end().ends_with(" signatures OK")){
+        let successful=verified.lines().filter_map(|l|l.trim_end().strip_suffix(" signatures OK")).filter_map(|l|l.split_once(": ").map(|(p,_)|p)).collect::<std::collections::BTreeSet<_>>();
+        if !sig.status.success()||successful.len()!=batch.len()||batch.iter().any(|(path,_,_)|path.to_str().is_none_or(|p|!successful.contains(p))){
             return Err("Stored RPM signature is absent, untrusted or invalid; no installation started".into())
         }
-        let (name,target)=patch::parse_nevra(row["nevra"].as_str().ok_or("RPM NEVRA missing")?).ok_or("Invalid RPM NEVRA")?;
-        if let Some(p)=pins.get(&(name.as_str(),target.as_str())).copied(){
-            // Read the downloaded binary's actual header in addition to
-            // the repository metadata used during the exact solver step.
-            let output=Command::new("/usr/bin/rpm").env_clear().env("PATH","/usr/bin:/bin").env("LC_ALL","C").args(["-qp","--qf","%{NAME}.%{ARCH}\t%{EPOCH}:%{VERSION}-%{RELEASE}\t%{SOURCERPM}\t%{VENDOR}\t%{MODULARITYLABEL}\n"]).arg(&canonical).kill_on_drop(true).output().await?;
-            let text=String::from_utf8(output.stdout)?;
-            let fields:Vec<_>=text.trim_end_matches('\n').split('\t').collect();
-            if !output.status.success()||fields.len()!=5||fields[0]!=name||patch::normalize_evr(fields[1]).as_ref()!=Some(&target)
-                ||isec_update_center::vendor_evidence::rpm_source_name(fields[2]).as_ref()!=Some(&p.source_package)||fields[3]!=p.vendor||!matches!(fields[4],"(none)"|""){
-                return Err(format!("Downloaded RPM header differs from approved source identity: {name}").into())
+        let output=Command::new("/usr/bin/rpm").env_clear().env("PATH","/usr/bin:/bin").env("LC_ALL","C").args(["-qp","--qf","%{NAME}.%{ARCH}\t%{EPOCH}:%{VERSION}-%{RELEASE}\t%{SOURCERPM}\t%{VENDOR}\t%{MODULARITYLABEL}\n"]).args(paths).kill_on_drop(true).output().await?;
+        let text=String::from_utf8(output.stdout)?;
+        let rows=text.lines().collect::<Vec<_>>();
+        if !output.status.success()||rows.len()!=batch.len(){return Err("Stored RPM header query failed; no installation started".into())}
+        for ((_,name,target),line) in batch.iter().zip(rows){
+            let fields:Vec<_>=line.split('\t').collect();
+            if fields.len()!=5||fields[0]!=name||patch::normalize_evr(fields[1]).as_ref()!=Some(target){
+                return Err(format!("Downloaded RPM header differs from approved exact version: {name}").into())
+            }
+            if let Some(p)=pins.get(&(name.as_str(),target.as_str())).copied(){
+                if isec_update_center::vendor_evidence::rpm_source_name(fields[2]).as_ref()!=Some(&p.source_package)||fields[3]!=p.vendor||!matches!(fields[4],"(none)"|""){
+                    return Err(format!("Downloaded RPM header differs from approved source identity: {name}").into())
+                }
             }
         }
     }
@@ -237,14 +267,18 @@ pub(super) async fn apply(original:&Plan,effective:&Plan)->Result<(),Error>{
         if !patch::same_plan(&fresh,effective){return Err("DNF5 transaction changed after consent; no installation started".into())}
         // Strict replay of root-owned, freshly generated transaction. No
         // ignore-extras, ignore-installed, skip-broken or skip-unavailable.
-        let pinned=original.updates.iter().any(|u|u.rpm_pin.is_some());
         println!("DNF5: verifying exact transaction ({} RPMs)",fresh.updates.len());
-        if pinned{verify_stored_payloads(&transaction,&raw,original).await.map_err(|e|format!("DNF5 root signature/pin verification: {e}"))?;}
+        verify_stored_payloads(&transaction,&raw,original).await.map_err(|e|format!("DNF5 root signature/pin verification: {e}"))?;
+        let replay=isolated_replay_manifest(&raw).map_err(|e|format!("DNF5 root replay manifest isolation: {e}"))?;
+        // Normalized manifest must still describe the identical consented
+        // action set AND the original pins (the wrapper is recognized).
+        let isolated=check_resolved(original,&replay).map_err(|e|format!("DNF5 root replay manifest verification: {e}"))?;
+        if !patch::same_plan(&isolated,effective){return Err("DNF5 isolated replay changed approved plan".into())}
+        std::fs::write(transaction.join("transaction.json"),replay)?;
         let mut cmd=dnf_command(true);
-        // Pinning is meaningful only if replay cannot obtain a same-NEVRA
-        // substitute from an enabled live repository. Stored repos are
-        // reconstructed by libdnf5 from the freshly downloaded local files.
-        if pinned{cmd.arg("--disable-repo=*");}
+        // Replay exclusively uses the verified, root-owned RPM files, with
+        // no duplicate same-NEVRA package from a live repository.
+        cmd.arg("--disable-repo=*").args(["--setopt=best=True","--setopt=skip_broken=False","--setopt=skip_unavailable=False"]);
         println!("DNF5: installing exact transaction ({} RPMs)",fresh.updates.len());
         cmd.arg("replay").arg(transaction);
         // Do not impose a new timeout on a running RPM install: interruption
@@ -278,6 +312,18 @@ pub(super) async fn apply(original:&Plan,effective:&Plan)->Result<(),Error>{
         assert!(check_resolved(&pinned,&b.to_string()).is_err());
     }
 
+    #[test]fn old_stored_repo_isolated_without_changing_actions(){
+        let record=json!({"version":"1.0","rpms":[
+            {"action":"Upgrade","nevra":"demo-0:2-1.noarch","repo_id":"updates","package_path":"packages/demo.rpm"},
+            {"action":"Replaced","nevra":"demo-0:1-1.noarch","repo_id":"@System"},
+            {"action":"Install","nevra":"extra-0:1-1.noarch","repo_id":"@stored_transaction(fedora)","package_path":"packages/extra.rpm"}]});
+        let isolated=isolated_replay_manifest(&record.to_string()).unwrap();
+        let data:Value=serde_json::from_str(&isolated).unwrap();
+        assert_eq!(data["rpms"][0]["repo_id"],"@stored_transaction(updates)");
+        assert_eq!(data["rpms"][1],record["rpms"][1]);assert_eq!(data["rpms"][2],record["rpms"][2]);
+        assert!(patch::same_plan(&transaction_plan(&record.to_string()).unwrap(),&transaction_plan(&isolated).unwrap()));
+        assert_eq!(isolated_replay_manifest(&isolated).unwrap(),isolated);
+    }
     #[test]fn large_pinned_transaction_is_exact(){
         let mut original=Plan{updates:vec![]};
         let mut rows=vec![];
@@ -309,6 +355,9 @@ pub(super) async fn apply(original:&Plan,effective:&Plan)->Result<(),Error>{
         second.observe(b"No space left on device; password=fake-secret");
         second.observe(b"Failed to download https://user:fake-secret@example.invalid");
         assert_eq!(second.summary(),"insufficient disk space; repository/download/network error");
+        let mut privilege=DnfEvidence::default();
+        privilege.observe(b"The requested operation requires superuser privileges. Please log in as a user with elevated rights");
+        assert_eq!(privilege.summary(),"superuser privileges required");
     }
     #[cfg(unix)]
     #[tokio::test]async fn subprocess_exit_and_deadline(){

@@ -10,13 +10,17 @@ pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
         INSERT OR IGNORE INTO nvd_app_generation VALUES(1,0);")
 }
 // A new marker forces a one-time backfill without dropping the existing index.
-pub(super) const INDEX_PREFIX:&str="app3:";
+pub(super) const INDEX_PREFIX:&str="app4:";
 fn parsed(m:&Value)->Option<Vec<&str>>{
     let cpe=m["criteria"].as_str()?;let p:Vec<_>=cpe.split(':').collect();
     if p.len()!=13||p[..2]!=["cpe","2.3"]||!matches!(p[2],"a"|"o")||cpe.contains('\\')||!p[3..5].iter().all(|s|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_.-".contains(&b)))||![6,7,8,9,11,12].iter().all(|n|matches!(p[*n],"*"|"-"))||!matches!(p[10],"*"|"-"|"macos"|"mac_os_x"|"os_x"|"linux"){return None}
-    if p[5]!="*"&&numeric(p[5]).is_none(){return None}
+    // NVD uses a not-applicable version "-" for a macOS presence
+    // prerequisite (e.g. CVE-2025-1398). Never interpret "-" as a
+    // vulnerable product wildcard or as permission to ignore a range.
+    let os_presence=p[5]=="-"&&m["vulnerable"]==false&&mac_os(&p);
+    if p[5]!="*"&&!os_presence&&numeric(p[5]).is_none(){return None}
     let bounds=["versionStartIncluding","versionStartExcluding","versionEndIncluding","versionEndExcluding"];
-    if bounds.iter().any(|k|m.get(*k).is_some_and(|v|v.as_str().and_then(numeric).is_none())){return None}
+    if bounds.iter().any(|k|m.get(*k).is_some_and(|v|os_presence||v.as_str().and_then(numeric).is_none())){return None}
     if m.get(bounds[0]).is_some()&&m.get(bounds[1]).is_some()||m.get(bounds[2]).is_some()&&m.get(bounds[3]).is_some(){return None}
     Some(p)
 }
@@ -142,7 +146,7 @@ fn applicable(m:&Value,version:&str,platform:Platform)->bool{
     if p.len()!=13||numeric(version).is_none()||mac_os(&p)&&platform!=Platform::Macos||p[2]=="o"&&p[3]=="linux"&&platform!=Platform::Linux{return false}
     let target_matches=match platform{Platform::Macos=>matches!(p[10],"*"|"-"|"macos"|"mac_os_x"|"os_x"),Platform::Linux=>matches!(p[10],"*"|"-"|"linux")};
     if !target_matches{return false}
-    if p[5]!="*"&&compare(version,p[5])!=Some(Ordering::Equal){return false}
+    if p[5]!="*"&&!(p[5]=="-"&&m["vulnerable"]==false&&mac_os(&p))&&compare(version,p[5])!=Some(Ordering::Equal){return false}
     for (key,direction,inclusive) in [("versionStartIncluding",Ordering::Greater,true),("versionStartExcluding",Ordering::Greater,false),("versionEndIncluding",Ordering::Less,true),("versionEndExcluding",Ordering::Less,false)]{
         if let Some(v)=m.get(key){if !v.as_str().and_then(|b|compare(version,b)).is_some_and(|o|o==direction||inclusive&&o==Ordering::Equal){return false}}
     }true
@@ -197,6 +201,21 @@ fn product(vendor:&str,product:&str,name:&str,version:&str,observed:&str,exact_b
 fn normalized(v:&str)->String{v.to_ascii_lowercase().split(|c:char|!c.is_ascii_alphanumeric()).filter(|s|!s.is_empty()).collect::<Vec<_>>().join("_")}
 fn mac_candidates(a:&isec_update_center::inventory::macos_apps::Application)->BTreeSet<(String,String)>{
     let mut out=BTreeSet::new();let Some(id)=a.bundle_id.as_deref()else{return out};
+    // Canonical desktop product identities, separate from the server.
+    // The pilot showed both non-reverse-DNS IDs and vendor product names
+    // that differ from the display name in the macOS inventory.
+    if matches!(id.to_ascii_lowercase().as_str(),"mattermost.desktop"|"com.mattermost.desktop"){
+        for key in ["mattermost_desktop","desktop","mattermost_desktop_app","desktop_app"]{out.insert(("mattermost".into(),key.into()));}
+        return out
+    }
+    // Historical KES Mac bundle/display metadata. Match the precise observed
+    // vendor identity as well; do not map arbitrary Kaspersky-labelled apps
+    // or a consumer product from a different bundle. Review-only aliases to
+    // the published CPE/CNA names, not an advisory or version exception.
+    if id.eq_ignore_ascii_case("com.kaspersky.kav")&&a.name.eq_ignore_ascii_case("Kaspersky Anti-Virus For Mac")
+        &&a.signer.as_deref().is_some_and(|s|s.starts_with("Developer ID Application: Kaspersky Lab Switzerland GmbH (")){
+        for key in ["endpoint_security","kaspersky_endpoint_security","endpoint_security_for_mac","kaspersky_endpoint_security_for_mac","endpoint_security_for_macos","kaspersky_endpoint_security_for_macos"]{out.insert(("kaspersky".into(),key.into()));}
+    }
     if let Some((v,p))=mac_identity(id){out.insert((v.into(),p.into()));}
     // Exact catalog keys, not fuzzy matches: signed reverse-domain identity
     // and normalized product name (with/without vendor prefix and Mac suffix).
@@ -280,25 +299,27 @@ fn prerequisites(m:&Value,i:&Inventory)->bool{
     let Some(os)=apple_version(i,"macOS").and_then(|v|v.split('@').next()).filter(|v|numeric(v).is_some())else{return false};
     groups.iter().all(|g|g.as_array().is_some_and(|g|g.iter().any(|r|known_prerequisite(r)&&applicable(r,os,i.platform))))
 }
-fn lookup(path:&std::path::Path,i:&Inventory,products:&BTreeSet<Product>)->Result<(Vec<Value>,usize,usize,bool,BTreeSet<String>),Box<dyn std::error::Error+Send+Sync>>{
+fn lookup(path:&std::path::Path,i:&Inventory,products:&BTreeSet<Product>)->Result<(Vec<Value>,usize,usize,usize,bool,BTreeSet<String>,BTreeSet<(String,String)>),Box<dyn std::error::Error+Send+Sync>>{
     let mut c=Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     c.busy_timeout(std::time::Duration::from_secs(3))?;
     let tx=c.transaction()?;
-    let years:usize=tx.query_row("SELECT COUNT(DISTINCT substr(source,6)) FROM risk_meta WHERE source LIKE 'app2:2%' OR source LIKE 'app3:2%'",[],|r|r.get(0))?;
-    let affected_years:usize=tx.query_row("SELECT COUNT(*) FROM risk_meta WHERE source LIKE 'app3:2%'",[],|r|r.get(0))?;
-    let ready:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM risk_meta WHERE source LIKE 'app:%' OR source LIKE 'app2:%' OR source LIKE 'app3:%')",[],|r|r.get(0))?;
+    let years:usize=tx.query_row("SELECT COUNT(DISTINCT substr(source,6)) FROM risk_meta WHERE source LIKE 'app2:2%' OR source LIKE 'app3:2%' OR source LIKE 'app4:2%'",[],|r|r.get(0))?;
+    let affected_years:usize=tx.query_row("SELECT COUNT(DISTINCT substr(source,6)) FROM risk_meta WHERE source LIKE 'app3:2%' OR source LIKE 'app4:2%'",[],|r|r.get(0))?;
+    let scope_years:usize=tx.query_row("SELECT COUNT(*) FROM risk_meta WHERE source LIKE 'app4:2%'",[],|r|r.get(0))?;
+    let ready:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM risk_meta WHERE source LIKE 'app:%' OR source LIKE 'app2:%' OR source LIKE 'app3:%' OR source LIKE 'app4:%')",[],|r|r.get(0))?;
     let mut q=tx.prepare("SELECT m.cve,m.criteria,n.score FROM nvd_app_match m JOIN nvd n ON n.cve=m.cve WHERE m.vendor=?1 AND m.product=?2 AND n.status!='Rejected'")?;
-    let mut out=BTreeMap::new();let mut cna=BTreeMap::<_,Value>::new();let mut cna_unaffected=BTreeSet::new();let mut mapped=BTreeSet::new();
+    let mut out=BTreeMap::new();let mut cna=BTreeMap::<_,Value>::new();let mut cna_unaffected=BTreeSet::new();let mut mapped=BTreeSet::new();let mut catalog=BTreeSet::new();
     // Read each CPE product once even when many RPM subpackages share it.
     let mut grouped:BTreeMap<(&str,&str),Vec<&Product>>=BTreeMap::new();
     for p in products{grouped.entry((&p.vendor,&p.product)).or_default().push(p);}
     for ((vendor,product),ps) in grouped{
-        let mut rows=q.query(params![vendor,product])?;
+        let mut rows=q.query(params![vendor,product])?;let mut has_catalog=false;
         while let Some(r)=rows.next()?{
             let id:String=r.get(0)?;let criteria:Value=serde_json::from_str(&r.get::<_,String>(1)?)?;
             let score:Option<f64>=r.get(2)?;
             if criteria["kind"]=="cna_affected"{
                 if i.platform!=Platform::Macos{continue}
+                has_catalog=true;
                 for p in &ps{
                     mapped.insert(p.name.clone());
                     // Prefer a separately observed exact build only for
@@ -315,6 +336,7 @@ fn lookup(path:&std::path::Path,i:&Inventory,products:&BTreeSet<Product>)->Resul
                 }
                 continue
             }
+            has_catalog=true;
             for p in &ps{mapped.insert(p.name.clone());}
             if !prerequisites(&criteria,i){continue}
             for p in &ps{
@@ -325,19 +347,50 @@ fn lookup(path:&std::path::Path,i:&Inventory,products:&BTreeSet<Product>)->Resul
                     "evidence":"nvd_applicability_review","cpe":criteria["criteria"],"upstream_version":version}));
             }
         }
+        if has_catalog&&i.platform==Platform::Macos{catalog.insert((vendor.to_owned(),product.to_owned()));}
     }
     for (key,finding) in cna{if !cna_unaffected.contains(&key){out.insert(key,finding);}}
-    Ok((out.into_values().collect(),years,affected_years,ready,mapped))
+    Ok((out.into_values().collect(),years,affected_years,scope_years,ready,mapped,catalog))
 }
 pub(super) fn is_review(v:&Value)->bool{matches!(v["evidence"].as_str(),Some("nvd_applicability_review"|"nvd_cna_affected_review"|"kaspersky_advisory_review"))}
 pub(super) fn merge(path:&std::path::Path,i:&Inventory,mut base:Value)->Value{
     let (products,names)=products(i);let total=names.len();
-    let (supplemental,years,affected_years,state,mapped)=match lookup(path,i,&products){
-        Ok((rows,years,affected_years,ready,mapped))=>(rows,years,affected_years,if ready{"partial"}else{"index_pending"},mapped),
-        Err(_)=>(vec![],0,0,"feed_unavailable",BTreeSet::new()),
+    let (supplemental,years,affected_years,scope_years,state,mapped,catalog)=match lookup(path,i,&products){
+        Ok((rows,years,affected_years,scope_years,ready,mapped,catalog))=>(rows,years,affected_years,scope_years,if ready{"partial"}else{"index_pending"},mapped,catalog),
+        Err(_)=>(vec![],0,0,0,"feed_unavailable",BTreeSet::new(),BTreeSet::new()),
     };
     let unmapped=names.difference(&mapped).take(100).cloned().collect::<Vec<_>>();
-    base["supplemental"]=json!({"status":state,"nvd_years":years,"affected_years":affected_years,"cna_matches":supplemental.iter().filter(|v|v["evidence"]=="nvd_cna_affected_review").count(),"inventory_records":total,"mapped_records":mapped.len(),"unmapped_records":total.saturating_sub(mapped.len()),"unmapped_examples":unmapped,"nvd_matches":supplemental.len(),"coverage":"exact_catalog_identities_numeric_cpe_macos_prerequisites_and_cna_affected"});
+    base["supplemental"]=json!({"status":state,"nvd_years":years,"affected_years":affected_years,"scope_years":scope_years,"cna_matches":supplemental.iter().filter(|v|v["evidence"]=="nvd_cna_affected_review").count(),"inventory_records":total,"mapped_records":mapped.len(),"unmapped_records":total.saturating_sub(mapped.len()),"unmapped_examples":unmapped,"nvd_matches":supplemental.len(),"coverage":"exact_catalog_identities_numeric_cpe_macos_prerequisites_and_cna_affected"});
+    if i.platform==Platform::Macos{
+        use isec_update_center::inventory::macos_apps::{Origin,Scope,Signature};
+        // Built-in system applications share the OS servicing lifecycle.
+        // Do not call them separately NVD-unmapped third-party apps, nor
+        // claim every component is covered by Apple. Preserve any exact
+        // supplemental findings that were actually found for them.
+        let (mut system_components,mut standalone,mut recognized)=(0usize,0usize,0usize);
+        let mut coverage=Vec::new();
+        for a in &i.mac_apps{
+            if a.scope==Scope::System&&a.origin==Origin::System&&a.signature==Signature::SignedMetadata
+                &&a.signer.as_deref()==Some("macOS Software Signing"){
+                system_components+=1;continue
+            }
+            standalone+=1;
+            let keys=mac_candidates(a);
+            let coverage_state=if a.signature!=Signature::SignedMetadata{"signature_unavailable"}
+            else if keys.is_empty(){"identity_unavailable"}
+            else if a.observed_version().and_then(numeric).is_none(){"version_unsupported"}
+            else if state!="partial"{"index_unavailable"}
+            else if keys.iter().any(|k|catalog.contains(k)){recognized+=1;"catalog_match"}
+            else{"no_catalog_match"};
+            if coverage.len()<100{
+                coverage.push(json!({"name":a.name,"version":a.observed_version(),"bundle_id":a.bundle_id,"state":coverage_state}));
+            }
+        }
+        base["supplemental"]["system_components"]=json!(system_components);
+        base["supplemental"]["standalone_apps"]=json!(standalone);
+        base["supplemental"]["standalone_mapped"]=json!(recognized);
+        base["supplemental"]["app_coverage"]=json!(coverage);
+    }
     if supplemental.is_empty(){
         // If a valid inventory has been evaluated against at least some NVD
         // data, expose partial coverage even when Apple/DNF has no snapshot.
@@ -371,6 +424,13 @@ pub(super) fn merge(path:&std::path::Path,i:&Inventory,mut base:Value)->Value{
         assert!(applicable(&m,"120.0.9",Platform::Macos));assert!(!applicable(&m,"121.0.2",Platform::Macos));
         assert!(!applicable(&m,"120.0.9",Platform::Linux));assert!(!applicable(&m,"119.9",Platform::Macos));
         assert!(!applicable(&m,"120.0-beta",Platform::Macos));
+    }
+    #[test]fn macos_presence_only_prerequisite(){
+        let mut m=json!({"vulnerable":false,"criteria":"cpe:2.3:o:apple:macos:-:*:*:*:*:*:*:*"});
+        assert!(known_prerequisite(&m));assert!(applicable(&m,"27.2.1",Platform::Macos));
+        assert!(!applicable(&m,"27.2.1",Platform::Linux));
+        m["versionEndExcluding"]=json!("28");assert!(!known_prerequisite(&m));
+        m.as_object_mut().unwrap().remove("versionEndExcluding");m["vulnerable"]=json!(true);assert!(parsed(&m).is_none());
     }
     #[test]fn reject_complex_and_unbounded(){
         let m=json!({"vulnerable":true,"criteria":"cpe:2.3:a:google:chrome:*:*:*:*:*:*:*:*"});

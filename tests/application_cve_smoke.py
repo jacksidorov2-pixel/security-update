@@ -48,6 +48,20 @@ with tempfile.TemporaryDirectory() as work:
         if entry['cve']['id']=='CVE-2025-13008':
             cna=affected_record(13008)['cve']
             entry['cve'].update(sourceIdentifier=cna['sourceIdentifier'],affected=cna['affected'])
+    # Regression using public CVE identities/criteria and the pilot's exact
+    # product metadata; no personal device data or external requests.
+    # NVD CVE-2025-1398 uses a version-independent macOS "-" prerequisite.
+    mm=record(1398,'mattermost','mattermost_desktop',end='5.11.0',operator='AND')
+    mm['cve']['configurations'][0]['nodes'].append({'operator':'OR','cpeMatch':[{'vulnerable':False,'criteria':'cpe:2.3:o:apple:macos:-:*:*:*:*:*:*:*'}]})
+    records.append(mm)
+    # A server-only CPE must not cross into the desktop client.
+    records.append(record(15001,'mattermost','mattermost',end='7'))
+    records.append(record(15002,'mozilla','firefox',target='macos',end='161'))
+    # The published CNA record contains exact affected older Mac builds,
+    # an explicitly unknown build, and a default of unaffected.
+    kes_record=affected_record(64984,vendor='Kaspersky',product='Kaspersky Endpoint Security',
+        versions=[dict(version='12.0.0.325',status='affected'),dict(version='12.1.0.553',status='affected'),dict(version='12.2.0.694',status='unknown')])
+    records.append(kes_record)
     def import_records(records,label='2025',bad_hash=False):
         raw=json.dumps({'vulnerabilities':records}).encode()
         gz=root/'nvd.gz';gz.write_bytes(gzip.compress(raw))
@@ -58,7 +72,7 @@ with tempfile.TemporaryDirectory() as work:
     import_records([record(14001,'google','chrome','macos')],bad_hash=True)
     with sqlite3.connect(str(root/'test.db.risk.sqlite')) as c:
         assert c.execute("SELECT COUNT(*) FROM nvd WHERE cve='CVE-2025-14001'").fetchone()[0]==0
-        assert c.execute("SELECT COUNT(*) FROM risk_meta WHERE source='app3:2025'").fetchone()[0]==1
+        assert c.execute("SELECT COUNT(*) FROM risk_meta WHERE source='app4:2025'").fetchone()[0]==1
     p=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL)
     def call(path,token=admin,body=None):
         req=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
@@ -131,6 +145,35 @@ with tempfile.TemporaryDirectory() as work:
         import_records([rejected],label='modified')
         refreshed=call(mac+'/view/vulnerabilities')['assessment']
         assert 'CVE-2025-13014' not in {x['cve'] for x in refreshed['items']}
+        # Test the actual pilot shapes, including a system bundle without an
+        # identifier, current standalone versions, and the unsigned helper.
+        system=app('Calculator','com.apple.calculator','12.0','225','macOS Software Signing')
+        system.update(scope='system',origin='system',team_id=None)
+        system2=app('Image Capture',None,'8.0','1106','macOS Software Signing')
+        system2.update(scope='system',origin='system',team_id=None)
+        ff=app('Firefox','org.mozilla.firefox','161.0','16126.11.18','Developer ID Application: Mozilla Corporation (43AQ936H96)')
+        actual_kes=app('Kaspersky Anti-Virus For Mac','com.kaspersky.kav','12.2.1.191','12.2.1.191','Developer ID Application: Kaspersky Lab Switzerland GmbH (2Y8XE5CQ94)')
+        actual_mm=app('Mattermost','Mattermost.Desktop','6.4.0','438145774761','Developer ID Application: Mattermost, Inc. (UQ8HT4Q2XM)')
+        helper=app('uninstall','com.installbuilder.appinstaller.uninstall','3.0','3.0',None)
+        helper.update(signature='unavailable',team_id=None)
+        def real_mac(host,apps):
+            return device(dict(protocol=1,agent_version='0.8.13',platform='macos',hostname=host,os_version='27.2.1',arch='aarch64',
+                packages=[pkg('apple','macOS','27.2.1@26B131'),pkg('apple','Safari','27.2')]+[pkg('app_bundle',a['name'],a['short_version']) for a in apps],
+                mac_apps=apps,available=[],sources=sources('apple','apple_updates','apple_native','app_bundle'),reboot_required=None))
+        pilot,pa,pt=real_mac('MAC-PILOT-FIXTURE',[system,system2,ff,actual_kes,actual_mm,helper])
+        assessed=call(pilot+'/view/vulnerabilities')['assessment']
+        assert not assessed['items'],assessed
+        coverage=assessed['supplemental']
+        assert coverage['system_components']==2 and coverage['standalone_apps']==4 and coverage['standalone_mapped']==3,coverage
+        assert {a['name']:a['state'] for a in coverage['app_coverage']}=={'Firefox':'catalog_match','Kaspersky Anti-Virus For Mac':'catalog_match','Mattermost':'catalog_match','uninstall':'signature_unavailable'},coverage
+        old_kes=dict(actual_kes,short_version='12.0.0.325',build_version='12.0.0.325')
+        old_mm=dict(actual_mm,short_version='5.10.0',build_version='5.10.0')
+        old,oa,ot=real_mac('MAC-OLD-FIXTURE',[old_kes,old_mm])
+        old_assessment=call(old+'/view/vulnerabilities')['assessment']
+        assert {a['cve'] for a in old_assessment['items']}=={'CVE-2025-1398','CVE-2025-64984'},old_assessment
+        assert all(a['state']=='reported_needs_review' for a in old_assessment['items'])
+        assert call(oa+'/patches/pending',ot) is None
+        print('PASS: observed Mac bundle IDs, system component coverage, current versions excluded, older public CVE matches, no desktop/server conflation')
         print('PASS: Mac OS/Safari, CPE + CNA affected exact build, numeric range, explicit unknown, platform/source exclusions, rejection, >2000 CVEs, digest rollback, retained fleet assessment and no approval')
     finally:
         p.terminate();p.wait(timeout=10)
