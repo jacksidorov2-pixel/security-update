@@ -4,17 +4,24 @@ use axum::extract::Query;
 use isec_update_center::patch::{self,Plan,Update,PatchSource};
 use std::{cmp::Ordering,time::SystemTime};
 #[derive(Clone,PartialEq,Eq)]struct FileStamp{modified:SystemTime,size:u64}
-#[derive(Clone,PartialEq,Eq)]pub(super) struct FeedStamp{canonical:Option<FileStamp>,debian:Option<FileStamp>,rhel:Option<FileStamp>,rpm:Option<FileStamp>,apple:Option<FileStamp>,nvd_app:Option<i64>}
+#[derive(Clone,Default,PartialEq,Eq)]pub(super) struct FeedStamp{canonical:Option<FileStamp>,debian:Option<FileStamp>,rhel:Option<FileStamp>,rpm:Option<FileStamp>,apple:Option<FileStamp>,nvd_app:Option<i64>}
 fn file_stamp(path:&std::path::Path)->Option<FileStamp>{let m=std::fs::metadata(path).ok()?;Some(FileStamp{modified:m.modified().ok()?,size:m.len()})}
 pub(super) fn stamp(s:&App)->Option<FeedStamp>{let canonical=file_stamp(&s.vulnerability_cache);let debian=file_stamp(&s.debian_cache);let rhel=file_stamp(&s.rhel_cache);let rpm=file_stamp(&s.rpm_cache);let apple=file_stamp(&s.apple_cache);let nvd_app=risk::app_generation(&s.risk.path);if nvd_app.is_none()&&apple.is_none()&&canonical.is_none()&&debian.is_none()&&rhel.is_none()&&rpm.is_none(){None}else{Some(FeedStamp{canonical,debian,rhel,rpm,apple,nvd_app})}}
+// A change to NVD must not invalidate Ubuntu/Debian vendor assessments or
+// their policy evidence. Only each platform's actual inputs are relevant.
+fn scoped(feed:&Option<FeedStamp>,vendor:&str)->Option<FeedStamp>{
+    let Some(f)=feed else{return None};let mut k=FeedStamp::default();
+    match vendor{"apple"=>{k.apple=f.apple.clone();k.nvd_app=f.nvd_app},"fedora"=>{k.rpm=f.rpm.clone();k.nvd_app=f.nvd_app},"canonical"=>k.canonical=f.canonical.clone(),"debian"=>k.debian=f.debian.clone(),"rhel"=>{k.rhel=f.rhel.clone();k.rpm=f.rpm.clone()},"rocky"|"almalinux"=>k.rpm=f.rpm.clone(),_=>return feed.clone()}
+    (k!=FeedStamp::default()).then_some(k)
+}
 #[derive(Clone)]struct DeviceMeta{id:String,label:String,revision:i64,inventory_at:Option<i64>}
 fn active_devices(c:&Connection)->Result<Vec<DeviceMeta>,ApiError>{
     let mut q=c.prepare("SELECT id,label,inventory_revision,inventory_at FROM devices WHERE revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved' ORDER BY label,id")?;
     let rows=q.query_map([],|r|Ok(DeviceMeta{id:r.get(0)?,label:r.get(1)?,revision:r.get(2)?,inventory_at:r.get(3)?}))?.collect::<Result<Vec<_>,_>>()?;Ok(rows)
 }
 #[derive(Clone)]struct CatalogItem{source:String,name:String,target:String,installed:Option<String>,candidate:Option<Update>}
-struct Entry{revision:i64,status:String,vendor:String,os:String,os_group:String,updates:Vec<CatalogItem>,counts:Value,findings:BTreeMap<String,Vec<Value>>,fixes:BTreeMap<String,Vec<Update>>}
-#[derive(Clone,Default)]struct Snapshot{feed:Option<FeedStamp>,built_at:Option<i64>,entries:BTreeMap<String,Arc<Entry>>}
+struct Entry{revision:i64,feed:Option<FeedStamp>,calculated_at:i64,assessment:Value,status:String,vendor:String,os:String,os_group:String,updates:Vec<CatalogItem>,counts:Value,findings:BTreeMap<String,Vec<Value>>,fixes:BTreeMap<String,Vec<Update>>}
+#[derive(Clone,Default)]struct Snapshot{built_at:Option<i64>,entries:BTreeMap<String,Arc<Entry>>}
 #[derive(Default)]pub(super) struct RegistryState{cache:Mutex<Snapshot>,pub(super) wake:tokio::sync::Notify}
 pub(super) type Registry=Arc<RegistryState>;
 pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
@@ -24,9 +31,17 @@ pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
 }
 fn snapshot(s:&App)->Snapshot{s.registry.cache.lock().map(|c|c.clone()).unwrap_or_default()}
 fn matching<'a>(snap:&'a Snapshot,meta:&DeviceMeta,feed:&Option<FeedStamp>)->Option<&'a Entry>{
-    if &snap.feed!=feed{return None}snap.entries.get(&meta.id).filter(|e|e.revision==meta.revision).map(Arc::as_ref)
+    display_entry(snap,meta).filter(|e|e.feed==scoped(feed,&e.vendor))
 }
-fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>)->Entry{
+fn display_entry<'a>(snap:&'a Snapshot,meta:&DeviceMeta)->Option<&'a Entry>{
+    snap.entries.get(&meta.id).filter(|e|e.revision==meta.revision).map(Arc::as_ref)
+}
+pub(super) fn cached_assessment(s:&App,id:&str,revision:i64)->Option<Value>{
+    let entry=s.registry.cache.lock().ok()?.entries.get(id)?.clone();
+    if entry.revision!=revision||entry.feed!=scoped(&stamp(s),&entry.vendor)||now().saturating_sub(entry.calculated_at)>=300||entry.status=="feed_unavailable"{return None}
+    Some(entry.assessment.clone())
+}
+fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>,feed:&Option<FeedStamp>)->Entry{
     let assessment=vendor_assessment(s,inv.as_ref(),true);
     let vendor=assessment["vendor"].as_str().unwrap_or("").to_owned();
     let status=assessment["status"].as_str().unwrap_or("feed_unavailable").to_owned();
@@ -93,36 +108,38 @@ fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>)->Entry{
         }}
     }}
     let counts=json!({"status":status,"total":assessment["cve_count"],"critical":assessment["critical"],"high":assessment["high"],"fetched_at":assessment["fetched_at"],"review_cves":assessment["review_cves"],"investigating_cves":assessment["investigating_cves"],"review_total":assessment["review_total"]});
-    Entry{revision:meta.revision,status,vendor,os,os_group,updates,counts,findings,fixes}
+    Entry{revision:meta.revision,feed:scoped(feed,&vendor),calculated_at:now(),assessment,status,vendor,os,os_group,updates,counts,findings,fixes}
 }
 fn rebuild(s:&App)->Result<(),ApiError>{
-    let feed=stamp(s);let old=snapshot(s);let devices={let c=db(s)?;active_devices(&c)?};let mut entries=BTreeMap::new();
+    let feed=stamp(s);let old=snapshot(s);let devices={let c=db(s)?;active_devices(&c)?};
+    let active=devices.iter().map(|m|m.id.clone()).collect::<BTreeSet<_>>();
     for meta in devices{
-        if old.feed==feed{if let Some(e)=old.entries.get(&meta.id){if e.revision==meta.revision&&e.status!="feed_unavailable"{
-            // Recompute periodically to transition feed freshness accurately.
-            if old.built_at.is_some_and(|t|now().saturating_sub(t)<300){entries.insert(meta.id,e.clone());continue}
-        }}}
+        if matching(&old,&meta,&feed).is_some_and(|e|now().saturating_sub(e.calculated_at)<if e.status=="feed_unavailable"{30}else{300}){continue}
         let raw:Option<(Option<String>,i64)>={let c=db(s)?;c.query_row("SELECT inventory_json,inventory_revision FROM devices WHERE id=?1 AND revoked=0",[&meta.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?};
         let Some((raw,revision))=raw else{continue};if revision!=meta.revision{continue}
-        let inv=raw.and_then(|v|serde_json::from_str::<Inventory>(&v).ok());let entry=Arc::new(calculate(s,&meta,inv));entries.insert(meta.id,entry);
+        let inv=raw.and_then(|v|serde_json::from_str::<Inventory>(&v).ok());let entry=Arc::new(calculate(s,&meta,inv,&feed));
+        // Publish each completed device, never discard an entire fleet pass
+        // merely because another feed arrived. A stale input stamp is visible
+        // to readers but strict matching still gates all actions.
+        if let Ok(mut cache)=s.registry.cache.lock(){cache.entries.insert(meta.id,entry);cache.built_at=Some(now());}
     }
-    if stamp(s)==feed{if let Ok(mut c)=s.registry.cache.lock(){let built_at=if old.feed==feed{old.built_at.filter(|t|now().saturating_sub(*t)<300).or(Some(now()))}else{Some(now())};*c=Snapshot{feed,built_at,entries};}}
+    if let Ok(mut cache)=s.registry.cache.lock(){cache.entries.retain(|id,_|active.contains(id));}
     Ok(())
 }
 pub(super) async fn maintain(s:App){loop{
     let copy=s.clone();let result=tokio::task::spawn_blocking(move||rebuild(&copy)).await;if !matches!(result,Ok(Ok(()))){eprintln!("fleet CVE index rebuild failed")}
-    tokio::select!{_=tokio::time::sleep(std::time::Duration::from_secs(15))=>{},_=s.registry.wake.notified()=>{}}
+    tokio::select!{_=tokio::time::sleep(std::time::Duration::from_secs(3))=>{},_=s.registry.wake.notified()=>{}}
 }}
 fn assessed(e:&Entry)->bool{matches!(e.status.as_str(),"ok"|"stale"|"partial")}
 fn meta_from_row(r:&Value)->Option<DeviceMeta>{Some(DeviceMeta{id:r["id"].as_str()?.to_owned(),label:r["label"].as_str()?.to_owned(),revision:r["inventory_revision"].as_i64()?,inventory_at:r["inventory_at"].as_i64()})}
 pub(super) fn decorate(s:&App,rows:&mut[Value])->Value{
-    let snap=snapshot(s);let feed=stamp(s);let mut unique=BTreeSet::new();let(mut evaluated,mut affected,mut total)=(0,0,0);
+    let snap=snapshot(s);let feed=stamp(s);let mut unique=BTreeSet::new();let(mut evaluated,mut affected,mut total,mut refreshing)=(0,0,0,0);
     for r in rows{if r["revoked"]==true||r["approval"]!="approved"{r["cve"]=json!({"status":"not_applicable"});continue}total+=1;
         let Some(meta)=meta_from_row(r)else{continue};
-        if let Some(e)=matching(&snap,&meta,&feed){r["cve"]=e.counts.clone();if assessed(e){evaluated+=1;if !e.findings.is_empty(){affected+=1}unique.extend(e.findings.keys().cloned());}}
+        if let Some(e)=display_entry(&snap,&meta){r["cve"]=e.counts.clone();if matching(&snap,&meta,&feed).is_none(){r["cve"]["refreshing"]=json!(true);refreshing+=1;}if assessed(e){evaluated+=1;if !e.findings.is_empty(){affected+=1}unique.extend(e.findings.keys().cloned());}}
         else{r["cve"]=json!({"status":if meta.inventory_at.is_none(){"no_inventory"}else{"indexing"}})}
     }
-    json!({"devices":total,"evaluated":evaluated,"affected":affected,"unique_cves":unique.len(),"indexed_at":snap.built_at})
+    json!({"devices":total,"evaluated":evaluated,"affected":affected,"unique_cves":unique.len(),"refreshing":refreshing,"indexed_at":snap.built_at})
 }
 #[derive(Default)]struct Summary{priority:String,devices:usize,fixable:usize,updates:usize,review_devices:usize}
 fn rank(s:&str)->usize{match s{"critical"=>4,"high"=>3,"medium"=>2,"low"=>1,_=>0}}
@@ -137,10 +154,10 @@ pub(super) async fn list(State(s):State<App>,h:HeaderMap,Query(f):Query<Filter>)
 }
 fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
     let (snap,feed,devices)=current(s)?;let mut map=BTreeMap::<String,Summary>::new();let(mut evaluated,mut affected,mut indexing,mut stale)=(0,0,0,0);
-    for m in &devices{let Some(e)=matching(&snap,m,&feed)else{if m.inventory_at.is_some(){indexing+=1}continue};if !assessed(e){continue}evaluated+=1;if e.status=="stale"{stale+=1}if !e.findings.is_empty(){affected+=1}
+    for m in &devices{let Some(e)=display_entry(&snap,m)else{if m.inventory_at.is_some(){indexing+=1}continue};let current=matching(&snap,m,&feed).is_some();if !current{indexing+=1}if !assessed(e){continue}evaluated+=1;if e.status=="stale"||!current{stale+=1}if !e.findings.is_empty(){affected+=1}
         for (cve,items) in &e.findings{let x=map.entry(cve.clone()).or_default();let p=strongest(items);if rank(&p)>=rank(&x.priority){x.priority=p}x.devices+=1;
             if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"kaspersky_advisory_review"))){x.review_devices+=1;}
-            if let Some(v)=e.fixes.get(cve).filter(|v|!v.is_empty()){x.fixable+=1;x.updates+=v.len();}
+            if let Some(v)=e.fixes.get(cve).filter(|v|current&&!v.is_empty()){x.fixable+=1;x.updates+=v.len();}
         }
     }
     let all=map.len();let q=f.q.to_ascii_lowercase();
@@ -163,7 +180,7 @@ fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
 
 pub(super) async fn detail(State(s):State<App>,h:HeaderMap,Path(cve):Path<String>)->Api{
     admin(&s,&h)?;let(snap,feed,devices)=current(&s)?;let mut rows=Vec::new();let mut fixable=0;let mut review_devices=0;let mut priority=String::new();
-    for m in &devices{let Some(e)=matching(&snap,m,&feed)else{continue};let Some(items)=e.findings.get(&cve)else{continue};if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"kaspersky_advisory_review"))){review_devices+=1;}let p=strongest(items);if rank(&p)>=rank(&priority){priority=p}let fixes=e.fixes.get(&cve).cloned().unwrap_or_default();if !fixes.is_empty(){fixable+=1}rows.push(json!({"device_id":m.id,"label":m.label,"os":e.os,"status":e.status,"findings":items,"updates":fixes,"inventory_at":m.inventory_at}));}
+    for m in &devices{let Some(e)=display_entry(&snap,m)else{continue};let current=matching(&snap,m,&feed).is_some();let Some(items)=e.findings.get(&cve)else{continue};if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"kaspersky_advisory_review"))){review_devices+=1;}let p=strongest(items);if rank(&p)>=rank(&priority){priority=p}let fixes=if current{e.fixes.get(&cve).cloned().unwrap_or_default()}else{vec![]};if !fixes.is_empty(){fixable+=1}rows.push(json!({"device_id":m.id,"label":m.label,"os":e.os,"status":if current{e.status.as_str()}else{"stale"},"refreshing":!current,"findings":items,"updates":fixes,"inventory_at":m.inventory_at}));}
     if rows.is_empty(){return Err(missing())}
     let path=s.risk.path.clone();let id=cve.clone();let vendor=priority.clone();
     let r=tokio::task::spawn_blocking(move||{let infos=risk::lookup(&path,&BTreeSet::from([id.clone()]));risk::describe(infos.get(&id),&vendor)}).await.map_err(|_|bad("risk enrichment unavailable"))?;
@@ -183,7 +200,7 @@ fn bulk_cves(s:&App,cve:Option<&str>)->Result<Value,ApiError>{
         }}
         for key in conflicts{updates.remove(&key);}
         if updates.is_empty(){rows.push(json!({"device_id":m.id,"label":m.label,"result":{"status":"skipped","reason":"no proven available fixed version for this inventory and current feed"}}));continue}
-        if stamp(s)!=feed{rows.push(json!({"device_id":m.id,"label":m.label,"result":{"status":"skipped","reason":"vulnerability feed changed; refresh registry"}}));continue}
+        if e.feed!=scoped(&stamp(s),&e.vendor){rows.push(json!({"device_id":m.id,"label":m.label,"result":{"status":"skipped","reason":"vulnerability feed changed; refresh registry"}}));continue}
         rows.push(outcome(s,m,Some(Plan{updates:updates.into_values().collect()}),Some(m.revision)));
     }
     if rows.is_empty(){return Err(conflict("no current affected devices; wait for index refresh"))}let mut result=bulk_summary(rows);result["unassessed"]=json!(unassessed);Ok(result)

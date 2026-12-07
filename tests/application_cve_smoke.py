@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Offline real API: supplementary CVEs, platform scope, full device list and no patch authorization."""
-import gzip,hashlib,json,os,socket,subprocess,tempfile,time,urllib.request
+import gzip,hashlib,json,os,socket,sqlite3,subprocess,tempfile,time,urllib.request,urllib.error
 from pathlib import Path
 admin='a'*64
 with socket.socket() as sock:
@@ -9,15 +9,31 @@ base=f'http://127.0.0.1:{port}';ap='/api/v1/admin'
 with tempfile.TemporaryDirectory() as work:
     root=Path(work)
     env=dict(os.environ,ISEC_ADMIN_TOKEN=admin,ISEC_VULN_SYNC='0',ISEC_RISK_SYNC='0',ISEC_LISTEN=f'127.0.0.1:{port}',ISEC_DB=str(root/'test.db'))
-    def record(n,vendor,product,target='*',end='121',operator='OR',status='Analyzed'):
-        m={'vulnerable':True,'criteria':f'cpe:2.3:a:{vendor}:{product}:*:*:*:*:*:{target}:*:*','versionEndExcluding':end}
+    def record(n,vendor,product,target='*',end='121',operator='OR',status='Analyzed',part='a',version='*',qualifier='*'):
+        m={'vulnerable':True,'criteria':f'cpe:2.3:{part}:{vendor}:{product}:{version}:{qualifier}:*:*:*:{target}:*:*'}
+        if end:m['versionEndExcluding']=end
         return {'cve':{'id':f'CVE-2025-{n}','lastModified':'2025-11-18T00:00:00.000','vulnStatus':status,'configurations':[{'operator':operator,'nodes':[{'operator':'OR','cpeMatch':[m]}]}]}}
     records=[record(n,'google','chrome','macos') for n in range(10000,12005)]
     records.extend([record(13001,'mozilla','firefox','linux'),record(13002,'google','chrome','linux'),record(13003,'google','chrome','macos','120'),record(13004,'google','chrome','macos',operator='AND'),record(13005,'google','chrome','macos',status='Rejected')])
-    raw=json.dumps({'vulnerabilities':records}).encode()
-    gz=root/'nvd.gz';gz.write_bytes(gzip.compress(raw))
-    meta=root/'nvd.meta';meta.write_text(f'lastModifiedDate:2025-11-18T00:00:00-04:00\nsize:{len(raw)}\ngzSize:{gz.stat().st_size}\nsha256:{hashlib.sha256(raw).hexdigest()}\n')
-    subprocess.run(['target/debug/isec-server','import-risk','nvd','2025',str(gz),str(meta)],env=env,check=True,timeout=60)
+    # Real NVD CPE shapes: macOS OS product, Safari, exact signed bundle
+    # identity including a split build, and application + macOS prerequisite.
+    records.extend([record(13006,'apple','macos',end='14.7.3',part='o'),record(13007,'apple','safari',end='18.3',qualifier='-'),record(13008,'examplevendor','endpoint_security_for_mac',end=None,version='12.2.0.694'),record(13009,'examplevendor','endpoint_security_for_mac',end=None,version='12.2.0.695')])
+    def conditional(n,os_end,os_vendor='apple',os_product='mac_os_x'):
+        v=record(n,'google','chrome',operator='AND')
+        v['cve']['configurations'][0]['nodes'].append({'operator':'OR','cpeMatch':[{'vulnerable':False,'criteria':f'cpe:2.3:o:{os_vendor}:{os_product}:*:*:*:*:*:*:*:*','versionEndExcluding':os_end}]})
+        return v
+    records += [conditional(13010,'15'),conditional(13011,'14'),conditional(13012,'15','microsoft','windows_11')]
+    def import_records(records,label='2025',bad_hash=False):
+        raw=json.dumps({'vulnerabilities':records}).encode()
+        gz=root/'nvd.gz';gz.write_bytes(gzip.compress(raw))
+        meta=root/'nvd.meta';meta.write_text(f'lastModifiedDate:2025-11-18T00:00:00-04:00\nsize:{len(raw)}\ngzSize:{gz.stat().st_size}\nsha256:{"0"*64 if bad_hash else hashlib.sha256(raw).hexdigest()}\n')
+        proc=subprocess.run(['target/debug/isec-server','import-risk','nvd',label,str(gz),str(meta)],env=env,timeout=60)
+        assert (proc.returncode==0)!=bad_hash
+    import_records(records)
+    import_records([record(14001,'google','chrome','macos')],bad_hash=True)
+    with sqlite3.connect(str(root/'test.db.risk.sqlite')) as c:
+        assert c.execute("SELECT COUNT(*) FROM nvd WHERE cve='CVE-2025-14001'").fetchone()[0]==0
+        assert c.execute("SELECT COUNT(*) FROM risk_meta WHERE source='app2:2025'").fetchone()[0]==1
     p=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL)
     def call(path,token=admin,body=None):
         req=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
@@ -38,25 +54,46 @@ with tempfile.TemporaryDirectory() as work:
             except OSError:time.sleep(.1)
         else:raise AssertionError('server not started')
         chrome=app('Google Chrome','com.google.Chrome','120.0.1','120.0.1','Google LLC')
-        kes=app('Kaspersky Endpoint Security','com.kaspersky.kes','12.2.0','694','Kaspersky')
-        mac,ma,mt=device(dict(protocol=1,agent_version='0.8.12',platform='macos',hostname='MAC-APP-CVE',os_version='14.7.2',arch='aarch64',packages=[pkg('apple','macOS','14.7.2@23H311'),pkg('app_bundle',chrome['name'],'120.0.1'),pkg('app_bundle',kes['name'],'12.2.0')],mac_apps=[chrome,kes],available=[],sources=sources('apple','apple_updates','apple_native','app_bundle'),reboot_required=None))
-        fed,fa,ft=device(dict(protocol=1,agent_version='0.8.12',platform='linux',hostname='FEDORA-APP-CVE',os_version='Fedora 44',arch='x86_64',distro_id='fedora',distro_version='44',packages=[pkg('rpm','firefox.x86_64','0:120.0.1-1.fc44',source_package='firefox'),pkg('rpm','kesl.x86_64','0:12.4.0-1225')],available=[],sources=sources('rpm','rpm_updates'),reboot_required=False))
+        kes=app('ExampleVendor Endpoint Security','com.examplevendor.endpoint','12.2.0','694','ExampleVendor')
+        mac,ma,mt=device(dict(protocol=1,agent_version='0.8.13',platform='macos',hostname='MAC-APP-CVE',os_version='14.7.2',arch='aarch64',packages=[pkg('apple','macOS','14.7.2@23H311'),pkg('apple','Safari','18.2'),pkg('app_bundle',chrome['name'],'120.0.1'),pkg('app_bundle',kes['name'],'12.2.0')],mac_apps=[chrome,kes],available=[],sources=sources('apple','apple_updates','apple_native','app_bundle'),reboot_required=None))
+        fed,fa,ft=device(dict(protocol=1,agent_version='0.8.13',platform='linux',hostname='FEDORA-APP-CVE',os_version='Fedora 44',arch='x86_64',distro_id='fedora',distro_version='44',packages=[pkg('rpm','firefox.x86_64','0:120.0.1-1.fc44',source_package='firefox'),pkg('rpm','kesl.x86_64','0:12.4.0-1225')],available=[],sources=sources('rpm','rpm_updates'),reboot_required=False))
         m=call(mac+'/view/vulnerabilities')['assessment'];f=call(fed+'/view/vulnerabilities')['assessment']
-        expected={f'CVE-2025-{n}' for n in range(10000,12005)}|{'CVE-2025-64984'}
+        expected={f'CVE-2025-{n}' for n in range(10000,12005)}|{f'CVE-2025-{n}' for n in (13006,13007,13008,13010)}
         assert {x['cve'] for x in m['items']}==expected,(len(m['items']),m['supplemental'])
-        assert {x['cve'] for x in f['items']}=={'CVE-2025-13001','CVE-2025-64984'},f
-        assert m['cve_count']==2006 and not m['truncated'] and m['supplemental']['nvd_matches']==2005
+        assert {x['cve'] for x in f['items']}=={'CVE-2025-13001'},f
+        assert m['cve_count']==2009 and not m['truncated'] and m['supplemental']['nvd_matches']==2009
         assert all(x['state']=='reported_needs_review' for x in m['items']+f['items'])
-        route=ap+'/vulnerabilities/CVE-2025-64984'
+        assert call(ap+'/risk-feeds')['nvd_years_indexed']==1
+        route=ap+'/vulnerabilities/CVE-2025-13008'
         for _ in range(100):
-            d=call(route)
-            if d['device_count']==2:break
+            try:d=call(route)
+            except urllib.error.HTTPError as e:
+                if e.code!=404:raise
+                time.sleep(.15);continue
+            if d['device_count']==1:break
             time.sleep(.15)
         else:raise AssertionError(d)
-        assert d['review_devices']==2 and d['fixable_devices']==0,d
+        assert d['review_devices']==1 and d['fixable_devices']==0,d
         assert call(route+'/approve',body={})['created']==0
         assert call(ma+'/patches/pending',mt) is None
         assert call(fa+'/patches/pending',ft) is None
-        print('PASS: Mac and Fedora supplemental index, Kaspersky review, >2000 CVEs, scope and no approval')
+        # Import while serving: already calculated rows must never disappear
+        # between feed commit and registry rebuild. All review rows stay non-actionable.
+        for _ in range(100):
+            fleet=call(ap+'/vulnerabilities')
+            if fleet['unique_cves']==2010 and fleet['affected']==2:break
+            time.sleep(.15)
+        else:raise AssertionError(fleet)
+        new=record(13013,'google','chrome','macos')
+        import_records([new],label='modified')
+        fleet=call(ap+'/vulnerabilities')
+        assert fleet['unique_cves']>=2010 and fleet['affected']==2,fleet
+        assert call(mac+'/view/vulnerabilities')['assessment']['cve_count']==2010
+        for _ in range(100):
+            refreshed=call(ap+'/vulnerabilities')
+            if refreshed['unique_cves']==2011:break
+            time.sleep(.15)
+        else:raise AssertionError(refreshed)
+        print('PASS: Mac OS/Safari, exact generic bundle build, AND platform scope, >2000 CVEs, digest rollback, retained fleet assessment and no approval')
     finally:
         p.terminate();p.wait(timeout=10)

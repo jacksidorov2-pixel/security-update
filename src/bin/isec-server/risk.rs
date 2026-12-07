@@ -4,7 +4,9 @@
 use super::*;
 use flate2::read::GzDecoder;
 use serde::Serialize;
-use std::{io::{Read,BufRead,BufReader,Write},path::{Path as FsPath,PathBuf},time::Duration};
+use serde::de::{DeserializeSeed,Visitor,MapAccess,SeqAccess,IgnoredAny,Error as DeError};
+use tokio::io::AsyncWriteExt;
+use std::{io::{Read,BufRead,BufReader},path::{Path as FsPath,PathBuf},time::Duration};
 const KEV_URL:&str="https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
 const KEV_MIRROR:&str="https://raw.githubusercontent.com/cisagov/kev-data/develop/known_exploited_vulnerabilities.json";
 const EPSS_URL:&str="https://epss.empiricalsecurity.com/epss_scores-current.csv.gz";
@@ -111,7 +113,34 @@ pub(super) fn import_epss(path:&FsPath,source:&FsPath)->R<usize>{
     if metas(&tx)?.get("epss").and_then(|m|m.source_date.as_ref()).is_some_and(|d|d>&date){return Err("older EPSS file rejected".into())}
     metadata(&tx,"epss",Some(&date),n,None)?;tx.commit()?;Ok(n)
 }
-#[derive(Deserialize)]struct NvdFeed{vulnerabilities:Vec<NvdItem>}
+// Deserialize the large yearly array one record at a time. The transaction
+// rolls back on malformed JSON, count, size or digest, preserving the old feed.
+struct NvdRecords<F>(F);
+impl<'de,F:FnMut(NvdItem)->R<()>> DeserializeSeed<'de> for NvdRecords<F>{
+    type Value=usize;
+    fn deserialize<D:serde::Deserializer<'de>>(self,d:D)->Result<usize,D::Error>{d.deserialize_seq(self)}
+}
+impl<'de,F:FnMut(NvdItem)->R<()>> Visitor<'de> for NvdRecords<F>{
+    type Value=usize;
+    fn expecting(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("NVD vulnerability records")}
+    fn visit_seq<A:SeqAccess<'de>>(mut self,mut a:A)->Result<usize,A::Error>{
+        let mut n=0;while let Some(v)=a.next_element()?{n+=1;if n>200_000{return Err(A::Error::custom("NVD feed count exceeds limit"))}(self.0)(v).map_err(A::Error::custom)?;}Ok(n)
+    }
+}
+struct NvdFeed<F>(F);
+impl<'de,F:FnMut(NvdItem)->R<()>> DeserializeSeed<'de> for NvdFeed<F>{
+    type Value=usize;
+    fn deserialize<D:serde::Deserializer<'de>>(self,d:D)->Result<usize,D::Error>{d.deserialize_map(self)}
+}
+impl<'de,F:FnMut(NvdItem)->R<()>> Visitor<'de> for NvdFeed<F>{
+    type Value=usize;
+    fn expecting(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("NVD feed object")}
+    fn visit_map<A:MapAccess<'de>>(mut self,mut a:A)->Result<usize,A::Error>{
+        let mut n=None;while let Some(k)=a.next_key::<String>()?{if k=="vulnerabilities"{
+            if n.is_some(){return Err(A::Error::custom("duplicate vulnerabilities array"))}n=Some(a.next_value_seed(NvdRecords(&mut self.0))?);
+        }else{a.next_value::<IgnoredAny>()?;}}n.filter(|n|*n>0).ok_or_else(||A::Error::custom("empty NVD feed"))
+    }
+}
 #[derive(Deserialize)]struct NvdItem{cve:NvdCve}
 #[derive(Deserialize)]#[serde(rename_all="camelCase")]
 struct NvdCve{id:String,last_modified:String,vuln_status:String,#[serde(default)]metrics:NvdMetrics,#[serde(default)]configurations:Vec<Value>}
@@ -149,29 +178,26 @@ pub(super) fn import_nvd(path:&FsPath,label:&str,gz:&FsPath,meta_path:&FsPath)->
     let year=nvd_label(label).ok_or("invalid NVD feed label")?;let meta=nvd_meta(meta_path)?;
     let file=bounded_file(gz,128*1024*1024)?;if file.metadata()?.len()!=meta.gz_size{return Err("NVD compressed length mismatch".into())}
     let mut reader=BufReader::with_capacity(128*1024,DigestReader{inner:GzDecoder::new(file),hash:Sha256::new(),n:0,max:meta.size});
-    // Keep applicability configurations for the local supplemental review index.
-    // Descriptions and references remain ignored.
-    let feed:NvdFeed=serde_json::from_reader(&mut reader)?;
-    let hash=reader.into_inner();if hash.n!=meta.size||release::hex(&hash.hash.finalize())!=meta.sha{return Err("NVD uncompressed size or SHA-256 mismatch".into())}
-    let n=feed.vulnerabilities.len();if n==0||n>200_000{return Err("invalid NVD feed count".into())}
     let mut seen=BTreeSet::new();let mut c=open(path)?;let tx=c.transaction()?;
-    {let mut q=tx.prepare("INSERT INTO nvd(cve,year,score,version,vector,source,metric_type,modified,status,seen_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(cve) DO UPDATE SET score=excluded.score,version=excluded.version,vector=excluded.vector,source=excluded.source,metric_type=excluded.metric_type,modified=excluded.modified,status=excluded.status,seen_at=excluded.seen_at WHERE excluded.modified>=nvd.modified")?;
-    for v in feed.vulnerabilities{
-        let v=v.cve;let y=cve_year(&v.id).ok_or("invalid NVD CVE")?.max(2002);
-        if year.is_some_and(|expected|expected!=y)||!seen.insert(v.id.clone())||!valid_text(&v.last_modified,100)||v.last_modified.get(..10).and_then(date_epoch).is_none()||!valid_text(&v.vuln_status,100){return Err("incorrect or duplicate NVD record".into())}
-        let metric=if v.vuln_status.eq_ignore_ascii_case("Rejected"){None}else{choose_metric(&v.metrics)};
-        let changed=q.execute(params![v.id,y,metric.map(|m|m.cvss_data.base_score),metric.map(|m|m.cvss_data.version.as_str()),metric.map(|m|m.cvss_data.vector_string.as_str()),metric.map(|m|m.source.as_str()),metric.map(|m|m.kind.as_str()),v.last_modified,v.vuln_status,now()])?;
-        if changed>0{app_cve::replace(&tx,&v.id,&v.vuln_status,&v.configurations)?;}
-    }}
+    let n={let mut q=tx.prepare("INSERT INTO nvd(cve,year,score,version,vector,source,metric_type,modified,status,seen_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(cve) DO UPDATE SET score=excluded.score,version=excluded.version,vector=excluded.vector,source=excluded.source,metric_type=excluded.metric_type,modified=excluded.modified,status=excluded.status,seen_at=excluded.seen_at WHERE excluded.modified>=nvd.modified")?;
+        let mut de=serde_json::Deserializer::from_reader(&mut reader);
+        let n=NvdFeed(|v:NvdItem|->R<()>{
+            let v=v.cve;let y=cve_year(&v.id).ok_or("invalid NVD CVE")?.max(2002);
+            if year.is_some_and(|expected|expected!=y)||!seen.insert(v.id.clone())||!valid_text(&v.last_modified,100)||v.last_modified.get(..10).and_then(date_epoch).is_none()||!valid_text(&v.vuln_status,100){return Err("incorrect or duplicate NVD record".into())}
+            let metric=if v.vuln_status.eq_ignore_ascii_case("Rejected"){None}else{choose_metric(&v.metrics)};
+            let changed=q.execute(params![v.id,y,metric.map(|m|m.cvss_data.base_score),metric.map(|m|m.cvss_data.version.as_str()),metric.map(|m|m.cvss_data.vector_string.as_str()),metric.map(|m|m.source.as_str()),metric.map(|m|m.kind.as_str()),v.last_modified,v.vuln_status,now()])?;
+            if changed>0{app_cve::replace(&tx,&v.id,&v.vuln_status,&v.configurations)?;}Ok(())
+        }).deserialize(&mut de)?;de.end()?;n};
+    let hash=reader.into_inner();if hash.n!=meta.size||release::hex(&hash.hash.finalize())!=meta.sha{return Err("NVD uncompressed size or SHA-256 mismatch".into())}
     metadata(&tx,&format!("nvd:{label}"),Some(&meta.date),n,Some(&meta.sha))?;
-    metadata(&tx,&format!("app:{label}"),Some(&meta.date),n,Some(&meta.sha))?;
+    metadata(&tx,&format!("{}{label}",app_cve::INDEX_PREFIX),Some(&meta.date),n,Some(&meta.sha))?;
     tx.execute("UPDATE nvd_app_generation SET revision=revision+1 WHERE id=1",[])?;tx.commit()?;Ok(n)
 }
-#[derive(Clone)]pub(super) struct StateHandle{pub path:PathBuf,enabled:bool,queued:Arc<Mutex<BTreeSet<String>>>,activity:Arc<Mutex<BTreeMap<String,Value>>>,intervals:Arc<Mutex<BTreeMap<String,i64>>>,wake:Arc<tokio::sync::Notify>}
+#[derive(Clone)]pub(super) struct StateHandle{pub path:PathBuf,enabled:bool,queued:Arc<Mutex<BTreeSet<String>>>,activity:Arc<Mutex<BTreeMap<String,Value>>>,intervals:Arc<Mutex<BTreeMap<String,i64>>>,wake:Arc<tokio::sync::Notify>,writer:Arc<tokio::sync::Mutex<()>>}
 const SOURCES:[&str;4]=["kev","epss","nvd:modified","nvd:annual"];
 impl StateHandle{
-    pub(super) fn new(path:PathBuf,enabled:bool)->Self{Self{path,enabled,queued:Default::default(),activity:Default::default(),intervals:Arc::new(Mutex::new(BTreeMap::from([("kev".into(),DAY),("epss".into(),DAY),("nvd:modified".into(),6*3600),("nvd:annual".into(),7*DAY)]))),wake:Arc::new(tokio::sync::Notify::new())}}
-    pub(super) fn set_interval(&self,source:&str,seconds:i64){if let Ok(mut m)=self.intervals.lock(){m.insert(source.to_owned(),seconds);}self.wake.notify_one()}
+    pub(super) fn new(path:PathBuf,enabled:bool)->Self{Self{path,enabled,queued:Default::default(),activity:Default::default(),intervals:Arc::new(Mutex::new(BTreeMap::from([("kev".into(),DAY),("epss".into(),DAY),("nvd:modified".into(),6*3600),("nvd:annual".into(),7*DAY)]))),wake:Arc::new(tokio::sync::Notify::new()),writer:Default::default()}}
+    pub(super) fn set_interval(&self,source:&str,seconds:i64){if let Ok(mut m)=self.intervals.lock(){m.insert(source.to_owned(),seconds);}self.wake.notify_waiters()}
     fn interval(&self,source:&str)->i64{self.intervals.lock().ok().and_then(|m|m.get(source).copied()).unwrap_or(DAY)}
     fn change(&self,source:&str,feed:&str,phase:&str,error:Option<String>){if let Ok(mut a)=self.activity.lock(){let previous=a.get(source).cloned().unwrap_or(Value::Null);let attempt_at=if phase=="downloading"{json!(now())}else{previous["attempt_at"].clone()};a.insert(source.to_owned(),json!({"phase":phase,"feed":feed,"error":error,"at":now(),"attempt_at":attempt_at}));}}
     pub(super) fn request(&self)->bool{self.request_many(&SOURCES[..3])}
@@ -181,96 +207,101 @@ impl StateHandle{
         // A request made while a source is downloading remains queued, and is
         // consumed on the next pass. At most one extra request per source.
         let mut added=false;for source in sources{added|=q.insert((*source).to_owned());}
-        drop(q);if added{self.wake.notify_one()}added
+        drop(q);if added{self.wake.notify_waiters()}added
     }
-    fn take_requests(&self)->BTreeSet<String>{self.queued.lock().map(|mut q|std::mem::take(&mut *q)).unwrap_or_default()}
+    fn take_request(&self,key:&str)->bool{self.queued.lock().map(|mut q|q.remove(key)).unwrap_or(false)}
+    fn progress(&self,key:&str,downloaded:u64,total:Option<u64>){if let Ok(mut a)=self.activity.lock(){if let Some(row)=a.get_mut(key){row["downloaded"]=json!(downloaded);row["total"]=json!(total);}}}
+
     pub(super) fn status(&self)->Value{
         let m=read(&self.path).and_then(|c|metas(&c)).unwrap_or_default();
         let activity=self.activity.lock().map(|a|a.clone()).unwrap_or_default();let queued=self.queued.lock().map(|q|q.clone()).unwrap_or_default();
         let years=(2002..=current_year()).filter(|y|m.contains_key(&format!("nvd:{y}"))).count();
+        let indexed=(2002..=current_year()).filter(|y|m.contains_key(&format!("{}{y}",app_cve::INDEX_PREFIX))).count();
         let sources=["kev","epss","nvd:modified"].into_iter().map(|key|{
             let current=m.get(key);let phase=activity.get(key).cloned().unwrap_or(json!({"phase":if !self.enabled{"disabled"}else if current.is_some(){"ready"}else{"pending"}}));
             (key.to_owned(),json!({"metadata":current,"activity":phase,"queued":queued.contains(key),"interval_hours":self.interval(key)/3600,"fresh":if key=="epss"{epss_fresh(current)}else if key=="nvd:modified"{checked(current,7*DAY)}else{checked(current,3*DAY)}}))
         }).collect::<BTreeMap<_,_>>();
         let annual=m.iter().filter(|(k,_)|k.starts_with("nvd:")&&k.as_str()!="nvd:modified").map(|(k,v)|(k.clone(),v)).collect::<BTreeMap<_,_>>();
-        json!({"enabled":self.enabled,"queued":!queued.is_empty(),"queued_sources":queued,"sources":sources,"annual_interval_hours":self.interval("nvd:annual")/3600,"nvd_years_loaded":years,"nvd_years_total":current_year()-2002+1,"annual_activity":activity.get("nvd:annual"),"years":annual})
+        json!({"enabled":self.enabled,"queued":!queued.is_empty(),"queued_sources":queued,"sources":sources,"annual_interval_hours":self.interval("nvd:annual")/3600,"nvd_years_loaded":years,"nvd_years_indexed":indexed,"nvd_years_total":current_year()-2002+1,"annual_activity":activity.get("nvd:annual"),"years":annual})
     }
 }
 fn epss_fresh(meta:Option<&Meta>)->bool{checked(meta,3*DAY)&&meta.and_then(|m|m.source_date.as_deref()).and_then(date_epoch).is_some_and(|t|now().saturating_sub(t)<=3*DAY)}
 fn client()->R<reqwest::Client>{
-    Ok(reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).timeout(Duration::from_secs(900)).redirect(reqwest::redirect::Policy::custom(|a|{
+    Ok(reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(60)).timeout(Duration::from_secs(900)).redirect(reqwest::redirect::Policy::custom(|a|{
         let u=a.url();let allowed=u.host_str().is_some_and(|h|matches!(h,"www.cisa.gov"|"cisa.gov"|"raw.githubusercontent.com"|"epss.empiricalsecurity.com"|"epss.cyentia.com"|"epss.cyentia.com.s3.amazonaws.com"|"epss.empiricalsecurity.com.s3.amazonaws.com"|"nvd.nist.gov"|"www.nvd.nist.gov")||h.ends_with(".empiricalsecurity.com")||h.ends_with(".cyentia.com"));
         if a.previous().len()<5&&u.scheme()=="https"&&allowed&&u.username().is_empty()&&u.password().is_none()&&u.port_or_known_default()==Some(443){a.follow()}else{a.error("untrusted public feed redirect")}
     })).build()?)
 }
-async fn download(client:&reqwest::Client,url:&str,limit:u64)->R<tempfile::NamedTempFile>{
+async fn download(state:&StateHandle,activity:&str,client:&reqwest::Client,url:&str,limit:u64)->R<tempfile::NamedTempFile>{
     let mut response=client.get(url).header("User-Agent",concat!("ISEC-Update-Center/",env!("CARGO_PKG_VERSION"))).send().await?.error_for_status()?;
     if response.content_length().is_some_and(|n|n>limit){return Err("public feed exceeds download limit".into())}
     // Place temp archives beside the service's configured temp directory,
     // never trust URLs or filenames from feed contents.
-    let mut f=tempfile::NamedTempFile::new()?;let mut size=0u64;
-    while let Some(chunk)=response.chunk().await?{size+=chunk.len() as u64;if size>limit{return Err("public feed exceeds download limit".into())}f.write_all(&chunk)?;}
-    f.as_file().sync_all()?;Ok(f)
+    let f=tempfile::NamedTempFile::new()?;let mut writer=tokio::fs::File::from_std(f.reopen()?);let mut size=0u64;
+    let total=response.content_length();let mut last=std::time::Instant::now();state.progress(activity,0,total);
+    while let Some(chunk)=response.chunk().await?{size+=chunk.len() as u64;if size>limit{return Err("public feed exceeds download limit".into())}writer.write_all(&chunk).await?;if last.elapsed()>=Duration::from_secs(1){state.progress(activity,size,total);last=std::time::Instant::now();}}
+    writer.flush().await?;state.progress(activity,size,total);Ok(f)
 }
-async fn sync_kind(state:&StateHandle,client:&reqwest::Client,key:&str)->R<usize>{
+async fn sync_kind(state:&StateHandle,client:&reqwest::Client,key:&str,activity:&str)->R<usize>{
     let path=state.path.clone();
-    if key=="kev"{
-        let f=match download(client,KEV_URL,16*1024*1024).await{Ok(f)=>f,Err(_)=>download(client,KEV_MIRROR,16*1024*1024).await?};
-        return tokio::task::spawn_blocking(move||import_kev(&path,f.path())).await?
-    }
-    if key=="epss"{
-        let f=download(client,EPSS_URL,64*1024*1024).await.map_err(|e|format!("EPSS download: {e}"))?;
-        return tokio::task::spawn_blocking(move||import_epss(&path,f.path()).map_err(|e|format!("EPSS import: {e}").into())).await?
+    if key=="kev"||key=="epss"{
+        let f=if key=="kev"{match download(state,activity,client,KEV_URL,16*1024*1024).await{Ok(f)=>f,Err(_)=>download(state,activity,client,KEV_MIRROR,16*1024*1024).await?}}else{download(state,activity,client,EPSS_URL,64*1024*1024).await?};
+        state.change(activity,key,"importing",None);let _writer=state.writer.lock().await;
+        let kev=key=="kev";return tokio::task::spawn_blocking(move||if kev{import_kev(&path,f.path())}else{import_epss(&path,f.path())}).await?
     }
     let label=key.strip_prefix("nvd:").ok_or("unknown risk source")?.to_owned();
     nvd_label(&label).ok_or("invalid NVD year")?;
     let base=format!("{NVD_BASE}{label}");
-    let meta_file=download(client,&format!("{base}.meta"),8192).await?;
+    let meta_file=download(state,activity,client,&format!("{base}.meta"),8192).await?;
     let meta=nvd_meta(meta_file.path())?;
     let all=read(&path).and_then(|c|metas(&c)).unwrap_or_default();
-    let old=all.get(key).cloned().filter(|_|all.get(&format!("app:{label}")).and_then(|m|m.digest.as_deref())==Some(meta.sha.as_str()));
+    let old=all.get(key).cloned().filter(|_|all.get(&format!("{}{label}",app_cve::INDEX_PREFIX)).and_then(|m|m.digest.as_deref())==Some(meta.sha.as_str()));
     if let Some(old)=old.filter(|o|o.digest.as_deref()==Some(meta.sha.as_str())){
-        let c=open(&path)?;metadata(&c,key,Some(&meta.date),old.records as usize,Some(&meta.sha))?;return Ok(old.records as usize)
+        let _writer=state.writer.lock().await;let key=key.to_owned();return tokio::task::spawn_blocking(move||{let c=open(&path)?;metadata(&c,&key,Some(&meta.date),old.records as usize,Some(&meta.sha))?;Ok(old.records as usize)}).await?
     }
-    let gz=download(client,&format!("{base}.json.gz"),meta.gz_size).await?;
+    let gz=download(state,activity,client,&format!("{base}.json.gz"),meta.gz_size).await?;
+    state.change(activity,key,"importing",None);let _writer=state.writer.lock().await;
     tokio::task::spawn_blocking(move||import_nvd(&path,&label,gz.path(),meta_file.path())).await?
 }
+
 pub(super) async fn sync_now(path:PathBuf,key:&str)->R<usize>{
     if !matches!(key,"kev"|"epss"|"nvd:modified")&&key.strip_prefix("nvd:").and_then(nvd_label).is_none(){return Err("unknown public risk source".into())}
-    let state=StateHandle::new(path,true);let client=client()?;sync_kind(&state,&client,key).await
+    let state=StateHandle::new(path,true);let client=client()?;sync_kind(&state,&client,key,key).await
 }
 async fn sync_one(state:&StateHandle,client:&reqwest::Client,key:&str,activity_key:&str){
     state.change(activity_key,key,"downloading",None);
-    match sync_kind(state,client,key).await{
+    match sync_kind(state,client,key,activity_key).await{
         Ok(n)=>{state.change(activity_key,key,"ready",None);println!("ISEC risk feed {key}: {n} records checked");},
         Err(e)=>{let message=e.to_string().chars().take(240).collect::<String>();state.change(activity_key,key,"error",Some(message.clone()));eprintln!("ISEC risk feed {key}: {message}; prior cache retained");}
     }
 }
-pub(super) async fn maintain(state:StateHandle){
-    let Ok(client)=client()else{eprintln!("risk sync HTTP client initialization failed");return};
-    // Start shortly after the original Ubuntu feed sync. Each pass imports
-    // at most one annual NVD file and uses metadata to skip unchanged bytes.
-    // Modified updates every six hours, annual metadata rechecks weekly.
-    // Separate retry timestamps avoid repeatedly flooding a failing endpoint.
-    tokio::time::sleep(Duration::from_secs(10)).await;
+async fn periodic(state:&StateHandle,client:&reqwest::Client,key:&str){
+    let mut attempted=None;
+    loop{
+        let force=state.take_request(key);let m=read(&state.path).and_then(|c|metas(&c)).unwrap_or_default();
+        let needs_index=key=="nvd:modified"&&!m.contains_key(&format!("{}modified",app_cve::INDEX_PREFIX));
+        if (force||!checked(m.get(key),state.interval(key))||needs_index)&&(force||attempted.is_none_or(|t|now()-t>=3600)){
+            attempted=Some(now());sync_one(state,client,key,key).await;
+        }
+        tokio::select!{_=tokio::time::sleep(Duration::from_secs(3))=>{},_=state.wake.notified()=>{}}
+    }
+}
+async fn annual(state:&StateHandle,client:&reqwest::Client){
     let mut attempts=BTreeMap::<String,i64>::new();
     loop{
-        let requests=state.take_requests();
-        let m=read(&state.path).and_then(|c|metas(&c)).unwrap_or_default();
-        for key in ["kev","epss","nvd:modified"]{
-            let force=requests.contains(key);let interval=state.interval(key);
-            if (force||!checked(m.get(key),interval)||key=="nvd:modified"&&!m.contains_key("app:modified"))&&(force||attempts.get(key).is_none_or(|t|now()-t>=3600)){
-                attempts.insert(key.to_owned(),now());sync_one(&state,&client,key,key).await;
-            }
-        }
-        let m=read(&state.path).and_then(|c|metas(&c)).unwrap_or_default();
+        let force=state.take_request("nvd:annual");let m=read(&state.path).and_then(|c|metas(&c)).unwrap_or_default();
         let years:Vec<_>=(2002..=current_year()).rev().map(|y|format!("nvd:{y}")).collect();
-        let eligible=|k:&String|attempts.get(k).is_none_or(|t|now()-t>=3600);
-        let force_annual=requests.contains("nvd:annual");
-        let next=years.iter().find(|k|(!m.contains_key(*k)||!m.contains_key(&format!("app:{}",k.trim_start_matches("nvd:"))))&&(force_annual||eligible(k))).or_else(||years.iter().filter(|k|eligible(k)||force_annual).filter(|k|force_annual||!checked(m.get(*k),state.interval("nvd:annual"))).min_by_key(|k|m.get(*k).map(|v|v.checked_at).unwrap_or(0)));
-        if let Some(key)=next{attempts.insert(key.clone(),now());sync_one(&state,&client,key,"nvd:annual").await;}
-        tokio::select!{_=tokio::time::sleep(Duration::from_secs(60))=>{},_=state.wake.notified()=>{}}
+        let eligible=|k:&String|force||attempts.get(k).is_none_or(|t|now()-t>=3600);
+        let next=years.iter().find(|k|(!m.contains_key(*k)||!m.contains_key(&format!("{}{}",app_cve::INDEX_PREFIX,k.trim_start_matches("nvd:"))))&&eligible(k)).or_else(||years.iter().filter(|k|eligible(k)).filter(|k|force||!checked(m.get(*k),state.interval("nvd:annual"))).min_by_key(|k|m.get(*k).map(|v|v.checked_at).unwrap_or(0)));
+        if let Some(key)=next{attempts.insert(key.clone(),now());sync_one(state,client,key,"nvd:annual").await;continue}
+        tokio::select!{_=tokio::time::sleep(Duration::from_secs(3))=>{},_=state.wake.notified()=>{}}
     }
+}
+pub(super) async fn maintain(state:StateHandle){
+    let Ok(client)=client()else{eprintln!("risk sync HTTP client initialization failed");return};
+    // Independent downloads, a single local database writer, no minute-long
+    // sleep between historical files. Failed endpoints still back off an hour.
+    tokio::join!(periodic(&state,&client,"kev"),periodic(&state,&client,"epss"),periodic(&state,&client,"nvd:modified"),annual(&state,&client));
 }
 
 #[derive(Clone,Debug,Serialize)]pub(super) struct Cvss{score:f64,version:String,vector:String,source:String,metric_type:String,modified:String}

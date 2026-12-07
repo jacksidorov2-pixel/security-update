@@ -41,7 +41,7 @@ pub(super) async fn list(State(s):State<App>,h:HeaderMap)->Api{
                 let m=apple_advisory::metadata(&s.apple_cache);let activity=s.apple_sync.status();
                 row["enabled"]=json!(s.apple_sync.enabled());row["interval_hours"]=json!(s.apple_sync.interval_hours());row["metadata"]=m.clone();row["activity"]=activity.clone();row["fresh"]=m["fresh"].clone();row["queued"]=json!(activity["phase"]=="queued");
             }else if key=="nvd:annual"{
-                row["enabled"]=r["enabled"].clone();row["interval_hours"]=r["annual_interval_hours"].clone();row["activity"]=r["annual_activity"].clone();row["loaded"]=r["nvd_years_loaded"].clone();row["total"]=r["nvd_years_total"].clone();row["queued"]=json!(r["queued_sources"].as_array().is_some_and(|a|a.iter().any(|v|v==key)));row["years"]=r["years"].clone();
+                row["enabled"]=r["enabled"].clone();row["interval_hours"]=r["annual_interval_hours"].clone();row["activity"]=r["annual_activity"].clone();row["loaded"]=r["nvd_years_loaded"].clone();row["indexed"]=r["nvd_years_indexed"].clone();row["total"]=r["nvd_years_total"].clone();row["queued"]=json!(r["queued_sources"].as_array().is_some_and(|a|a.iter().any(|v|v==key)));row["years"]=r["years"].clone();
             }else{
                 let data=&r["sources"][key];for field in ["interval_hours","metadata","activity","fresh","queued"]{row[field]=data[field].clone()}row["enabled"]=r["enabled"].clone();
             }
