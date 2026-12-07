@@ -4,9 +4,9 @@ use axum::extract::Query;
 use isec_update_center::patch::{self,Plan,Update,PatchSource};
 use std::{cmp::Ordering,time::SystemTime};
 #[derive(Clone,PartialEq,Eq)]struct FileStamp{modified:SystemTime,size:u64}
-#[derive(Clone,PartialEq,Eq)]pub(super) struct FeedStamp{canonical:Option<FileStamp>,debian:Option<FileStamp>,rhel:Option<FileStamp>,rpm:Option<FileStamp>,apple:Option<FileStamp>}
+#[derive(Clone,PartialEq,Eq)]pub(super) struct FeedStamp{canonical:Option<FileStamp>,debian:Option<FileStamp>,rhel:Option<FileStamp>,rpm:Option<FileStamp>,apple:Option<FileStamp>,nvd_app:Option<i64>}
 fn file_stamp(path:&std::path::Path)->Option<FileStamp>{let m=std::fs::metadata(path).ok()?;Some(FileStamp{modified:m.modified().ok()?,size:m.len()})}
-pub(super) fn stamp(s:&App)->Option<FeedStamp>{let canonical=file_stamp(&s.vulnerability_cache);let debian=file_stamp(&s.debian_cache);let rhel=file_stamp(&s.rhel_cache);let rpm=file_stamp(&s.rpm_cache);let apple=file_stamp(&s.apple_cache);if apple.is_none()&&canonical.is_none()&&debian.is_none()&&rhel.is_none()&&rpm.is_none(){None}else{Some(FeedStamp{canonical,debian,rhel,rpm,apple})}}
+pub(super) fn stamp(s:&App)->Option<FeedStamp>{let canonical=file_stamp(&s.vulnerability_cache);let debian=file_stamp(&s.debian_cache);let rhel=file_stamp(&s.rhel_cache);let rpm=file_stamp(&s.rpm_cache);let apple=file_stamp(&s.apple_cache);let nvd_app=risk::app_generation(&s.risk.path);if nvd_app.is_none()&&apple.is_none()&&canonical.is_none()&&debian.is_none()&&rhel.is_none()&&rpm.is_none(){None}else{Some(FeedStamp{canonical,debian,rhel,rpm,apple,nvd_app})}}
 #[derive(Clone)]struct DeviceMeta{id:String,label:String,revision:i64,inventory_at:Option<i64>}
 fn active_devices(c:&Connection)->Result<Vec<DeviceMeta>,ApiError>{
     let mut q=c.prepare("SELECT id,label,inventory_revision,inventory_at FROM devices WHERE revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved' ORDER BY label,id")?;
@@ -50,6 +50,7 @@ fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>)->Entry{
     let rpm:BTreeMap<_,_>=candidates.updates.iter().filter(|u|u.source==PatchSource::Rpm).map(|u|(u.name.as_str(),u)).collect();
     if let Some(items)=assessment["items"].as_array(){for finding in items{
         let Some(cve)=finding["cve"].as_str()else{continue};findings.entry(cve.to_owned()).or_default().push(finding.clone());
+        if app_cve::is_review(finding){continue}
         // Only a vendor-published fix for the exact release, with a known
         // comparable binary/source version and an actually offered candidate.
         if status=="partial"&&matches!(vendor.as_str(),"fedora"|"rhel"|"rocky"|"almalinux"){
@@ -138,7 +139,7 @@ fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
     let (snap,feed,devices)=current(s)?;let mut map=BTreeMap::<String,Summary>::new();let(mut evaluated,mut affected,mut indexing,mut stale)=(0,0,0,0);
     for m in &devices{let Some(e)=matching(&snap,m,&feed)else{if m.inventory_at.is_some(){indexing+=1}continue};if !assessed(e){continue}evaluated+=1;if e.status=="stale"{stale+=1}if !e.findings.is_empty(){affected+=1}
         for (cve,items) in &e.findings{let x=map.entry(cve.clone()).or_default();let p=strongest(items);if rank(&p)>=rank(&x.priority){x.priority=p}x.devices+=1;
-            if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"))){x.review_devices+=1;}
+            if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"kaspersky_advisory_review"))){x.review_devices+=1;}
             if let Some(v)=e.fixes.get(cve).filter(|v|!v.is_empty()){x.fixable+=1;x.updates+=v.len();}
         }
     }
@@ -162,7 +163,7 @@ fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
 
 pub(super) async fn detail(State(s):State<App>,h:HeaderMap,Path(cve):Path<String>)->Api{
     admin(&s,&h)?;let(snap,feed,devices)=current(&s)?;let mut rows=Vec::new();let mut fixable=0;let mut review_devices=0;let mut priority=String::new();
-    for m in &devices{let Some(e)=matching(&snap,m,&feed)else{continue};let Some(items)=e.findings.get(&cve)else{continue};if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"))){review_devices+=1;}let p=strongest(items);if rank(&p)>=rank(&priority){priority=p}let fixes=e.fixes.get(&cve).cloned().unwrap_or_default();if !fixes.is_empty(){fixable+=1}rows.push(json!({"device_id":m.id,"label":m.label,"os":e.os,"status":e.status,"findings":items,"updates":fixes,"inventory_at":m.inventory_at}));}
+    for m in &devices{let Some(e)=matching(&snap,m,&feed)else{continue};let Some(items)=e.findings.get(&cve)else{continue};if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"kaspersky_advisory_review"))){review_devices+=1;}let p=strongest(items);if rank(&p)>=rank(&priority){priority=p}let fixes=e.fixes.get(&cve).cloned().unwrap_or_default();if !fixes.is_empty(){fixable+=1}rows.push(json!({"device_id":m.id,"label":m.label,"os":e.os,"status":e.status,"findings":items,"updates":fixes,"inventory_at":m.inventory_at}));}
     if rows.is_empty(){return Err(missing())}
     let path=s.risk.path.clone();let id=cve.clone();let vendor=priority.clone();
     let r=tokio::task::spawn_blocking(move||{let infos=risk::lookup(&path,&BTreeSet::from([id.clone()]));risk::describe(infos.get(&id),&vendor)}).await.map_err(|_|bad("risk enrichment unavailable"))?;
