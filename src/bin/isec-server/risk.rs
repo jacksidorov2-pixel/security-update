@@ -292,7 +292,7 @@ fn client()->R<reqwest::Client>{
     })).build()?)
 }
 async fn download(state:&StateHandle,activity:&str,client:&reqwest::Client,url:&str,limit:u64)->R<tempfile::NamedTempFile>{
-    let mut response=client.get(url).header("User-Agent",concat!("ISEC-Update-Center/",env!("CARGO_PKG_VERSION"))).send().await?.error_for_status()?;
+    let mut response=client.get(url).header("User-Agent",format!("ISEC-Update-Center/{}", super::SERVER_VERSION)).send().await?.error_for_status()?;
     if response.content_length().is_some_and(|n|n>limit){return Err("public feed exceeds download limit".into())}
     // Place temp archives beside the service's configured temp directory,
     // never trust URLs or filenames from feed contents.

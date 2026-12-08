@@ -475,7 +475,7 @@ const agentReasonLabels={device_not_approved_linux:'Отозвано / не од
 function supervisorLabel(v){return ({configured:'Настроен',legacy:'Старая схема',unknown:'Не определён'})[v]||'Нет данных (старый агент)'}
 let agentFleet=null,agentSelection=new Set(),agentRequest=null,agentBusy=false;
 function stopAgents(){agentRequest?.abort();agentRequest=null}
-function resetAgents(){stopAgents();agentFleet=null;agentSelection.clear();$('agents-rows').replaceChildren();$('agent-release-info').replaceChildren();$('agents-search').value='';$('agents-filter').value='';$('agents-count').textContent='Загрузка…';$('agents-approve').disabled=true}
+function resetAgents(){stopAgents();agentFleet=null;agentSelection.clear();$('agents-rows').replaceChildren();$('agent-release-info').replaceChildren();$('agent-release-info').hidden=true;$('agents-search').value='';$('agents-filter').value='';$('agents-count').textContent='Загрузка…';$('agents-approve').disabled=true}
 function filteredAgents(){
   const q=$('agents-search').value.trim().toLowerCase(),f=$('agents-filter').value;
   return (agentFleet?.devices||[]).filter(d=>{
@@ -508,9 +508,8 @@ function renderAgents(){
   const filtered=filteredAgents(),rows=$('agents-rows');rows.replaceChildren();
   $('agents-count').textContent='Станций: '+a.devices.length+' · доступно к обновлению: '+valid.size+' · системных модулей на связи: '+a.devices.filter(d=>d.managed_updater?.online).length+' · показано: '+filtered.length;
   const info=$('agent-release-info');info.replaceChildren();
-  if(fleetManifests(a).length){for(const m of fleetManifests(a))info.append(add(el('div','card-head'),el('h3','','Подписанный релиз '+m.version),pill(m.platform+' · '+m.arch,'ok')),el('p','muted','SHA-256: '+m.sha256));}
-  else info.append(el('p','warning','Подписанный релиз агента не опубликован.'));
-  if(!a.bootstrap_ready)info.append(el('p','warning','Публичный ключ для первоначального доверия не опубликован.'));
+  info.hidden=!!a.bootstrap_ready;
+  if(!info.hidden)info.append(el('p','warning','Публичный ключ для первоначального доверия не опубликован.'));
   for(const d of filtered){
     const w=d.managed_updater,r=d.latest_release,e=d.last_error;
     const tr=el('tr'),check=el('input');check.type='checkbox';check.className='check';check.disabled=!d.eligible||agentBusy;check.checked=agentSelection.has(d.id);check.setAttribute('aria-label','Выбрать '+d.label);check.addEventListener('change',()=>{if(check.checked)agentSelection.add(d.id);else agentSelection.delete(d.id);updateAgentSelection()});

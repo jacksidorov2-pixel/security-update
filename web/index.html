@@ -12,10 +12,10 @@
 <section id="update-detail" class="card detail"><div class="empty"><h2>Выберите обновление</h2><p>Здесь появятся станции, установленные версии и групповое одобрение.</p></div></section></div></div><div id="agents-view" hidden>
 <section class="card devices"><div class="card-head"><div><h2>Управление агентами</h2><p id="agents-count" class="muted">Загрузка…</p></div><button id="refresh-agents" class="ghost">↻ Обновить</button></div>
 <div class="content">
-<div id="agent-release-info" class="agent-release-summary"></div>
+<div id="agent-release-info" class="agent-release-summary" role="status" hidden></div>
+<div class="filters"><input id="agents-search" placeholder="Поиск по устройству или версии" aria-label="Поиск агента"><select id="agents-filter" aria-label="Состояние агента"><option value="">Все устройства</option><option value="eligible">Доступно обновление</option><option value="active">Назначение выполняется</option><option value="attention">Требует внимания</option><option value="online">Системный модуль на связи</option><option value="current">Актуальная версия</option></select></div>
 <div class="actions"><button id="agents-select" class="ghost">Выбрать подходящие из списка</button><button id="agents-clear" class="ghost">Снять выбор</button><button id="agents-approve" class="primary" disabled>↑ Назначить выбранным</button></div>
 <p class="muted" id="agents-selected">Выбрано: 0. Для пилота выберите одну или несколько станций, проверьте результат, затем следующую группу.</p>
-<div class="filters"><input id="agents-search" placeholder="Поиск по устройству или версии" aria-label="Поиск агента"><select id="agents-filter" aria-label="Состояние агента"><option value="">Все устройства</option><option value="eligible">Доступно обновление</option><option value="active">Назначение выполняется</option><option value="attention">Требует внимания</option><option value="online">Системный модуль на связи</option><option value="current">Актуальная версия</option></select></div>
 </div>
 <div class="table-wrap"><table class="agent-table"><thead><tr><th>Выбор</th><th>Станция</th><th>Польз. агент / снимок</th><th>Системный модуль</th><th>Supervisor</th><th>Последнее назначение</th><th>Диагностика</th></tr></thead><tbody id="agents-rows"></tbody></table><p id="agents-empty" class="empty" hidden>Нет подходящих устройств.</p></div>
 </section></div><div id="sources-view" hidden>
