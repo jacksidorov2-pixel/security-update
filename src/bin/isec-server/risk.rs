@@ -366,17 +366,18 @@ pub(super) fn lookup(path:&FsPath,ids:&BTreeSet<String>)->BTreeMap<String,Info>{
     let kev_fresh=checked(meta.get("kev"),3*DAY);let ef=epss_fresh(meta.get("epss"));
     
     let date=meta.get("epss").and_then(|m|m.source_date.clone());
-    let Ok(mut q)=tx.prepare("SELECT n.score,n.version,n.vector,n.source,n.metric_type,n.modified,n.seen_at,e.score,e.percentile,k.date_added,k.due_date,k.ransomware,k.triage,n.status FROM (SELECT ?1 AS id) x LEFT JOIN nvd n ON n.cve=x.id LEFT JOIN epss e ON e.cve=x.id LEFT JOIN kev k ON k.cve=x.id")else{return result};
-    // Separate optional prepared queries preserve CVSS/KEV/EPSS on pre-0.8.16 caches.
-    let mut edb=tx.prepare("SELECT MIN(CASE WHEN verified=1 THEN edb_id END),MIN(CASE WHEN verified=0 THEN edb_id END) FROM exploitdb WHERE cve=?1").ok();
-    let mut refs=tx.prepare("SELECT tagged FROM nvd_exploit_refs WHERE cve=?1").ok();
+    // One prepared lookup per CVE, with indexed subqueries. Select NULL
+    // columns for old databases instead of losing previously cached scores.
+    let has_table=|name:&str|tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",[name],|r|r.get::<_,bool>(0)).unwrap_or(false);
+    let edb=has_table("exploitdb");let refs=has_table("nvd_exploit_refs");
+    let catalog_sql=if edb{"(SELECT MIN(edb_id) FROM exploitdb WHERE cve=x.id AND verified=1),(SELECT MIN(edb_id) FROM exploitdb WHERE cve=x.id AND verified=0)"}else{"NULL,NULL"};
+    let refs_sql=if refs{"(SELECT tagged FROM nvd_exploit_refs WHERE cve=x.id)"}else{"NULL"};
+    let sql=format!("SELECT n.score,n.version,n.vector,n.source,n.metric_type,n.modified,n.seen_at,e.score,e.percentile,k.date_added,k.due_date,k.ransomware,k.triage,n.status,{catalog_sql},{refs_sql} FROM (SELECT ?1 AS id) x LEFT JOIN nvd n ON n.cve=x.id LEFT JOIN epss e ON e.cve=x.id LEFT JOIN kev k ON k.cve=x.id");
+    let Ok(mut q)=tx.prepare(&sql)else{return result};
+    let edb_checked=meta.get("exploitdb").map(|m|m.checked_at);let edb_fresh=edb&&checked(meta.get("exploitdb"),3*DAY);
     for id in ids{
         let annual=cve_year(id).and_then(|y|meta.get(&format!("nvd:{}",y.max(2002))));
         let covered=annual.is_some();
-        let catalog=edb.as_mut().and_then(|q|q.query_row([id],|r|Ok((r.get::<_,Option<i64>>(0)?,r.get::<_,Option<i64>>(1)?))).ok());
-        let (verified_id,review_id)=catalog.unwrap_or_default();
-        let nvd_tagged=refs.as_mut().and_then(|q|q.query_row([id],|r|r.get::<_,i64>(0)).ok());
-        let edb_checked=meta.get("exploitdb").map(|m|m.checked_at);
         let row=q.query_row([id],|r|{
             let score:Option<f64>=r.get(0)?;let seen:Option<i64>=r.get(6)?;
             let cvss=if let Some(score)=score{Some(Cvss{score,version:r.get(1)?,vector:r.get(2)?,source:r.get(3)?,metric_type:r.get(4)?,modified:r.get(5)?})}else{None};
@@ -384,7 +385,7 @@ pub(super) fn lookup(path:&FsPath,ids:&BTreeSet<String>)->BTreeMap<String,Info>{
             let kev=if let Some(date_added)=r.get::<_,Option<String>>(9)?{Some(Kev{date_added,due_date:r.get(10)?,ransomware:r.get(11)?,triage:r.get(12)?})}else{None};
             let cvss_fresh=checked(annual,7*DAY)||seen.is_some_and(|t|now().saturating_sub(t)<=7*DAY);
             let rejected=r.get::<_,Option<String>>(13)?.is_some_and(|s|s.eq_ignore_ascii_case("Rejected"));
-            Ok(Info{cvss,epss,kev,kev_fresh,epss_fresh:ef,cvss_fresh,nvd_covered:(covered||seen.is_some())&&cvss_fresh,exploit:if rejected{ExploitInfo::default()}else{ExploitInfo{verified_id,review_id,edb_checked,edb_fresh:catalog.is_some()&&checked(meta.get("exploitdb"),3*DAY),nvd_tagged,nvd_checked:seen,nvd_fresh:cvss_fresh}}})
+            Ok(Info{cvss,epss,kev,kev_fresh,epss_fresh:ef,cvss_fresh,nvd_covered:(covered||seen.is_some())&&cvss_fresh,exploit:if rejected{ExploitInfo::default()}else{ExploitInfo{verified_id:r.get(14)?,review_id:r.get(15)?,edb_checked,edb_fresh,nvd_tagged:r.get(16)?,nvd_checked:seen,nvd_fresh:cvss_fresh}}})
         });
         if let Ok(v)=row{result.insert(id.clone(),v);}
     }result

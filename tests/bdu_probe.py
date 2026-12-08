@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read only the official vulnerability XML archive to verify its schema.
 Network unavailability is reported explicitly; this probe does not integrate BDU."""
-import collections, time, tempfile, urllib.request, urllib.error, urllib.parse, zipfile
+import collections, time, tempfile, subprocess, re, urllib.request, urllib.error, urllib.parse, zipfile
 import xml.etree.ElementTree as ET
 URL='https://bdu.fstec.ru/files/documents/vulxml.zip'
 class OfficialOnly(urllib.request.HTTPRedirectHandler):
@@ -22,6 +22,17 @@ with tempfile.TemporaryFile() as f:
                 f.write(chunk)
     except (OSError,urllib.error.URLError) as e:
         print('::warning::Official BDU export not reachable from CI:',str(e)[:200],flush=True)
+        if 'CERTIFICATE_VERIFY_FAILED' in str(e):
+            # Inspect only the certificates presented by the TLS peer for
+            # diagnosis; never accept them as trust anchors or retrieve data
+            # with verification disabled.
+            try:
+                chain=subprocess.run(['openssl','s_client','-connect','bdu.fstec.ru:443','-servername','bdu.fstec.ru','-showcerts'],input=b'',capture_output=True,timeout=15)
+                for pem in re.findall(rb'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----',chain.stdout,re.S):
+                    info=subprocess.run(['openssl','x509','-noout','-subject','-issuer','-fingerprint','-sha256'],input=pem,capture_output=True,timeout=5)
+                    print(info.stdout.decode(errors='replace'),flush=True)
+            except (OSError,subprocess.TimeoutExpired):
+                print('TLS peer chain inspection unavailable',flush=True)
         raise SystemExit(0)
     f.seek(0)
     if not zipfile.is_zipfile(f):
