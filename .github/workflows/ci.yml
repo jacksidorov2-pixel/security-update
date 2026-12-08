@@ -10,6 +10,14 @@ concurrency:
   group: isec-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  bdu-source-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe official BDU XML export (no import or endpoint data)
+        run: python3 tests/bdu_probe.py
+        timeout-minutes: 4
   rpm-source-probe:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
@@ -41,6 +49,9 @@ jobs:
       - run: python3 tests/smoke.py
       - run: python3 tests/policy_smoke.py
       - run: python3 tests/risk_smoke.py
+      - name: Verify live public exploit metadata catalog
+        run: python3 tests/exploitdb_live.py
+        timeout-minutes: 4
       - run: python3 tests/application_cve_smoke.py
       - run: python3 tests/linux_expansion_smoke.py
       - run: python3 tests/macos_smoke.py

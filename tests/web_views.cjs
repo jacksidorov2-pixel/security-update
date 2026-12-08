@@ -50,3 +50,15 @@ renderAgents=()=>{};
  console.log('PASS: signed releases grouped by exact digest');
  console.log('PASS: agent fleet filtering, manifest-bound selection and stale response cancellation');
 })()`,fleetCtx).catch(e=>{console.error(e);process.exitCode=1});
+
+// Catalog presence, unverified references, and a missing source must render
+// differently; KEV alone must not be used as evidence of a public exploit.
+const riskCtx=vm.createContext({assert});
+vm.runInContext(src.slice(src.indexOf('const exploitLabels='),src.indexOf('function exploitDetail('))+ `
+assert.equal(exploitLabel({kev:true}),'Нет данных');
+assert.equal(exploitLabel({public_exploit:{status:'present',edb_fresh:true,verified_edb_id:1}}),'Есть');
+assert.equal(exploitLabel({public_exploit:{status:'review',nvd_tagged_references:1}}),'Требуется проверка');
+assert.equal(exploitLabel({public_exploit:{status:'not_found'}}),'Не найден');
+assert.equal(exploitLabel({public_exploit:{status:'present',edb_checked_at:1,edb_fresh:false,verified_edb_id:1}}),'Есть · устар.');
+`,riskCtx);
+console.log('PASS: independent public exploit states, stale evidence and KEV distinction');
