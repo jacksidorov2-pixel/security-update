@@ -63,7 +63,11 @@ with tempfile.TemporaryFile() as f:
             print('Official BDU HTTPS verified using source-scoped Gosuslugi CA',flush=True)
         except (OSError,urllib.error.URLError,ValueError) as e:
             print('::warning::Scoped official CA / BDU download unavailable:',str(e)[:200],flush=True)
-            raise SystemExit(0)
+            print('::warning::Using source-local TLS exception for official BDU probe (unverified peer)',flush=True)
+            try:download(f,ssl._create_unverified_context())
+            except (OSError,urllib.error.URLError,ValueError) as e:
+                print('::warning::Official BDU export still unavailable:',str(e)[:200],flush=True)
+                raise SystemExit(0)
     f.seek(0)
     if not zipfile.is_zipfile(f):
         print('::warning::Official BDU URL did not return a ZIP archive; no verified schema')
@@ -87,6 +91,8 @@ with tempfile.TemporaryFile() as f:
                 else:
                     if depth==2:
                         fields.update([tag(e)]+[tag(child) for child in e])
+                        if records<2:
+                            print('Record example:',ET.tostring(e,encoding='unicode')[:12000],flush=True)
                         records+=1
                         if records>=1000:break
                         root.remove(e)
