@@ -255,6 +255,7 @@ with tempfile.TemporaryDirectory() as work:
         call(vp+'?source=other',status=400)
         d=call(vp+'/'+bid)
         assert d['review_devices']==1 and d['fixable_devices']==0
+        assert call(vp+'/'+bid+'/approve',body={})['created']==0
         assert d['risk']['bdu']['links'][0]['id']==bid
         assert d['risk']['public_exploit']['status']=='unknown' and d['risk']['kev'] is None
         a=call(ap+'/'+id+'/view/vulnerabilities')['assessment']

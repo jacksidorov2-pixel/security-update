@@ -18,6 +18,7 @@ with tempfile.TemporaryDirectory() as work:
     assert c.execute('SELECT revision FROM bdu_app_meta').fetchone()==(1,)
     assert c.execute('SELECT count(*) FROM bdu_app_index x JOIN bdu_cves v ON x.bdu_id=v.bdu_id').fetchone()==(0,)
     print(f'Independent BDU indexed rules: {rules}',flush=True)
+    assert rules>0,'official export has no supported independent version rules'
     for row in c.execute("SELECT vendor,product,part,scope,version FROM bdu_app_index LIMIT 12"):
         print('BDU rule sample:',row,flush=True)
     print(f'PASS: official BDU import: {rows} records, {links} exact CVE associations, {independent} without CVE',flush=True)

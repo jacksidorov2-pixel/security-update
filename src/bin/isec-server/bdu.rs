@@ -354,3 +354,31 @@ pub(super) async fn detail(State(s):State<App>,h:HeaderMap,Path(id):Path<String>
     }).await.map_err(|_|bad("BDU catalog unavailable"))?.map_err(|_|bad("BDU catalog unavailable"))?.ok_or_else(missing)?;
     Ok(Json(v))
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn conservative_rules(){
+        assert!(matches_version("1.2","до 1.3","*"));
+        assert!(!matches_version("1.3","до 1.3","*"));
+        assert!(matches_version("1.3","до 1.3 включительно","*"));
+        assert!(matches_version("1.2","от 1.1 до 1.3","*"));
+        assert!(!matches_version("1.0","от 1.1 до 1.3","*"));
+        assert!(!matches_version("1.0","1.*","*"));
+        assert!(!matches_version("1.0","до 2.0","1.5"));
+        assert!(!matches_version("1.0beta","до 2.0","*"));
+        let sw=|cpe:&str,platform:&str|Software{bducpe:cpe.into(),platform:platform.into(),version:"1.2".into(),..Default::default()};
+        assert!(software_rule(&sw("bducpe:1.0:a:mozilla:firefox:*:*:*:*:*:macos:*:*","macOS")).is_some());
+        assert!(software_rule(&sw("bducpe:1.0:a:mozilla:firefox:*:*:*:*:*:linux:*:*","macOS")).is_none());
+        assert!(software_rule(&sw("bducpe:1.0:a:mozilla:firefox:*:*:*:*:*:windows:*:*","")).is_none());
+        assert!(software_rule(&sw("bducpe:1.0:a:mozilla:firefox:*:*:*:*:*:*:x86:*","")).is_none());
+    }
+    #[test]fn mac_and_rpm_identity(){
+        let mut i:Inventory=serde_json::from_value(json!({"protocol":1,"agent_version":"0.8.15","platform":"macos","hostname":"fixture","os_version":"27.2.1","arch":"aarch64","packages":[],"available":[],"sources":[],"reboot_required":false,
+          "mac_apps":[{"name":"Firefox","scope":"global","relative_path":"Firefox.app","bundle_id":"org.mozilla.firefox","short_version":"120.0.1","signature":"signed_metadata","origin":"unattributed","store_receipt":false},
+          {"name":"Firefox clone","scope":"global","relative_path":"Firefox clone.app","bundle_id":"org.mozilla.firefox","short_version":"120.0.1","signature":"ad_hoc","origin":"unattributed","store_receipt":false}]})).expect("fixture");
+        let p=observed(&i);assert_eq!(p.len(),1);let x=p.iter().next().unwrap();assert_eq!((&*x.vendor,&*x.product,&*x.version),("mozilla","firefox","120.0.1"));
+        i.platform=Platform::Linux;i.packages=serde_json::from_value(json!([{"source":"rpm","name":"firefox.x86_64","version":"0:120.0.1-1.fc43","source_package":"firefox"},{"source":"rpm","name":"unknown.x86_64","version":"0:1.0-1.fc43"}])).unwrap();
+        let p=observed(&i);assert_eq!(p.len(),1);let x=p.iter().next().unwrap();assert_eq!((&*x.vendor,&*x.product,&*x.version),("mozilla","firefox","120.0.1"));
+    }
+}
