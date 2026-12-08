@@ -145,8 +145,8 @@ fn import_min(path:&FsPath,source:&FsPath,min:usize)->R<usize>{
 // published CVE identifier. Linked records remain exact enrichment, not
 // additional findings. A malformed CVE identifier is not an independent ID.
 fn scope(s:&str)->Option<&'static str>{
-    match s.trim().to_ascii_lowercase().as_str(){
-        ""|"*"|"-"=>Some("*"),
+    match s.trim().to_lowercase().as_str(){
+        ""|"*"|"-"|"не указана"=>Some("*"),
         "linux"|"gnu/linux"=>Some("linux"),
         "macos"|"mac os"|"mac os x"|"os x"|"mac_os_x"|"os_x"=>Some("macos"),
         _=>None,
@@ -179,12 +179,30 @@ fn matches_version(observed:&str,rule:&str,cpe:&str)->bool{
     lo.is_none_or(|(v,inc)|app_cve::compare(observed,v).is_some_and(|o|o==Greater||inc&&o==Equal))
         &&hi.is_none_or(|(v,inc)|app_cve::compare(observed,v).is_some_and(|o|o==Less||inc&&o==Equal))
 }
+// The BDU identifier vocabulary differs from NVD CPE. These are exact
+// publisher keys verified in the official export, not fuzzy name matching.
+// Keep server/client and consumer/enterprise product variants distinct.
+fn bdu_identity<'a>(vendor:&'a str,product:&'a str)->(&'a str,&'a str){
+    match (vendor,product){
+        ("google_inc","google_chrome")=>("google","chrome"),
+        ("mozilla_corp."|"mozilla_corp","firefox")=>("mozilla","firefox"),
+        ("the_openbsd_project","openssh_server")=>("openbsd","openssh_server"),
+        ("opera_software_asa","opera")=>("opera","opera_browser"),
+        ("python_software_foundation","python")=>("python","python"),
+        ("the_document_foundation","libreoffice")=>("libreoffice","libreoffice"),
+        ("microsoft_corp"|"microsoft_corp.","onedrive")=>("microsoft","onedrive"),
+        ("сообщество_свободного_программного_обеспечения","linux")=>("linux","linux_kernel"),
+        ("сообщество_свободного_программного_обеспечения","debian_gnu\\/linux")=>("debian","debian_linux"),
+        _=>(vendor,product),
+    }
+}
 fn software_rule(s:&Software)->Option<(String,String,String,&'static str,String,String)>{
-    let cpe=s.bducpe.trim().to_ascii_lowercase();
+    let cpe=s.bducpe.trim().to_lowercase();
     let p=cpe.split(':').collect::<Vec<_>>();
     if p.len()!=13||p[0]!="bducpe"||p[1]!="1.0"||!matches!(p[2],"a"|"o"){return None}
     let key=|s:&str|!s.is_empty()&&s.len()<=150&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'));
-    if !key(p[3])||!key(p[4])||[6,7,8,9,11,12].iter().any(|&n|!matches!(p[n],"*"|"-")){return None}
+    let (vendor,product)=bdu_identity(p[3],p[4]);
+    if !key(vendor)||!key(product)||[6,7,8,9,11,12].iter().any(|&n|!matches!(p[n],"*"|"-")){return None}
     let target=scope(p[10])?;let platform=scope(&s.platform)?;
     if target!="*"&&platform!="*"&&target!=platform{return None}
     let platform=if target!="*"{target}else{platform};
@@ -192,7 +210,7 @@ fn software_rule(s:&Software)->Option<(String,String,String,&'static str,String,
     let version=s.version.trim().to_lowercase();
     let version=if version.is_empty()&&p[5]!="*"{p[5].to_owned()}else{version};
     version_bounds(&version)?;
-    Some((p[3].into(),p[4].into(),p[2].into(),platform,version,p[5].into()))
+    Some((vendor.into(),product.into(),p[2].into(),platform,version,p[5].into()))
 }
 fn index(c:&Connection,digest:&str)->R<usize>{
     if c.query_row("SELECT digest FROM bdu_app_meta WHERE id=1",[],|r|r.get::<_,String>(0)).optional()?.as_deref()==Some(digest){return Ok(0)}
@@ -256,6 +274,9 @@ fn observed(i:&Inventory)->BTreeSet<Observed>{
             }
         }
     }else{
+        if i.distro_id.as_deref()==Some("debian"){
+            if let Some(v)=i.distro_version.as_deref(){add("debian","debian_linux","o","Debian GNU/Linux",v,v);}
+        }
         for p in &i.packages{
             let (name,v)=match p.source.as_str(){
                 "rpm"=>(p.name.rsplit_once('.').map(|x|x.0).unwrap_or(&p.name),rpm_upstream(&p.version)),
@@ -268,7 +289,12 @@ fn observed(i:&Inventory)->BTreeSet<Observed>{
             };
             let Some(v)=v else{continue};
             let alias=p.source_package.as_deref().unwrap_or(name);
+            if name=="openssh-server"{add("openbsd","openssh_server","a",&p.name,v,&p.version);}
+            if p.source=="apt"&&alias=="linux"&&name.starts_with("linux-image-"){
+                add("linux","linux_kernel","o",&p.name,v,&p.version);continue
+            }
             let Some((vendor,product))=rpm_identity(alias).or_else(||rpm_identity(name)).or_else(||match alias{"apache2"=>Some(("apache","http_server")),"openssh-server"|"openssh-client"=>Some(("openbsd","openssh")),_=>None})else{continue};
+            if product=="linux_kernel"&&!matches!(name,"kernel"|"kernel-core"){continue}
             add(vendor,product,if product=="linux_kernel"{"o"}else{"a"},&p.name,v,&p.version);
         }
     }
@@ -369,6 +395,15 @@ mod tests{
         assert!(!matches_version("1.0beta","до 2.0","*"));
         let sw=|cpe:&str,platform:&str|Software{bducpe:cpe.into(),platform:platform.into(),version:"1.2".into(),..Default::default()};
         assert!(software_rule(&sw("bducpe:1.0:a:mozilla:firefox:*:*:*:*:*:macos:*:*","macOS")).is_some());
+        let chrome=software_rule(&sw("bducpe:1.0:a:google_inc:google_chrome:*:*:*:*:*:*:*:*","Не указана")).unwrap();
+        assert_eq!((&*chrome.0,&*chrome.1,chrome.3),("google","chrome","*"));
+        let linux=software_rule(&sw("bducpe:1.0:o:сообщество_свободного_программного_обеспечения:linux:*:*:*:*:*:*:*:*","Не указана")).unwrap();
+        assert_eq!((&*linux.0,&*linux.1,&*linux.2),("linux","linux_kernel","o"));
+        let onedrive=software_rule(&sw("bducpe:1.0:a:microsoft_corp:onedrive:*:*:*:*:*:macos:*:*","MacOS")).unwrap();
+        assert_eq!((&*onedrive.0,&*onedrive.1),("microsoft","onedrive"));
+        let server=software_rule(&sw("bducpe:1.0:a:the_openbsd_project:openssh_server:*:*:*:*:*:*:*:*","Не указана")).unwrap();
+        assert_eq!((&*server.0,&*server.1),("openbsd","openssh_server"));
+        assert!(software_rule(&sw("bducpe:1.0:a:the_openbsd_project:openssh_server:*:*:*:*:*:*:*:*","64-bit")).is_none());
         assert!(software_rule(&sw("bducpe:1.0:a:mozilla:firefox:*:*:*:*:*:linux:*:*","macOS")).is_none());
         assert!(software_rule(&sw("bducpe:1.0:a:mozilla:firefox:*:*:*:*:*:windows:*:*","")).is_none());
         assert!(software_rule(&sw("bducpe:1.0:a:mozilla:firefox:*:*:*:*:*:*:x86:*","")).is_none());
@@ -378,7 +413,9 @@ mod tests{
           "mac_apps":[{"name":"Firefox","scope":"global","relative_path":"Firefox.app","bundle_id":"org.mozilla.firefox","short_version":"120.0.1","signature":"signed_metadata","origin":"unattributed","store_receipt":false},
           {"name":"Firefox clone","scope":"global","relative_path":"Firefox clone.app","bundle_id":"org.mozilla.firefox","short_version":"120.0.1","signature":"ad_hoc","origin":"unattributed","store_receipt":false}]})).expect("fixture");
         let p=observed(&i);assert_eq!(p.len(),1);let x=p.iter().next().unwrap();assert_eq!((&*x.vendor,&*x.product,&*x.version),("mozilla","firefox","120.0.1"));
-        i.platform=Platform::Linux;i.packages=serde_json::from_value(json!([{"source":"rpm","name":"firefox.x86_64","version":"0:120.0.1-1.fc43","source_package":"firefox"},{"source":"rpm","name":"unknown.x86_64","version":"0:1.0-1.fc43"}])).unwrap();
-        let p=observed(&i);assert_eq!(p.len(),1);let x=p.iter().next().unwrap();assert_eq!((&*x.vendor,&*x.product,&*x.version),("mozilla","firefox","120.0.1"));
+        i.platform=Platform::Linux;i.packages=serde_json::from_value(json!([{"source":"rpm","name":"firefox.x86_64","version":"0:120.0.1-1.fc43","source_package":"firefox"},{"source":"rpm","name":"unknown.x86_64","version":"0:1.0-1.fc43"},{"source":"rpm","name":"openssh-clients.x86_64","version":"0:8.1-1.fc43","source_package":"openssh"},{"source":"rpm","name":"openssh-server.x86_64","version":"0:8.1-1.fc43","source_package":"openssh"}])).unwrap();
+        let p=observed(&i);assert!(p.iter().any(|x|x.vendor=="mozilla"&&x.product=="firefox"&&x.version=="120.0.1"));
+        assert_eq!(p.iter().filter(|x|x.product=="openssh_server").map(|x|x.name.as_str()).collect::<Vec<_>>(),vec!["openssh-server.x86_64"]);
+        assert!(!p.iter().any(|x|x.name=="unknown.x86_64"));
     }
 }
