@@ -14,6 +14,7 @@ use uuid::Uuid;
 #[path="isec-server/registry.rs"] mod registry;
 #[path="isec-server/policy.rs"] mod policy;
 #[path="isec-server/risk.rs"] mod risk;
+#[path="isec-server/bdu.rs"] mod bdu;
 #[path="isec-server/app_cve.rs"] mod app_cve;
 #[path="isec-server/sources.rs"] mod sources;
 
@@ -231,6 +232,8 @@ fn operator_routes()->Router<App>{
         .route("/api/v1/admin/audit",get(audit_log))
         .route("/api/v1/admin/vulnerability-feed",get(feed_status).post(feed_refresh))
         .route("/api/v1/admin/risk-feeds",get(risk_status).post(risk_refresh))
+        .route("/api/v1/admin/bdu",get(bdu::catalog))
+        .route("/api/v1/admin/bdu/{id}",get(bdu::detail))
         .route("/api/v1/admin/sources",get(sources::list))
         .route("/api/v1/admin/sources/{id}/settings",post(sources::settings))
         .route("/api/v1/admin/sources/{id}/refresh",post(sources::refresh))
@@ -312,9 +315,9 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
             "sync-apple"=>{if args.next().is_some(){return Err("unexpected arguments".into())}apple_advisory::refresh(apple_advisory::cache_path(std::path::Path::new(&path)),&vulnerability::SyncState::new(true)).await.map_err(|e|e.to_string())?;return Ok(())},
             "probe-apple"=>{if args.next().is_some(){return Err("unexpected arguments".into())}apple_advisory::probe().await.map_err(|e|e.to_string())?;return Ok(())},
             "import-apple"=>{let dir=args.next().ok_or("Apple fixture directory required")?;if args.next().is_some(){return Err("unexpected arguments".into())}apple_advisory::import_dir(std::path::Path::new(&dir),&apple_advisory::cache_path(std::path::Path::new(&path))).map_err(|e|e.to_string())?;return Ok(())},
-            "sync-risk"=>{let key=args.next().ok_or("sync-risk kev|epss|exploitdb|nvd:modified|nvd:YEAR")?;if args.next().is_some(){return Err("unexpected arguments".into())}let n=risk::sync_now(risk::cache_path(std::path::Path::new(&path)),&key).await.map_err(|e|e.to_string())?;println!("Synchronized {n} records for {key}");return Ok(())},
+            "sync-risk"=>{let key=args.next().ok_or("sync-risk kev|epss|exploitdb|bdu|nvd:modified|nvd:YEAR")?;if args.next().is_some(){return Err("unexpected arguments".into())}let n=risk::sync_now(risk::cache_path(std::path::Path::new(&path)),&key).await.map_err(|e|e.to_string())?;println!("Synchronized {n} records for {key}");return Ok(())},
             "import-risk"=>{let target=risk::cache_path(std::path::Path::new(&path));let a:Vec<_>=args.collect();
-                let n=match a.as_slice(){[kind,file] if kind=="kev"=>risk::import_kev(&target,std::path::Path::new(file)),[kind,file] if kind=="epss"=>risk::import_epss(&target,std::path::Path::new(file)),[kind,file] if kind=="exploitdb"=>risk::import_exploitdb(&target,std::path::Path::new(file)),[kind,label,gz,meta] if kind=="nvd"=>risk::import_nvd(&target,label,std::path::Path::new(gz),std::path::Path::new(meta)),_=>return Err("import-risk kev|epss|exploitdb FILE; import-risk nvd YEAR|modified JSON.GZ META".into())}.map_err(|e|e.to_string())?;
+                let n=match a.as_slice(){[kind,file] if kind=="kev"=>risk::import_kev(&target,std::path::Path::new(file)),[kind,file] if kind=="epss"=>risk::import_epss(&target,std::path::Path::new(file)),[kind,file] if kind=="exploitdb"=>risk::import_exploitdb(&target,std::path::Path::new(file)),[kind,file] if kind=="bdu"=>bdu::import(&target,std::path::Path::new(file)),[kind,label,gz,meta] if kind=="nvd"=>risk::import_nvd(&target,label,std::path::Path::new(gz),std::path::Path::new(meta)),_=>return Err("import-risk kev|epss|exploitdb|bdu FILE; import-risk nvd YEAR|modified JSON.GZ META".into())}.map_err(|e|e.to_string())?;
                 println!("Imported {n} risk records");return Ok(())},
             "import-osv"=>{let archive=args.next().ok_or("archive path required")?;if args.next().is_some(){return Err("unexpected arguments".into())}vulnerability::import_archive(std::path::Path::new(&archive),&cache).map_err(|e|e.to_string())?;return Ok(())},
             _=>return Err("unknown server command".into())

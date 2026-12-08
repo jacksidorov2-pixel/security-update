@@ -353,7 +353,7 @@ with tempfile.TemporaryDirectory() as work:
         assert portal('/api/v1/admin/policies',token=ADMIN)['groups']==[]
         assert portal('/api/v1/admin/risk-feeds',token=ADMIN)['enabled'] is False
         portal('/api/v1/admin/risk-feeds',status=401)
-        assert {x['id'] for x in portal('/api/v1/admin/sources',token=ADMIN)['items']}=={'canonical','debian','rhel','rpm','apple','kev','epss','exploitdb','nvd:modified','nvd:annual'}
+        assert {x['id'] for x in portal('/api/v1/admin/sources',token=ADMIN)['items']}=={'canonical','debian','rhel','rpm','apple','kev','epss','exploitdb','bdu','nvd:modified','nvd:annual'}
         portal('/api/v1/admin/sources',status=401)
         portal('/api/v1/admin/policies',status=401)
         portal('/api/v1/admin/agents',status=401)
@@ -366,7 +366,7 @@ with tempfile.TemporaryDirectory() as work:
         else:
             raise AssertionError('operator TLS socket accepted plaintext HTTP')
         for path in ['/', '/app.js', '/style.css', '/api/v1/admin/devices',
-                     '/api/v1/admin/enrollment-keys', '/api/v1/admin/agents', '/api/v1/admin/agents/releases', '/api/v1/admin/policies', '/api/v1/admin/policies/test/run', '/api/v1/admin/audit', '/api/v1/admin/devices/test/patches', '/api/v1/admin/vulnerability-feed', '/api/v1/admin/risk-feeds', '/api/v1/admin/sources', '/api/v1/admin/sources/epss/settings', '/api/v1/admin/sources/epss/refresh', '/api/v1/admin/sources/exploitdb/settings', '/api/v1/admin/sources/exploitdb/refresh', '/api/v1/admin/devices/test/releases']:
+                     '/api/v1/admin/enrollment-keys', '/api/v1/admin/agents', '/api/v1/admin/agents/releases', '/api/v1/admin/policies', '/api/v1/admin/policies/test/run', '/api/v1/admin/audit', '/api/v1/admin/devices/test/patches', '/api/v1/admin/vulnerability-feed', '/api/v1/admin/risk-feeds', '/api/v1/admin/sources', '/api/v1/admin/sources/epss/settings', '/api/v1/admin/sources/epss/refresh', '/api/v1/admin/sources/exploitdb/settings', '/api/v1/admin/sources/exploitdb/refresh', '/api/v1/admin/bdu', '/api/v1/admin/bdu/BDU:2025-00001', '/api/v1/admin/devices/test/releases']:
             tls(path, token=ADMIN, status=404)
         tls('/api/v1/admin/enrollment-keys', token=ADMIN, body={}, status=404)
         tls('/api/v1/ingest/findings', token=INGEST, body={}, status=404)

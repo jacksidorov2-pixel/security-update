@@ -19,7 +19,7 @@ type ErrBox=Box<dyn std::error::Error+Send+Sync>;
 type R<T>=Result<T,ErrBox>;
 
 pub(super) fn cache_path(db:&FsPath)->PathBuf{let mut p=db.as_os_str().to_os_string();p.push(".risk.sqlite");PathBuf::from(p)}
-fn open(path:&FsPath)->R<Connection>{
+pub(super) fn open(path:&FsPath)->R<Connection>{
     let c=Connection::open(path)?;
     c.busy_timeout(Duration::from_secs(10))?;
     c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
@@ -30,9 +30,10 @@ fn open(path:&FsPath)->R<Connection>{
     c.execute_batch("CREATE TABLE IF NOT EXISTS exploitdb(cve TEXT NOT NULL,edb_id INTEGER NOT NULL,verified INTEGER NOT NULL,PRIMARY KEY(cve,edb_id));
     CREATE TABLE IF NOT EXISTS nvd_exploit_refs(cve TEXT PRIMARY KEY,tagged INTEGER NOT NULL);")?;
     app_cve::initialize(&c)?;
+    bdu::initialize(&c)?;
     Ok(c)
 }
-fn read(path:&FsPath)->R<Connection>{
+pub(super) fn read(path:&FsPath)->R<Connection>{
     let c=Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;c.busy_timeout(Duration::from_secs(3))?;Ok(c)
 }
 #[derive(Clone,Debug,Serialize)]struct Meta{checked_at:i64,source_date:Option<String>,records:i64,digest:Option<String>}
@@ -40,16 +41,16 @@ fn metas(c:&Connection)->R<BTreeMap<String,Meta>>{
     let mut q=c.prepare("SELECT source,checked_at,source_date,records,digest FROM risk_meta")?;
     let rows=q.query_map([],|r|Ok((r.get(0)?,Meta{checked_at:r.get(1)?,source_date:r.get(2)?,records:r.get(3)?,digest:r.get(4)?})))?.collect::<Result<BTreeMap<_,_>,_>>()?;Ok(rows)
 }
-fn metadata(c:&Connection,source:&str,date:Option<&str>,records:usize,digest:Option<&str>)->R<()>{
+pub(super) fn metadata(c:&Connection,source:&str,date:Option<&str>,records:usize,digest:Option<&str>)->R<()>{
     c.execute("INSERT INTO risk_meta(source,checked_at,source_date,records,digest) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(source) DO UPDATE SET checked_at=excluded.checked_at,source_date=excluded.source_date,records=excluded.records,digest=excluded.digest",params![source,now(),date,records,digest])?;Ok(())
 }
-fn cve_year(s:&str)->Option<u32>{
+pub(super) fn cve_year(s:&str)->Option<u32>{
     let rest=s.strip_prefix("CVE-")?;let (year,n)=rest.split_once('-')?;
     if year.len()!=4||!(4..=19).contains(&n.len())||!year.bytes().all(|c|c.is_ascii_digit())||!n.bytes().all(|c|c.is_ascii_digit()){return None}
     let year:u32=year.parse().ok()?;(1999..=2099).contains(&year).then_some(year)
 }
 fn leap(y:i64)->bool{y%4==0&&(y%100!=0||y%400==0)}
-fn date_epoch(s:&str)->Option<i64>{
+pub(super) fn date_epoch(s:&str)->Option<i64>{
     let mut parts=s.split('-');let y:i64=parts.next()?.parse().ok()?;let m:usize=parts.next()?.parse().ok()?;let d:i64=parts.next()?.parse().ok()?;
     if parts.next().is_some()||s.len()!=10||!(1970..=2100).contains(&y)||!(1..=12).contains(&m){return None}
     let months=[31,if leap(y){29}else{28},31,30,31,30,31,31,30,31,30,31];
@@ -72,7 +73,7 @@ fn current_year()->u32{
 }
 fn checked(meta:Option<&Meta>,max:i64)->bool{meta.is_some_and(|m|now().saturating_sub(m.checked_at)<=max)}
 fn finite(v:f64,limit:f64)->bool{v.is_finite()&&(0.0..=limit).contains(&v)}
-fn bounded_file(path:&FsPath,limit:u64)->R<std::fs::File>{
+pub(super) fn bounded_file(path:&FsPath,limit:u64)->R<std::fs::File>{
     let f=std::fs::File::open(path)?;let m=f.metadata()?;if !m.is_file()||m.len()>limit{return Err("risk source file is not a bounded regular file".into())}Ok(f)
 }
 #[derive(Deserialize)]#[serde(rename_all="camelCase")]
@@ -251,13 +252,13 @@ pub(super) fn import_nvd(path:&FsPath,label:&str,gz:&FsPath,meta_path:&FsPath)->
     tx.execute("UPDATE nvd_app_generation SET revision=revision+1 WHERE id=1",[])?;tx.commit()?;Ok(n)
 }
 #[derive(Clone)]pub(super) struct StateHandle{pub path:PathBuf,enabled:bool,queued:Arc<Mutex<BTreeSet<String>>>,activity:Arc<Mutex<BTreeMap<String,Value>>>,intervals:Arc<Mutex<BTreeMap<String,i64>>>,wake:Arc<tokio::sync::Notify>,writer:Arc<tokio::sync::Mutex<()>>,pub exploit_epss_threshold:f64}
-const SOURCES:[&str;5]=["kev","epss","nvd:modified","exploitdb","nvd:annual"];
+const SOURCES:[&str;6]=["kev","epss","nvd:modified","exploitdb","bdu","nvd:annual"];
 impl StateHandle{
-    pub(super) fn new(path:PathBuf,enabled:bool)->Self{Self{path,enabled,queued:Default::default(),activity:Default::default(),intervals:Arc::new(Mutex::new(BTreeMap::from([("kev".into(),DAY),("epss".into(),DAY),("nvd:modified".into(),6*3600),("nvd:annual".into(),7*DAY),("exploitdb".into(),DAY)]))),wake:Arc::new(tokio::sync::Notify::new()),writer:Default::default(),exploit_epss_threshold:0.20}}
+    pub(super) fn new(path:PathBuf,enabled:bool)->Self{Self{path,enabled,queued:Default::default(),activity:Default::default(),intervals:Arc::new(Mutex::new(BTreeMap::from([("kev".into(),DAY),("epss".into(),DAY),("nvd:modified".into(),6*3600),("nvd:annual".into(),7*DAY),("exploitdb".into(),DAY),("bdu".into(),DAY)]))),wake:Arc::new(tokio::sync::Notify::new()),writer:Default::default(),exploit_epss_threshold:0.20}}
     pub(super) fn set_interval(&self,source:&str,seconds:i64){if let Ok(mut m)=self.intervals.lock(){m.insert(source.to_owned(),seconds);}self.wake.notify_waiters()}
     fn interval(&self,source:&str)->i64{self.intervals.lock().ok().and_then(|m|m.get(source).copied()).unwrap_or(DAY)}
     fn change(&self,source:&str,feed:&str,phase:&str,error:Option<String>){if let Ok(mut a)=self.activity.lock(){let previous=a.get(source).cloned().unwrap_or(Value::Null);let attempt_at=if phase=="downloading"{json!(now())}else{previous["attempt_at"].clone()};a.insert(source.to_owned(),json!({"phase":phase,"feed":feed,"error":error,"at":now(),"attempt_at":attempt_at}));}}
-    pub(super) fn request(&self)->bool{self.request_many(&SOURCES[..4])}
+    pub(super) fn request(&self)->bool{self.request_many(&SOURCES[..5])}
     pub(super) fn request_one(&self,source:&str)->bool{if !SOURCES.contains(&source){return false}self.request_many(&[source])}
     fn request_many(&self,sources:&[&str])->bool{
         if !self.enabled{return false}let Ok(mut q)=self.queued.lock()else{return false};
@@ -274,9 +275,9 @@ impl StateHandle{
         let activity=self.activity.lock().map(|a|a.clone()).unwrap_or_default();let queued=self.queued.lock().map(|q|q.clone()).unwrap_or_default();
         let years=(2002..=current_year()).filter(|y|m.contains_key(&format!("nvd:{y}"))).count();
         let indexed=(2002..=current_year()).filter(|y|m.contains_key(&format!("{}{y}",app_cve::INDEX_PREFIX))).count();
-        let sources=["kev","epss","nvd:modified","exploitdb"].into_iter().map(|key|{
+        let sources=["kev","epss","nvd:modified","exploitdb","bdu"].into_iter().map(|key|{
             let current=m.get(key);let phase=activity.get(key).cloned().unwrap_or(json!({"phase":if !self.enabled{"disabled"}else if current.is_some(){"ready"}else{"pending"}}));
-            (key.to_owned(),json!({"metadata":current,"activity":phase,"queued":queued.contains(key),"interval_hours":self.interval(key)/3600,"fresh":if key=="epss"{epss_fresh(current)}else if key=="nvd:modified"{checked(current,7*DAY)}else{checked(current,3*DAY)}}))
+            (key.to_owned(),json!({"metadata":current,"activity":phase,"queued":queued.contains(key),"interval_hours":self.interval(key)/3600,"tls_unverified":key=="bdu"&&bdu::insecure(),"fresh":if key=="epss"{epss_fresh(current)}else if key=="nvd:modified"{checked(current,7*DAY)}else{checked(current,3*DAY)}}))
         }).collect::<BTreeMap<_,_>>();
         let annual=m.iter().filter(|(k,_)|k.starts_with("nvd:")&&k.as_str()!="nvd:modified").map(|(k,v)|(k.clone(),v)).collect::<BTreeMap<_,_>>();
         json!({"enabled":self.enabled,"exploit_epss_threshold":self.exploit_epss_threshold,"queued":!queued.is_empty(),"queued_sources":queued,"sources":sources,"annual_interval_hours":self.interval("nvd:annual")/3600,"nvd_years_loaded":years,"nvd_years_indexed":indexed,"nvd_years_total":current_year()-2002+1,"annual_activity":activity.get("nvd:annual"),"years":annual})
@@ -307,6 +308,13 @@ async fn sync_kind(state:&StateHandle,client:&reqwest::Client,key:&str,activity:
         state.change(activity,key,"importing",None);let _writer=state.writer.lock().await;
         let kev=key=="kev";return tokio::task::spawn_blocking(move||if kev{import_kev(&path,f.path())}else{import_epss(&path,f.path())}).await?
     }
+    if key=="bdu"{
+        // A separate HTTP client with no redirects, no credentials and one fixed public URL.
+        let bdu_client=bdu::client()?;
+        let f=download(state,activity,&bdu_client,bdu::URL,bdu::MAX_ZIP).await?;
+        state.change(activity,key,"importing",None);let _writer=state.writer.lock().await;
+        return tokio::task::spawn_blocking(move||bdu::import(&path,f.path())).await?
+    }
     if key=="exploitdb"{
         let f=match download(state,activity,client,EDB_URL,64*1024*1024).await{Ok(f)=>f,Err(_)=>download(state,activity,client,EDB_KALI,64*1024*1024).await?};
         state.change(activity,key,"importing",None);let _writer=state.writer.lock().await;
@@ -328,7 +336,7 @@ async fn sync_kind(state:&StateHandle,client:&reqwest::Client,key:&str,activity:
 }
 
 pub(super) async fn sync_now(path:PathBuf,key:&str)->R<usize>{
-    if !matches!(key,"kev"|"epss"|"nvd:modified"|"exploitdb")&&key.strip_prefix("nvd:").and_then(nvd_label).is_none(){return Err("unknown public risk source".into())}
+    if !matches!(key,"kev"|"epss"|"nvd:modified"|"exploitdb"|"bdu")&&key.strip_prefix("nvd:").and_then(nvd_label).is_none(){return Err("unknown public risk source".into())}
     let state=StateHandle::new(path,true);let client=client()?;sync_kind(&state,&client,key,key).await
 }
 async fn sync_one(state:&StateHandle,client:&reqwest::Client,key:&str,activity_key:&str){
@@ -364,13 +372,13 @@ pub(super) async fn maintain(state:StateHandle){
     let Ok(client)=client()else{eprintln!("risk sync HTTP client initialization failed");return};
     // Independent downloads, a single local database writer, no minute-long
     // sleep between historical files. Failed endpoints still back off an hour.
-    tokio::join!(periodic(&state,&client,"kev"),periodic(&state,&client,"epss"),periodic(&state,&client,"nvd:modified"),periodic(&state,&client,"exploitdb"),annual(&state,&client));
+    tokio::join!(periodic(&state,&client,"kev"),periodic(&state,&client,"epss"),periodic(&state,&client,"nvd:modified"),periodic(&state,&client,"exploitdb"),periodic(&state,&client,"bdu"),annual(&state,&client));
 }
 
 #[derive(Clone,Debug,Serialize)]pub(super) struct Cvss{score:f64,version:String,vector:String,source:String,metric_type:String,modified:String}
 #[derive(Clone,Debug,Serialize)]pub(super) struct Epss{score:f64,percentile:f64,score_date:Option<String>}
 #[derive(Clone,Debug,Serialize)]pub(super) struct Kev{date_added:String,due_date:String,ransomware:Option<String>,triage:Option<String>}
-#[derive(Clone,Debug,Default)]pub(super) struct Info{cvss:Option<Cvss>,epss:Option<Epss>,kev:Option<Kev>,kev_fresh:bool,epss_fresh:bool,cvss_fresh:bool,nvd_covered:bool,exploit:ExploitInfo}
+#[derive(Clone,Debug,Default)]pub(super) struct Info{cvss:Option<Cvss>,epss:Option<Epss>,kev:Option<Kev>,kev_fresh:bool,epss_fresh:bool,cvss_fresh:bool,nvd_covered:bool,exploit:ExploitInfo,bdu:Vec<bdu::Link>,bdu_fresh:bool}
 #[derive(Clone,Debug,Default)]struct ExploitInfo{verified_id:Option<i64>,review_id:Option<i64>,edb_checked:Option<i64>,edb_fresh:bool,nvd_tagged:Option<i64>,nvd_checked:Option<i64>,nvd_fresh:bool}
 impl ExploitInfo{
     fn status(&self)->&'static str{
@@ -391,6 +399,7 @@ pub(super) fn lookup(path:&FsPath,ids:&BTreeSet<String>)->BTreeMap<String,Info>{
     let sql=format!("SELECT n.score,n.version,n.vector,n.source,n.metric_type,n.modified,n.seen_at,e.score,e.percentile,k.date_added,k.due_date,k.ransomware,k.triage,n.status,{catalog_sql},{refs_sql} FROM (SELECT ?1 AS id) x LEFT JOIN nvd n ON n.cve=x.id LEFT JOIN epss e ON e.cve=x.id LEFT JOIN kev k ON k.cve=x.id");
     let Ok(mut q)=tx.prepare(&sql)else{return result};
     let edb_checked=meta.get("exploitdb").map(|m|m.checked_at);let edb_fresh=edb&&checked(meta.get("exploitdb"),3*DAY);
+    let mut bdu_links=bdu::lookup(&tx,ids);let bdu_fresh=checked(meta.get("bdu"),3*DAY);
     for id in ids{
         let annual=cve_year(id).and_then(|y|meta.get(&format!("nvd:{}",y.max(2002))));
         let covered=annual.is_some();
@@ -401,9 +410,9 @@ pub(super) fn lookup(path:&FsPath,ids:&BTreeSet<String>)->BTreeMap<String,Info>{
             let kev=if let Some(date_added)=r.get::<_,Option<String>>(9)?{Some(Kev{date_added,due_date:r.get(10)?,ransomware:r.get(11)?,triage:r.get(12)?})}else{None};
             let cvss_fresh=checked(annual,7*DAY)||seen.is_some_and(|t|now().saturating_sub(t)<=7*DAY);
             let rejected=r.get::<_,Option<String>>(13)?.is_some_and(|s|s.eq_ignore_ascii_case("Rejected"));
-            Ok(Info{cvss,epss,kev,kev_fresh,epss_fresh:ef,cvss_fresh,nvd_covered:(covered||seen.is_some())&&cvss_fresh,exploit:if rejected{ExploitInfo::default()}else{ExploitInfo{verified_id:r.get(14)?,review_id:r.get(15)?,edb_checked,edb_fresh,nvd_tagged:r.get(16)?,nvd_checked:seen,nvd_fresh:cvss_fresh}}})
+            Ok(Info{cvss,epss,kev,kev_fresh,epss_fresh:ef,cvss_fresh,nvd_covered:(covered||seen.is_some())&&cvss_fresh,exploit:if rejected{ExploitInfo::default()}else{ExploitInfo{verified_id:r.get(14)?,review_id:r.get(15)?,edb_checked,edb_fresh,nvd_tagged:r.get(16)?,nvd_checked:seen,nvd_fresh:cvss_fresh}},bdu:vec![],bdu_fresh:false})
         });
-        if let Ok(v)=row{result.insert(id.clone(),v);}
+        if let Ok(mut v)=row{v.bdu=bdu_links.remove(id).unwrap_or_default();v.bdu_fresh=bdu_fresh;result.insert(id.clone(),v);}
     }result
 }
 pub(super) fn app_generation(path:&FsPath)->Option<i64>{
@@ -429,7 +438,7 @@ pub(super) fn describe(info:Option<&Info>,vendor:&str,threshold:f64)->Value{
     json!({"priority":priority,"reason":reason,"cvss":i.cvss,"cvss_status":if i.cvss.is_some(){if i.cvss_fresh{"fresh"}else{"stale"}}else if i.nvd_covered{"not_scored"}else{"not_loaded"},
         "epss":i.epss,"epss_status":if i.epss.is_some(){if i.epss_fresh{"fresh"}else{"stale"}}else if i.epss_fresh{"not_scored"}else{"not_loaded"},
         "kev":if i.kev.is_some(){Some(true)}else if i.kev_fresh{Some(false)}else{None},"kev_details":i.kev,"kev_status":if i.kev_fresh{"fresh"}else if i.kev.is_some(){"stale"}else{"not_loaded"},
-        "public_exploit":{"status":i.exploit.status(),"verified_edb_id":i.exploit.verified_id,"review_edb_id":i.exploit.review_id,"edb_checked_at":i.exploit.edb_checked,"edb_fresh":i.exploit.edb_fresh,"nvd_tagged_references":i.exploit.nvd_tagged,"nvd_checked_at":i.exploit.nvd_checked,"nvd_fresh":i.exploit.nvd_fresh,
+        "bdu":{"links":i.bdu,"fresh":i.bdu_fresh},"public_exploit":{"status":i.exploit.status(),"verified_edb_id":i.exploit.verified_id,"review_edb_id":i.exploit.review_id,"edb_checked_at":i.exploit.edb_checked,"edb_fresh":i.exploit.edb_fresh,"nvd_tagged_references":i.exploit.nvd_tagged,"nvd_checked_at":i.exploit.nvd_checked,"nvd_fresh":i.exploit.nvd_fresh,
             "high_epss":ep.is_some_and(|v|v>=threshold),"epss_threshold":threshold,"combined":i.exploit.verified_id.is_some()&&ep.is_some_and(|v|v>=threshold)}})
 }
 pub(super) fn enrich_assessment(path:&FsPath,assessment:&mut Value,threshold:f64){
