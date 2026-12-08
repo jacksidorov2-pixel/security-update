@@ -118,14 +118,14 @@ pub(super) fn import_epss(path:&FsPath,source:&FsPath)->R<usize>{
     metadata(&tx,"epss",Some(&date),n,None)?;tx.commit()?;Ok(n)
 }
 /// Only the public catalog CSV is imported, never paths, titles, URLs or exploit code.
-pub(super) fn import_exploitdb(path:&FsPath,source:&FsPath,live:bool)->R<usize>{
+pub(super) fn import_exploitdb(path:&FsPath,source:&FsPath)->R<usize>{
     let mut file=bounded_file(source,64*1024*1024)?;
     let mut sha=Sha256::new();let mut buf=[0u8;65536];loop{let n=file.read(&mut buf)?;if n==0{break}sha.update(&buf[..n]);}let digest=release::hex(&sha.finalize());
     use std::io::Seek;
     file.rewind()?;
     let mut c=open(path)?;let tx=c.transaction()?;
     let old=metas(&tx)?.get("exploitdb").cloned();
-    if let Some(m)=old.as_ref().filter(|m|m.digest.as_deref()==Some(digest.as_str())&&(!live||m.records>=30_000)){
+    if let Some(m)=old.as_ref().filter(|m|m.digest.as_deref()==Some(digest.as_str())&&m.records>=30_000&&tx.query_row("SELECT COUNT(*) FROM exploitdb",[],|r|r.get::<_,i64>(0)).unwrap_or(0)>=1000){
         metadata(&tx,"exploitdb",m.source_date.as_deref(),m.records as usize,Some(&digest))?;let n=m.records as usize;tx.commit()?;return Ok(n)
     }
     let mut csv=csv::ReaderBuilder::new().flexible(false).from_reader(BufReader::new(file));
@@ -146,7 +146,7 @@ pub(super) fn import_exploitdb(path:&FsPath,source:&FsPath,live:bool)->R<usize>{
     }}
     let n=seen.len();
     if old.as_ref().and_then(|m|m.source_date.as_deref()).zip(newest.as_deref()).is_some_and(|(old,new)|new<old){return Err("older Exploit-DB catalog rejected".into())}
-    if n==0||links==0||(live&&(n<30_000||links<1_000))||old.as_ref().is_some_and(|m|m.records>=1000&&(n as i64)<m.records*8/10){return Err("incomplete Exploit-DB catalog".into())}
+    if n<30_000||links<1_000||newest.is_none()||old.as_ref().is_some_and(|m|m.records>=1000&&(n as i64)<m.records*8/10){return Err("incomplete Exploit-DB catalog".into())}
     metadata(&tx,"exploitdb",newest.as_deref(),n,Some(&digest))?;tx.commit()?;Ok(n)
 }
 // Deserialize the large yearly array one record at a time. The transaction
@@ -294,7 +294,7 @@ async fn sync_kind(state:&StateHandle,client:&reqwest::Client,key:&str,activity:
     if key=="exploitdb"{
         let f=match download(state,activity,client,EDB_URL,64*1024*1024).await{Ok(f)=>f,Err(_)=>download(state,activity,client,EDB_KALI,64*1024*1024).await?};
         state.change(activity,key,"importing",None);let _writer=state.writer.lock().await;
-        return tokio::task::spawn_blocking(move||import_exploitdb(&path,f.path(),true)).await?
+        return tokio::task::spawn_blocking(move||import_exploitdb(&path,f.path())).await?
     }
     let label=key.strip_prefix("nvd:").ok_or("unknown risk source")?.to_owned();
     nvd_label(&label).ok_or("invalid NVD year")?;

@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Probe official BDU XML export (no import or endpoint data)
         run: python3 tests/bdu_probe.py
-        timeout-minutes: 3
+        timeout-minutes: 4
   rpm-source-probe:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest

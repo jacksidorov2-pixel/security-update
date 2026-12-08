@@ -130,6 +130,10 @@ with tempfile.TemporaryDirectory() as work:
                 w=csv.writer(f)
                 w.writerow(['id','file','description','date_published','verified','codes'])
                 for i,verified,codes in entries:w.writerow([i,'unused','a quoted, description',today,verified,codes])
+                # Simulate full catalog size and links without including unrelated real CVEs.
+                if len(entries)==3:
+                    for n in range(30000):
+                        w.writerow([1000+n,'unused','fixture',today,0,'CVE-2099-'+str(10000+n) if n<1000 else ''])
         catalog([(100,1,ids[1]+';'+ids[2]+';'+ids[2]),(101,0,ids[3]),(102,1,'prefix-'+ids[4]+';'+ids[4]+'0')])
         run('import-risk','exploitdb',edb)
         a=call(vp);rows={r['cve']:r for r in a['items']}
@@ -147,10 +151,11 @@ with tempfile.TemporaryDirectory() as work:
         call(vp+'?exploit=bad',status=400)
         assert call(vp+'/'+ids[1])['risk']['public_exploit']['verified_edb_id']==100
         assert next(x for x in call(ap+'/'+id+'/view/vulnerabilities')['assessment']['items'] if x['cve']==ids[1])['risk']['public_exploit']['status']=='present'
-        assert next(x for x in call(sp)['items'] if x['id']=='exploitdb')['metadata']['records']==3
+        assert next(x for x in call(sp)['items'] if x['id']=='exploitdb')['metadata']['records']==30003
         # Duplicate IDs, malformed marker and incomplete data cannot erase the last-good snapshot.
         catalog([(100,1,ids[1]),(100,0,ids[4])]);run('import-risk','exploitdb',edb,ok=False)
         catalog([(100,'bad',ids[1])]);run('import-risk','exploitdb',edb,ok=False)
+        catalog([(100,1,ids[1])]);run('import-risk','exploitdb',edb,ok=False)
         assert call(vp+'?exploit=present')['total']==2
         # Configurable threshold, still only an analytical recommendation.
         p.terminate();p.wait(timeout=10)
