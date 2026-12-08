@@ -151,7 +151,7 @@ pub(super) async fn catalog(State(s):State<App>,h:HeaderMap,axum::extract::Query
     let v=tokio::task::spawn_blocking(move||->R<Value>{
         let c=super::risk::read(&path)?;
         let q=f.q.trim();
-        let term=format!("%{}%",q.replace('!','!!').replace('%',"!%").replace('_',"!_"));
+        let term=format!("%{}%",q.replace('!',"!!").replace('%',"!%").replace('_',"!_"));
         let predicate="(b.id LIKE ?1 ESCAPE '!' OR b.title LIKE ?1 ESCAPE '!' OR EXISTS(SELECT 1 FROM bdu_cves x WHERE x.bdu_id=b.id AND x.cve LIKE ?1 ESCAPE '!'))";
         let total:i64=c.query_row(&format!("SELECT COUNT(*) FROM bdu_records b WHERE {predicate}"),[&term],|r|r.get(0))?;
         let mut stmt=c.prepare(&format!("SELECT b.id,b.title,b.updated,(SELECT group_concat(cve, ', ') FROM bdu_cves x WHERE x.bdu_id=b.id) FROM bdu_records b WHERE {predicate} ORDER BY b.id DESC LIMIT 50 OFFSET ?2"))?;
