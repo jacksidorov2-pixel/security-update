@@ -132,18 +132,34 @@ pub(super) fn import_exploitdb(path:&FsPath,source:&FsPath)->R<usize>{
     let headers=csv.headers()?.clone();
     let col=|name:&str|->R<usize>{let mut a=headers.iter().enumerate().filter(|(_,v)|*v==name);let i=a.next().ok_or("Exploit-DB CSV column missing")?.0;if a.next().is_some(){return Err("duplicate Exploit-DB CSV column".into())}Ok(i)};
     let (id,verified,codes,date)=(col("id")?,col("verified")?,col("codes")?,col("date_published")?);
-    let mut seen=BTreeSet::new();let mut newest=None::<String>;let mut links=0usize;
-    tx.execute("DELETE FROM exploitdb",[])?;
-    {let mut q=tx.prepare("INSERT INTO exploitdb VALUES(?1,?2,?3)")?;
+    // The upstream CSV can contain multiple rows with the same EDB-ID.
+    // Equal facts are deduplicated; conflicting CVE sets/verification flags
+    // are preserved as review-only (never promote all links to verified).
+    let mut seen=BTreeMap::<u32,(BTreeSet<String>,bool,bool)>::new();let mut newest=None::<String>;let mut links=0usize;let mut rows=0usize;let mut duplicate_rows=0usize;
     for row in csv.records(){
-        let row=row?;if row.as_slice().len()>256*1024||seen.len()>=200_000{return Err("Exploit-DB CSV row/count exceeds limit".into())}
-        let n:u32=row[id].parse()?;if n==0||!seen.insert(n){return Err("duplicate or invalid Exploit-DB id".into())}
+        let row=row?;rows+=1;if row.as_slice().len()>256*1024||rows>200_000{return Err("Exploit-DB CSV row/count exceeds limit".into())}
+        let n:u32=row[id].parse()?;if n==0{return Err("invalid zero Exploit-DB id".into())}
         let verified=match &row[verified]{"1"=>true,"0"|""=>false,_=>return Err("invalid Exploit-DB verification marker".into())};
         let stamp=&row[date];if date_epoch(stamp).is_some()&&newest.as_deref().is_none_or(|d|stamp>d){newest=Some(stamp.to_owned());}
-        let ids:BTreeSet<_>=row[codes].split(';').map(str::trim).filter(|v|cve_year(v).is_some()).collect();
+        let ids:BTreeSet<_>=row[codes].split(';').map(str::trim).filter(|v|cve_year(v).is_some()).map(str::to_owned).collect();
         if ids.len()>256{return Err("Exploit-DB CVE list exceeds limit".into())}
-        for cve in ids{q.execute(params![cve,n,verified])?;links+=1;}
+        match seen.entry(n){
+            std::collections::btree_map::Entry::Vacant(e)=>{e.insert((ids,verified,false));}
+            std::collections::btree_map::Entry::Occupied(mut e)=>{
+                duplicate_rows+=1;let (old,flag,conflict)=e.get_mut();
+                if *old!=ids||*flag!=verified{*conflict=true;old.extend(ids);}
+                if old.len()>256{return Err("Exploit-DB aggregate CVE list exceeds limit".into())}
+            }
+        }
+    }
+    tx.execute("DELETE FROM exploitdb",[])?;
+    let mut conflicting_ids=0usize;
+    {let mut q=tx.prepare("INSERT INTO exploitdb VALUES(?1,?2,?3)")?;
+    for (n,(ids,verified,conflict)) in &seen{
+        if *conflict{conflicting_ids+=1}
+        for cve in ids{q.execute(params![cve,n,*verified&&!*conflict])?;links+=1;}
     }}
+    println!("Exploit-DB metadata: {rows} rows, {duplicate_rows} duplicate rows, {conflicting_ids} conflicting IDs (review only)");
     let n=seen.len();
     if old.as_ref().and_then(|m|m.source_date.as_deref()).zip(newest.as_deref()).is_some_and(|(old,new)|new<old){return Err("older Exploit-DB catalog rejected".into())}
     if n<30_000||links<1_000||newest.is_none()||old.as_ref().is_some_and(|m|m.records>=1000&&(n as i64)<m.records*8/10){return Err("incomplete Exploit-DB catalog".into())}

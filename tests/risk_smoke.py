@@ -157,6 +157,17 @@ with tempfile.TemporaryDirectory() as work:
         catalog([(100,'bad',ids[1])]);run('import-risk','exploitdb',edb,ok=False)
         catalog([(100,1,ids[1])]);run('import-risk','exploitdb',edb,ok=False)
         assert call(vp+'?exploit=present')['total']==2
+        # Real catalog may repeat identifiers. Conflicting rows never imply a verified match.
+        catalog([(100,1,ids[1]),(100,1,ids[4]),(101,1,ids[2])])
+        run('import-risk','exploitdb',edb)
+        a=call(vp);rows={r['cve']:r for r in a['items']}
+        assert rows[ids[1]]['risk']['public_exploit']['status']=='review'
+        assert rows[ids[4]]['risk']['public_exploit']['status']=='review'
+        assert rows[ids[2]]['risk']['public_exploit']['status']=='present'
+        catalog([(100,1,ids[1]+';'+ids[2]),(100,1,ids[2]+';'+ids[1]),(101,0,ids[3])])
+        run('import-risk','exploitdb',edb)
+        assert call(vp+'?exploit=present')['total']==2
+        assert call(vp+'?exploit=not_found')['total']==2
         # Configurable threshold, still only an analytical recommendation.
         p.terminate();p.wait(timeout=10)
         env['ISEC_EXPLOIT_EPSS_THRESHOLD']='0.10'
