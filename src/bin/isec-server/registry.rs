@@ -4,13 +4,13 @@ use axum::extract::Query;
 use isec_update_center::patch::{self,Plan,Update,PatchSource};
 use std::{cmp::Ordering,time::SystemTime};
 #[derive(Clone,PartialEq,Eq)]struct FileStamp{modified:SystemTime,size:u64}
-#[derive(Clone,Default,PartialEq,Eq)]pub(super) struct FeedStamp{canonical:Option<FileStamp>,debian:Option<FileStamp>,rhel:Option<FileStamp>,rpm:Option<FileStamp>,apple:Option<FileStamp>,nvd_app:Option<i64>}
+#[derive(Clone,Default,PartialEq,Eq)]pub(super) struct FeedStamp{canonical:Option<FileStamp>,debian:Option<FileStamp>,rhel:Option<FileStamp>,rpm:Option<FileStamp>,apple:Option<FileStamp>,nvd_app:Option<i64>,bdu_app:Option<i64>}
 fn file_stamp(path:&std::path::Path)->Option<FileStamp>{let m=std::fs::metadata(path).ok()?;Some(FileStamp{modified:m.modified().ok()?,size:m.len()})}
-pub(super) fn stamp(s:&App)->Option<FeedStamp>{let canonical=file_stamp(&s.vulnerability_cache);let debian=file_stamp(&s.debian_cache);let rhel=file_stamp(&s.rhel_cache);let rpm=file_stamp(&s.rpm_cache);let apple=file_stamp(&s.apple_cache);let nvd_app=risk::app_generation(&s.risk.path);if nvd_app.is_none()&&apple.is_none()&&canonical.is_none()&&debian.is_none()&&rhel.is_none()&&rpm.is_none(){None}else{Some(FeedStamp{canonical,debian,rhel,rpm,apple,nvd_app})}}
+pub(super) fn stamp(s:&App)->Option<FeedStamp>{let canonical=file_stamp(&s.vulnerability_cache);let debian=file_stamp(&s.debian_cache);let rhel=file_stamp(&s.rhel_cache);let rpm=file_stamp(&s.rpm_cache);let apple=file_stamp(&s.apple_cache);let (nvd_app,bdu_app)=risk::app_generations(&s.risk.path);if bdu_app.is_none()&&nvd_app.is_none()&&apple.is_none()&&canonical.is_none()&&debian.is_none()&&rhel.is_none()&&rpm.is_none(){None}else{Some(FeedStamp{canonical,debian,rhel,rpm,apple,nvd_app,bdu_app})}}
 // A change to NVD must not invalidate Ubuntu/Debian vendor assessments or
 // their policy evidence. Only each platform's actual inputs are relevant.
 fn scoped(feed:&Option<FeedStamp>,vendor:&str)->Option<FeedStamp>{
-    let Some(f)=feed else{return None};let mut k=FeedStamp::default();
+    let Some(f)=feed else{return None};let mut k=FeedStamp{bdu_app:f.bdu_app,..Default::default()};
     match vendor{"apple"=>{k.apple=f.apple.clone();k.nvd_app=f.nvd_app},"fedora"=>{k.rpm=f.rpm.clone();k.nvd_app=f.nvd_app},"canonical"=>k.canonical=f.canonical.clone(),"debian"=>k.debian=f.debian.clone(),"rhel"=>{k.rhel=f.rhel.clone();k.rpm=f.rpm.clone()},"rocky"|"almalinux"=>k.rpm=f.rpm.clone(),_=>return feed.clone()}
     (k!=FeedStamp::default()).then_some(k)
 }
@@ -107,7 +107,7 @@ fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>,feed:&Option<FeedStam
             }
         }}
     }}
-    let counts=json!({"status":status,"total":assessment["cve_count"],"critical":assessment["critical"],"high":assessment["high"],"fetched_at":assessment["fetched_at"],"review_cves":assessment["review_cves"],"investigating_cves":assessment["investigating_cves"],"review_total":assessment["review_total"]});
+    let counts=json!({"status":status,"total":assessment.get("vulnerability_count").unwrap_or(&assessment["cve_count"]),"bdu_count":assessment["bdu_count"],"critical":assessment["critical"],"high":assessment["high"],"fetched_at":assessment["fetched_at"],"review_cves":assessment["review_cves"],"investigating_cves":assessment["investigating_cves"],"review_total":assessment["review_total"]});
     Entry{revision:meta.revision,feed:scoped(feed,&vendor),calculated_at:now(),assessment,status,vendor,os,os_group,updates,counts,findings,fixes}
 }
 fn rebuild(s:&App)->Result<(),ApiError>{
@@ -139,35 +139,35 @@ pub(super) fn decorate(s:&App,rows:&mut[Value])->Value{
         if let Some(e)=display_entry(&snap,&meta){r["cve"]=e.counts.clone();if matching(&snap,&meta,&feed).is_none(){r["cve"]["refreshing"]=json!(true);refreshing+=1;}if assessed(e){evaluated+=1;if !e.findings.is_empty(){affected+=1}unique.extend(e.findings.keys().cloned());}}
         else{r["cve"]=json!({"status":if meta.inventory_at.is_none(){"no_inventory"}else{"indexing"}})}
     }
-    json!({"devices":total,"evaluated":evaluated,"affected":affected,"unique_cves":unique.len(),"refreshing":refreshing,"indexed_at":snap.built_at})
+    json!({"devices":total,"evaluated":evaluated,"affected":affected,"unique_cves":unique.iter().filter(|id|!bdu::valid_id(id)).count(),"unique_bdu":unique.iter().filter(|id|bdu::valid_id(id)).count(),"unique_vulnerabilities":unique.len(),"refreshing":refreshing,"indexed_at":snap.built_at})
 }
 #[derive(Default)]struct Summary{priority:String,devices:usize,fixable:usize,updates:usize,review_devices:usize}
 fn rank(s:&str)->usize{match s{"critical"=>4,"high"=>3,"medium"=>2,"low"=>1,_=>0}}
 fn strongest(items:&[Value])->String{items.iter().filter_map(|x|x["priority"].as_str()).max_by_key(|s|rank(s)).unwrap_or("unknown").to_owned()}
-#[derive(Deserialize)]pub(super) struct Filter{#[serde(default)]q:String,#[serde(default)]priority:String,#[serde(default)]risk:String,#[serde(default)]kev:bool,#[serde(default)]exploit:String,#[serde(default)]exploit_epss:bool,min_cvss:Option<f64>,min_epss:Option<f64>,#[serde(default)]sort:String,#[serde(default)]offset:usize,#[serde(default="page_size")]limit:usize}
+#[derive(Deserialize)]pub(super) struct Filter{#[serde(default)]q:String,#[serde(default)]source:String,#[serde(default)]priority:String,#[serde(default)]risk:String,#[serde(default)]kev:bool,#[serde(default)]exploit:String,#[serde(default)]exploit_epss:bool,min_cvss:Option<f64>,min_epss:Option<f64>,#[serde(default)]sort:String,#[serde(default)]offset:usize,#[serde(default="page_size")]limit:usize}
 fn page_size()->usize{100}
 fn current(s:&App)->Result<(Snapshot,Option<FeedStamp>,Vec<DeviceMeta>),ApiError>{let devices={let c=db(s)?;active_devices(&c)?};Ok((snapshot(s),stamp(s),devices))}
 pub(super) async fn list(State(s):State<App>,h:HeaderMap,Query(f):Query<Filter>)->Api{
     admin(&s,&h)?;
-    if !matches!(f.exploit.as_str(),""|"present"|"review"|"not_found"|"unknown")||!matches!(f.risk.as_str(),""|"p1"|"p2"|"p3"|"p4"|"unknown")||!matches!(f.sort.as_str(),""|"risk"|"devices"|"cvss"|"epss")||f.min_cvss.is_some_and(|x|!x.is_finite()||!(0.0..=10.0).contains(&x))||f.min_epss.is_some_and(|x|!x.is_finite()||!(0.0..=1.0).contains(&x)){return Err(bad("invalid risk filters"))}
+    if !matches!(f.source.as_str(),""|"cve"|"bdu"|"bdu_only")||!matches!(f.exploit.as_str(),""|"present"|"review"|"not_found"|"unknown")||!matches!(f.risk.as_str(),""|"p1"|"p2"|"p3"|"p4"|"unknown")||!matches!(f.sort.as_str(),""|"risk"|"devices"|"cvss"|"epss")||f.min_cvss.is_some_and(|x|!x.is_finite()||!(0.0..=10.0).contains(&x))||f.min_epss.is_some_and(|x|!x.is_finite()||!(0.0..=1.0).contains(&x)){return Err(bad("invalid risk filters"))}
     Ok(Json(tokio::task::spawn_blocking(move||list_impl(&s,f)).await.map_err(|_|bad("CVE list unavailable"))??))
 }
 fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
     let (snap,feed,devices)=current(s)?;let mut map=BTreeMap::<String,Summary>::new();let(mut evaluated,mut affected,mut indexing,mut stale)=(0,0,0,0);
     for m in &devices{let Some(e)=display_entry(&snap,m)else{if m.inventory_at.is_some(){indexing+=1}continue};let current=matching(&snap,m,&feed).is_some();if !current{indexing+=1}if !assessed(e){continue}evaluated+=1;if e.status=="stale"||!current{stale+=1}if !e.findings.is_empty(){affected+=1}
         for (cve,items) in &e.findings{let x=map.entry(cve.clone()).or_default();let p=strongest(items);if rank(&p)>=rank(&x.priority){x.priority=p}x.devices+=1;
-            if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"nvd_cna_affected_review"|"kaspersky_advisory_review"))){x.review_devices+=1;}
+            if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"nvd_cna_affected_review"|"kaspersky_advisory_review"|"bdu_applicability_review"))){x.review_devices+=1;}
             if let Some(v)=e.fixes.get(cve).filter(|v|current&&!v.is_empty()){x.fixable+=1;x.updates+=v.len();}
         }
     }
-    let all=map.len();let q=f.q.to_ascii_lowercase();
+    let all=map.len();let bdu_count=map.keys().filter(|id|bdu::valid_id(id)).count();let q=f.q.to_ascii_lowercase();
     let ids=map.keys().cloned().collect();let infos=risk::lookup(&s.risk.path,&ids);
     let mut urgent=0;let mut kev_count=0;let mut cvss_scored=0;let mut epss_scored=0;let mut public_exploits=0;let mut exploit_epss=0;
     let score=|r:&Value,k:&str|r[k]["score"].as_f64().unwrap_or(-1.0);
     let mut rows:Vec<_>=map.into_iter().filter_map(|(id,x)|{
         let r=risk::describe(infos.get(&id),&x.priority,s.risk.exploit_epss_threshold);
         if r["priority"]=="p1"{urgent+=1}if r["kev"]==true{kev_count+=1}if !r["cvss"].is_null(){cvss_scored+=1}if !r["epss"].is_null(){epss_scored+=1}if r["public_exploit"]["status"]=="present"{public_exploits+=1}if r["public_exploit"]["combined"]==true{exploit_epss+=1}
-        ((id.to_ascii_lowercase().contains(&q)||r["bdu"]["links"].as_array().is_some_and(|links|links.iter().any(|b|b["id"].as_str().is_some_and(|v|v.to_ascii_lowercase().contains(&q)))))&&(f.priority.is_empty()||x.priority==f.priority)&&(f.risk.is_empty()||r["priority"]==f.risk.as_str())&&(!f.kev||r["kev"]==true)&&(f.exploit.is_empty()||r["public_exploit"]["status"]==f.exploit.as_str())&&(!f.exploit_epss||r["public_exploit"]["combined"]==true)&&f.min_cvss.is_none_or(|v|score(&r,"cvss")>=v)&&f.min_epss.is_none_or(|v|r["epss_status"]=="fresh"&&score(&r,"epss")>=v)).then_some((id,x,r))
+        ((match f.source.as_str(){"cve"=>!bdu::valid_id(&id),"bdu"=>bdu::valid_id(&id)||r["bdu"]["links"].as_array().is_some_and(|v|!v.is_empty()),"bdu_only"=>bdu::valid_id(&id),_=>true})&&(id.to_ascii_lowercase().contains(&q)||r["bdu"]["links"].as_array().is_some_and(|links|links.iter().any(|b|b["id"].as_str().is_some_and(|v|v.to_ascii_lowercase().contains(&q)))))&&(f.priority.is_empty()||x.priority==f.priority)&&(f.risk.is_empty()||r["priority"]==f.risk.as_str())&&(!f.kev||r["kev"]==true)&&(f.exploit.is_empty()||r["public_exploit"]["status"]==f.exploit.as_str())&&(!f.exploit_epss||r["public_exploit"]["combined"]==true)&&f.min_cvss.is_none_or(|v|score(&r,"cvss")>=v)&&f.min_epss.is_none_or(|v|r["epss_status"]=="fresh"&&score(&r,"epss")>=v)).then_some((id,x,r))
     }).collect();
     rows.sort_by(|(ai,a,ar),(bi,b,br)|{
         let rr=risk::priority_rank(br["priority"].as_str().unwrap_or("")).cmp(&risk::priority_rank(ar["priority"].as_str().unwrap_or("")));
@@ -175,12 +175,12 @@ fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
         primary.then(rr).then(b.devices.cmp(&a.devices)).then(rank(&b.priority).cmp(&rank(&a.priority))).then(ai.cmp(bi))
     });
     let total=rows.len();let rows:Vec<_>=rows.into_iter().skip(f.offset).take(f.limit.clamp(1,200)).map(|(cve,x,r)|json!({"cve":cve,"priority":x.priority,"device_count":x.devices,"review_devices":x.review_devices,"fixable_devices":x.fixable,"update_count":x.updates,"risk":r})).collect();
-    Ok(json!({"items":rows,"total":total,"unique_cves":all,"devices":devices.len(),"evaluated":evaluated,"affected":affected,"indexing":indexing,"stale":stale,"indexed_at":snap.built_at,"risk_summary":{"urgent":urgent,"kev":kev_count,"cvss_scored":cvss_scored,"epss_scored":epss_scored,"public_exploits":public_exploits,"exploit_epss":exploit_epss},"scope":"Ubuntu/Debian APT, RPM local vendor advisories, RHEL VEX and Apple macOS/Safari advisory potential matches (partial coverage)"}))
+    Ok(json!({"items":rows,"total":total,"unique_cves":all-bdu_count,"unique_bdu":bdu_count,"unique_vulnerabilities":all,"devices":devices.len(),"evaluated":evaluated,"affected":affected,"indexing":indexing,"stale":stale,"indexed_at":snap.built_at,"risk_summary":{"urgent":urgent,"kev":kev_count,"cvss_scored":cvss_scored,"epss_scored":epss_scored,"public_exploits":public_exploits,"exploit_epss":exploit_epss},"scope":"Ubuntu/Debian APT, RPM local vendor advisories, RHEL VEX and Apple macOS/Safari and independent BDU potential matches (partial coverage)"}))
 }
 
 pub(super) async fn detail(State(s):State<App>,h:HeaderMap,Path(cve):Path<String>)->Api{
     admin(&s,&h)?;let(snap,feed,devices)=current(&s)?;let mut rows=Vec::new();let mut fixable=0;let mut review_devices=0;let mut priority=String::new();
-    for m in &devices{let Some(e)=display_entry(&snap,m)else{continue};let current=matching(&snap,m,&feed).is_some();let Some(items)=e.findings.get(&cve)else{continue};if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"nvd_cna_affected_review"|"kaspersky_advisory_review"))){review_devices+=1;}let p=strongest(items);if rank(&p)>=rank(&priority){priority=p}let fixes=if current{e.fixes.get(&cve).cloned().unwrap_or_default()}else{vec![]};if !fixes.is_empty(){fixable+=1}rows.push(json!({"device_id":m.id,"label":m.label,"os":e.os,"status":if current{e.status.as_str()}else{"stale"},"refreshing":!current,"findings":items,"updates":fixes,"inventory_at":m.inventory_at}));}
+    for m in &devices{let Some(e)=display_entry(&snap,m)else{continue};let current=matching(&snap,m,&feed).is_some();let Some(items)=e.findings.get(&cve)else{continue};if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"nvd_cna_affected_review"|"kaspersky_advisory_review"|"bdu_applicability_review"))){review_devices+=1;}let p=strongest(items);if rank(&p)>=rank(&priority){priority=p}let fixes=if current{e.fixes.get(&cve).cloned().unwrap_or_default()}else{vec![]};if !fixes.is_empty(){fixable+=1}rows.push(json!({"device_id":m.id,"label":m.label,"os":e.os,"status":if current{e.status.as_str()}else{"stale"},"refreshing":!current,"findings":items,"updates":fixes,"inventory_at":m.inventory_at}));}
     if rows.is_empty(){return Err(missing())}
     let path=s.risk.path.clone();let id=cve.clone();let vendor=priority.clone();let threshold=s.risk.exploit_epss_threshold;
     let r=tokio::task::spawn_blocking(move||{let infos=risk::lookup(&path,&BTreeSet::from([id.clone()]));risk::describe(infos.get(&id),&vendor,threshold)}).await.map_err(|_|bad("risk enrichment unavailable"))?;
@@ -294,7 +294,7 @@ pub(super) fn policy_devices(s:&App,ids:&BTreeSet<String>)->Result<Vec<PolicyDev
         else if let Some(e)=matching(&snap,&m,&feed){
             row.status=if matches!(e.vendor.as_str(),"debian"|"fedora"|"rhel"|"rocky"|"almalinux"){"unsupported".into()}else{e.status.clone()};
             if e.vendor=="canonical"&&e.status=="ok"&&e.counts["fetched_at"].as_i64().is_some_and(|t|now().saturating_sub(t)<=48*3600)&&feed_key.is_some(){
-                row.findings=e.findings.iter().map(|(cve,items)|PolicyFinding{cve:cve.clone(),priority:{let p=strongest(items);if matches!(p.as_str(),"critical"|"high"|"medium"|"low"){p}else{"unknown".into()}},sources:items.iter().filter_map(|v|v["source_package"].as_str().map(str::to_owned)).collect(),fixes:e.fixes.get(cve).cloned().unwrap_or_default()}).collect();
+                row.findings=e.findings.iter().filter(|(id,_)|!bdu::valid_id(id)).map(|(cve,items)|PolicyFinding{cve:cve.clone(),priority:{let p=strongest(items);if matches!(p.as_str(),"critical"|"high"|"medium"|"low"){p}else{"unknown".into()}},sources:items.iter().filter_map(|v|v["source_package"].as_str().map(str::to_owned)).collect(),fixes:e.fixes.get(cve).cloned().unwrap_or_default()}).collect();
             }else if row.status=="ok"{row.status="stale".into();}
         }
         result.push(row);

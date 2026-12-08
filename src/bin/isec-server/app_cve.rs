@@ -135,12 +135,12 @@ pub(super) fn replace(c:&Connection,id:&str,status:&str,configs:&[Value],source:
     for (vendor,product,m) in simple_criteria(configs).into_iter().chain(affected_criteria(source,affected)){q.execute(params![id,vendor,product,m.to_string()])?;}
     Ok(())
 }
-fn numeric(v:&str)->Option<Vec<u64>>{
+pub(super) fn numeric(v:&str)->Option<Vec<u64>>{
     if v.is_empty()||v.len()>80{return None}
     let mut n=v.split('.').map(|s|if s.is_empty()||!s.bytes().all(|b|b.is_ascii_digit()){None}else{s.parse().ok()}).collect::<Option<Vec<u64>>>()?;
     if n.len()>8{return None}while n.len()>1&&n.last()==Some(&0){n.pop();}Some(n)
 }
-fn compare(a:&str,b:&str)->Option<Ordering>{Some(numeric(a)?.cmp(&numeric(b)?))}
+pub(super) fn compare(a:&str,b:&str)->Option<Ordering>{Some(numeric(a)?.cmp(&numeric(b)?))}
 fn applicable(m:&Value,version:&str,platform:Platform)->bool{
     let Some(cpe)=m["criteria"].as_str()else{return false};let p:Vec<_>=cpe.split(':').collect();
     if p.len()!=13||numeric(version).is_none()||mac_os(&p)&&platform!=Platform::Macos||p[2]=="o"&&p[3]=="linux"&&platform!=Platform::Linux{return false}
@@ -153,7 +153,7 @@ fn applicable(m:&Value,version:&str,platform:Platform)->bool{
 }
 // Explicit aliases, never fuzzy matching a display name to an arbitrary CPE.
 // Linux upstream versions are only leads: distro backports may already fix them.
-fn mac_identity(id:&str)->Option<(&'static str,&'static str)>{
+pub(super) fn mac_identity(id:&str)->Option<(&'static str,&'static str)>{
     Some(match id.to_ascii_lowercase().as_str(){
         "com.google.chrome"=>("google","chrome"),
         "org.mozilla.firefox"=>("mozilla","firefox"),
@@ -172,7 +172,7 @@ fn mac_identity(id:&str)->Option<(&'static str,&'static str)>{
         _=>return None,
     })
 }
-fn rpm_identity(name:&str)->Option<(&'static str,&'static str)>{
+pub(super) fn rpm_identity(name:&str)->Option<(&'static str,&'static str)>{
     Some(match name{
         "firefox"=>("mozilla","firefox"),"thunderbird"=>("mozilla","thunderbird"),
         "google-chrome-stable"=>("google","chrome"),"chromium"=>("google","chromium"),
@@ -190,7 +190,7 @@ fn rpm_identity(name:&str)->Option<(&'static str,&'static str)>{
         _=>return None,
     })
 }
-fn rpm_upstream(evr:&str)->Option<&str>{
+pub(super) fn rpm_upstream(evr:&str)->Option<&str>{
     let (_,v)=evr.split_once(':')?;let (v,_)=v.rsplit_once('-')?;numeric(v)?;Some(v)
 }
 #[derive(Clone,PartialEq,Eq,PartialOrd,Ord)]
@@ -254,7 +254,7 @@ fn mac_candidates(a:&isec_update_center::inventory::macos_apps::Application)->BT
     }
     out
 }
-fn apple_version<'a>(i:&'a Inventory,name:&str)->Option<&'a str>{
+pub(super) fn apple_version<'a>(i:&'a Inventory,name:&str)->Option<&'a str>{
     let mut found=i.packages.iter().filter(|p|p.source=="apple"&&p.name==name);let p=found.next()?;
     if found.next().is_some()||!isec_update_center::inventory::apple::installed_valid(name,&p.version){return None}Some(&p.version)
 }
@@ -352,7 +352,7 @@ fn lookup(path:&std::path::Path,i:&Inventory,products:&BTreeSet<Product>)->Resul
     for (key,finding) in cna{if !cna_unaffected.contains(&key){out.insert(key,finding);}}
     Ok((out.into_values().collect(),years,affected_years,scope_years,ready,mapped,catalog))
 }
-pub(super) fn is_review(v:&Value)->bool{matches!(v["evidence"].as_str(),Some("nvd_applicability_review"|"nvd_cna_affected_review"|"kaspersky_advisory_review"))}
+pub(super) fn is_review(v:&Value)->bool{matches!(v["evidence"].as_str(),Some("nvd_applicability_review"|"nvd_cna_affected_review"|"kaspersky_advisory_review"|"bdu_applicability_review"))}
 pub(super) fn merge(path:&std::path::Path,i:&Inventory,mut base:Value)->Value{
     let (products,names)=products(i);let total=names.len();
     let (supplemental,years,affected_years,scope_years,state,mapped,catalog)=match lookup(path,i,&products){

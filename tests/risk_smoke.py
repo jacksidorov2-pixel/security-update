@@ -47,13 +47,21 @@ with tempfile.TemporaryDirectory() as work:
     run('import-risk','epss',bad,ok=False)
     kev.write_text(json.dumps({'dateReleased':today+'T00:00:00Z','count':5,'vulnerabilities':[]}));run('import-risk','kev',kev,ok=False)
     bdu=root/'bdu.zip'
-    def make_bdu(count=10000,declared=None,duplicate=False):
+    def make_bdu(count=10000,declared=None,duplicate=False,independent=False):
         with zipfile.ZipFile(bdu,'w',zipfile.ZIP_DEFLATED) as z:
             records=[]
             for n in range(1,count+1):
                 bid=f'BDU:2025-{1 if duplicate else n:05d}'
                 links=f'<identifier type="CVE">{ids[0]}</identifier><identifier type="other">{ids[1]}</identifier>' if n==1 else ''
-                records.append(f'<vul><identifier>{bid}</identifier><name>Test {n}</name><description>Text &amp; metadata</description><last_upd_date>01.05.2025</last_upd_date><vulnerable_software><soft><name>Demo</name><vendor>Example</vendor><version>1.0</version></soft></vulnerable_software><cvss3><vector score="9.8">CVSS:3.1/AV:N</vector></cvss3><exploit_status>Существует</exploit_status><identifiers>{links}</identifiers></vul>')
+                sw='<name>Demo</name><vendor>Example</vendor><version>1.0</version>'
+                if independent and 1<=n<=10:
+                    rule={1:'1.0',2:'до 2.0',3:'до 1.0',4:'2.0',5:'1.x',6:'1.0',7:'1.0',8:'1.0',9:'1.0',10:'1.0'}[n]
+                    target='windows' if n==6 else 'macos' if n==7 else '*'
+                    part='h' if n==8 else 'a'
+                    cpever='2.0' if n==9 else '*'
+                    sw=f'<name>Git</name><vendor>Git SCM</vendor><version>{rule}</version><bducpe>bducpe:1.0:{part}:git-scm:git:{cpever}:*:*:*:*:{target}:*:*</bducpe>'
+                    if n==10:links='<identifier type="CVE">invalid</identifier>'
+                records.append(f'<vul><identifier>{bid}</identifier><name>Test {n}</name><description>Text &amp; metadata</description><last_upd_date>01.05.2025</last_upd_date><vulnerable_software><soft>{sw}</soft></vulnerable_software><cvss3><vector score="9.8">CVSS:3.1/AV:N</vector></cvss3><exploit_status>Существует</exploit_status><identifiers>{links}</identifiers></vul>')
             z.writestr('export/','')
             z.writestr('export/vulxml.xml',f'<vulnerabilities count="{declared if declared is not None else count}">'+''.join(records)+'</vulnerabilities>')
     make_bdu();run('import-risk','bdu',bdu)
@@ -232,6 +240,62 @@ with tempfile.TemporaryDirectory() as work:
         assert call(vp+'?exploit_epss=true')['total']==0
         assert rows[ids[4]]['risk']['public_exploit']['status']=='unknown'
         assert rows[ids[1]]['risk']['public_exploit']['status']=='present' and not rows[ids[1]]['risk']['public_exploit']['edb_fresh']
+        # Index a newer archive; all existing CVEs and native fixes survive.
+        make_bdu(independent=True);run('import-risk','bdu',bdu)
+        bid='BDU:2025-00002'
+        for _ in range(100):
+            a=call(vp)
+            if a['unique_bdu']==1 and a['total']==6:break
+            time.sleep(.15)
+        else:raise AssertionError(a)
+        assert a['unique_cves']==5 and a['unique_vulnerabilities']==6
+        assert call(vp+'?source=bdu')['total']==2
+        assert call(vp+'?source=bdu_only')['total']==1
+        assert call(vp+'?source=cve')['total']==5
+        call(vp+'?source=other',status=400)
+        d=call(vp+'/'+bid)
+        assert d['review_devices']==1 and d['fixable_devices']==0
+        assert call(vp+'/'+bid+'/approve',body={})['created']==0
+        assert d['risk']['bdu']['links'][0]['id']==bid
+        assert d['risk']['public_exploit']['status']=='unknown' and d['risk']['kev'] is None
+        a=call(ap+'/'+id+'/view/vulnerabilities')['assessment']
+        assert a['status']=='ok' and a['cve_count']==5 and a['bdu_count']==1 and a['vulnerability_count']==6
+        f=next(x for x in a['items'] if x['cve']==bid)
+        assert f['evidence']=='bdu_applicability_review' and f['bdu_version_rule']=='до 2.0'
+        assert call(vp+'/'+ids[0])['fixable_devices']==1
+        # The existing vendor policy must stay unchanged.
+        assert call(pp+'/'+group['id']+'/run',body={})['devices'][0]['result']['candidates']==1
+        assert call(agent+'/patches/pending',key) is None
+        # Simulate upgrading from the 0.8.17 on-disk catalog with sync disabled.
+        p.terminate();p.wait(timeout=10)
+        with sqlite3.connect(riskpath) as c:
+            c.execute("DROP TABLE bdu_app_meta")
+            c.execute("DROP TABLE bdu_app_index")
+        p=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL)
+        for _ in range(100):
+            try:
+                a=call(vp)
+                if a['unique_bdu']==1:break
+            except OSError:pass
+            time.sleep(.15)
+        else:raise AssertionError('local BDU index migration failed')
+        with sqlite3.connect(riskpath) as c:
+            assert c.execute("SELECT revision FROM bdu_app_meta").fetchone()==(1,)
+            assert c.execute("SELECT count(*) FROM bdu_records").fetchone()==(10000,)
+        # Identical archive doesn't invalidate the fleet; bad archive keeps it.
+        run('import-risk','bdu',bdu)
+        with sqlite3.connect(riskpath) as c:
+            assert c.execute("SELECT revision FROM bdu_app_meta").fetchone()==(1,)
+        make_bdu(declared=10001);run('import-risk','bdu',bdu,ok=False)
+        assert call(vp+'?source=bdu_only')['total']==1
+        # A replacement archive removing the candidate invalidates old results.
+        make_bdu();run('import-risk','bdu',bdu)
+        for _ in range(100):
+            a=call(vp)
+            if a['unique_bdu']==0:break
+            time.sleep(.15)
+        else:raise AssertionError('removed BDU still present')
+        print('PASS: independent BDU, version and platform exclusions, deduplication, source filters, local upgrade, last-good cache, vendor policy isolation')
         print('PASS: offline CVSS/KEV/EPSS/public exploit, exact catalog joins, configurable combined prioritization, advisory priority, last-good cache, filters, device view, vendor-only policy, stale values and auth')
     finally:
         p.terminate();p.wait(timeout=10)
