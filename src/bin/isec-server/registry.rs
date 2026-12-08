@@ -167,7 +167,7 @@ fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
     let mut rows:Vec<_>=map.into_iter().filter_map(|(id,x)|{
         let r=risk::describe(infos.get(&id),&x.priority,s.risk.exploit_epss_threshold);
         if r["priority"]=="p1"{urgent+=1}if r["kev"]==true{kev_count+=1}if !r["cvss"].is_null(){cvss_scored+=1}if !r["epss"].is_null(){epss_scored+=1}if r["public_exploit"]["status"]=="present"{public_exploits+=1}if r["public_exploit"]["combined"]==true{exploit_epss+=1}
-        (id.to_ascii_lowercase().contains(&q)&&(f.priority.is_empty()||x.priority==f.priority)&&(f.risk.is_empty()||r["priority"]==f.risk.as_str())&&(!f.kev||r["kev"]==true)&&(f.exploit.is_empty()||r["public_exploit"]["status"]==f.exploit.as_str())&&(!f.exploit_epss||r["public_exploit"]["combined"]==true)&&f.min_cvss.is_none_or(|v|score(&r,"cvss")>=v)&&f.min_epss.is_none_or(|v|r["epss_status"]=="fresh"&&score(&r,"epss")>=v)).then_some((id,x,r))
+        ((id.to_ascii_lowercase().contains(&q)||r["bdu"]["links"].as_array().is_some_and(|links|links.iter().any(|b|b["id"].as_str().is_some_and(|v|v.to_ascii_lowercase().contains(&q)))))&&(f.priority.is_empty()||x.priority==f.priority)&&(f.risk.is_empty()||r["priority"]==f.risk.as_str())&&(!f.kev||r["kev"]==true)&&(f.exploit.is_empty()||r["public_exploit"]["status"]==f.exploit.as_str())&&(!f.exploit_epss||r["public_exploit"]["combined"]==true)&&f.min_cvss.is_none_or(|v|score(&r,"cvss")>=v)&&f.min_epss.is_none_or(|v|r["epss_status"]=="fresh"&&score(&r,"epss")>=v)).then_some((id,x,r))
     }).collect();
     rows.sort_by(|(ai,a,ar),(bi,b,br)|{
         let rr=risk::priority_rank(br["priority"].as_str().unwrap_or("")).cmp(&risk::priority_rank(ar["priority"].as_str().unwrap_or("")));

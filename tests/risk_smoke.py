@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Offline end-to-end enrichment, risk filters, cache validation, and policy isolation."""
-import csv, datetime, gzip, hashlib, io, json, os, socket, sqlite3, subprocess, tarfile, tempfile, time
+import csv, datetime, gzip, hashlib, io, json, os, socket, sqlite3, subprocess, tarfile, tempfile, time, zipfile
 from pathlib import Path
 import urllib.request, urllib.error
 ADMIN='a'*64
@@ -46,6 +46,23 @@ with tempfile.TemporaryDirectory() as work:
     bad=root/'bad.gz';bad.write_bytes(gzip.compress(f'#model_version:x,score_date:{today}\ncve,epss,percentile\n{ids[1]},2.0,0.5\n'.encode()))
     run('import-risk','epss',bad,ok=False)
     kev.write_text(json.dumps({'dateReleased':today+'T00:00:00Z','count':5,'vulnerabilities':[]}));run('import-risk','kev',kev,ok=False)
+    bdu=root/'bdu.zip'
+    def make_bdu(count=10000,declared=None,duplicate=False):
+        with zipfile.ZipFile(bdu,'w',zipfile.ZIP_DEFLATED) as z:
+            records=[]
+            for n in range(1,count+1):
+                bid=f'BDU:2025-{1 if duplicate else n:05d}'
+                links=f'<identifier type="CVE">{ids[0]}</identifier><identifier type="other">{ids[1]}</identifier>' if n==1 else ''
+                records.append(f'<vul><identifier>{bid}</identifier><name>Test {n}</name><description>Text &amp; metadata</description><last_upd_date>01.05.2025</last_upd_date><vulnerable_software><soft><name>Demo</name><vendor>Example</vendor><version>1.0</version></soft></vulnerable_software><cvss3><vector score="9.8">CVSS:3.1/AV:N</vector></cvss3><exploit_status>Существует</exploit_status><identifiers>{links}</identifiers></vul>')
+            z.writestr('vulxml.xml',f'<vulnerabilities count="{declared if declared is not None else count}">'+''.join(records)+'</vulnerabilities>')
+    make_bdu();run('import-risk','bdu',bdu)
+    run('import-risk','bdu',bdu)
+    make_bdu(declared=10001);run('import-risk','bdu',bdu,ok=False)
+    make_bdu(duplicate=True);run('import-risk','bdu',bdu,ok=False)
+    make_bdu(count=100);run('import-risk','bdu',bdu,ok=False)
+    with sqlite3.connect(riskpath) as c:
+        assert c.execute("SELECT count(*) FROM bdu_records").fetchone()[0]==10000
+        assert c.execute("SELECT cve,bdu_id FROM bdu_cves").fetchall()==[(ids[0],'BDU:2025-00001')]
     p=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL)
     def call(path,token=ADMIN,body=None,status=200):
         headers={'Content-Type':'application/json'}
@@ -71,6 +88,16 @@ with tempfile.TemporaryDirectory() as work:
         assert sources['canonical']['metadata']['rows']==5
         assert sources['nvd:annual']['loaded']==1 and sources['nvd:annual']['interval_hours']==168
         assert sources['epss']['interval_hours']==24
+        assert sources['bdu']['metadata']['records']==10000 and sources['bdu']['tls_unverified']
+        bp='/api/v1/admin/bdu'
+        assert call(bp)['total']==10000
+        assert call(bp+'?q='+ids[0])['items'][0]['id']=='BDU:2025-00001'
+        assert call(bp+'/BDU:2025-00001')['description']=='Text & metadata'
+        assert call(bp+'/BDU:2025-00002')['identifiers']['identifier']==[]
+        call(bp,None,status=401)
+        call(bp+'/BDU:2025-00001',None,status=401)
+        call(bp+'/BDU:2025-99999',status=404)
+
         call(sp,None,status=401)
         call(sp+'/epss/settings',None,{'hours':12},status=401)
         call(sp+'/epss/settings',body={'hours':0},status=400)
@@ -104,6 +131,10 @@ with tempfile.TemporaryDirectory() as work:
         else:raise AssertionError(a)
         rows={r['cve']:r for r in a['items']}
         assert a['risk_summary']=={'urgent':2,'kev':1,'cvss_scored':2,'epss_scored':2,'public_exploits':0,'exploit_epss':0},a
+        assert rows[ids[0]]['risk']['bdu']['links'][0]['id']=='BDU:2025-00001'
+        assert rows[ids[1]]['risk']['bdu']['links']==[]
+        assert call(vp+'?q=BDU%3A2025-00001')['total']==1
+        assert call(vp+'?q=BDU%3A2025-00002')['total']==0
         assert rows[ids[0]]['risk']['priority']=='p1' and rows[ids[0]]['priority']=='low'
         assert rows[ids[1]]['risk']['priority']=='p2' and rows[ids[1]]['risk']['epss']['score']==.15
         assert rows[ids[2]]['risk']['priority']=='p1' and rows[ids[2]]['risk']['cvss']['score']==9.5

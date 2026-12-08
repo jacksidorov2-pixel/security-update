@@ -1,6 +1,6 @@
 [package]
 name = "isec-update-center"
-version = "0.8.16"
+version = "0.8.17"
 edition = "2021"
 license = "UNLICENSED"
 publish = false
@@ -29,6 +29,7 @@ flate2 = "1"
 csv = "1"
 zstd = "0.13"
 quick-xml = { version = "0.38", features = ["serialize"] }
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
 scraper = { version = "0.24", default-features = false }
 
 [profile.release]

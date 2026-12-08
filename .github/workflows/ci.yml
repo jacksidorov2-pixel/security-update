@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Probe official BDU XML export (no import or endpoint data)
+      - name: Probe official BDU XML export (source-local TLS exception, no endpoint data)
         run: python3 tests/bdu_probe.py
         timeout-minutes: 4
   rpm-source-probe:
@@ -49,6 +49,9 @@ jobs:
       - run: python3 tests/smoke.py
       - run: python3 tests/policy_smoke.py
       - run: python3 tests/risk_smoke.py
+      - name: Verify live official BDU archive import (source-local TLS exception)
+        run: python3 tests/bdu_live.py
+        timeout-minutes: 7
       - name: Verify live public exploit metadata catalog
         run: python3 tests/exploitdb_live.py
         timeout-minutes: 4
