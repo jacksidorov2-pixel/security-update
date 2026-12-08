@@ -21,8 +21,9 @@ use uuid::Uuid;
 #[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,debian_cache:std::path::PathBuf,debian_sync:vulnerability::SyncState,rhel_cache:std::path::PathBuf,rhel_sync:vulnerability::SyncState,rpm_cache:std::path::PathBuf,rpm_sync:vulnerability::SyncState,apple_cache:std::path::PathBuf,apple_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache,assessment_cache:view_api::AssessmentCache,registry:registry::Registry,risk:risk::StateHandle}
 fn vendor_assessment(s:&App,i:Option<&Inventory>,full:bool)->Value{
     let base=primary_assessment(s,i,full||i.is_some_and(|i|i.platform==Platform::Macos||i.distro_id.as_deref()==Some("fedora")));
-    if let Some(i)=i.filter(|i|i.platform==Platform::Macos||i.distro_id.as_deref()==Some("fedora")){
-        return app_cve::merge(&s.risk.path,i,base)
+    if let Some(i)=i{
+        let base=if i.platform==Platform::Macos||i.distro_id.as_deref()==Some("fedora"){app_cve::merge(&s.risk.path,i,base)}else{base};
+        return bdu::merge(&s.risk.path,i,base)
     }
     base
 }
@@ -350,6 +351,7 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
         if !risk.exploit_epss_threshold.is_finite()||!(0.0..=1.0).contains(&risk.exploit_epss_threshold){return Err("ISEC_EXPLOIT_EPSS_THRESHOLD must be a probability 0..1".into())}
     }
     sources::apply(&c,&feed_sync,&debian_sync,&rhel_sync,&rpm_sync,&apple_sync,&risk)?;
+    tokio::spawn(risk::prepare_bdu_index(risk.clone()));
     if risk_enabled{tokio::spawn(risk::maintain(risk.clone()));}
     let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),debian_cache:debian_cache.clone(),debian_sync:debian_sync.clone(),rhel_cache:rhel_cache.clone(),rhel_sync:rhel_sync.clone(),rpm_cache:rpm_cache.clone(),rpm_sync:rpm_sync.clone(),apple_cache:apple_cache.clone(),apple_sync:apple_sync.clone(),release_dir,install_cache:Default::default(),assessment_cache:Default::default(),registry:Default::default(),risk};
     if enabled{tokio::spawn(vulnerability::maintain(vulnerability_cache,feed_sync));}

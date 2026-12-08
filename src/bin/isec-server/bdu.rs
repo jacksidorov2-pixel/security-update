@@ -17,7 +17,9 @@ pub(super) fn client()->R<reqwest::Client>{
 pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
     c.execute_batch("CREATE TABLE IF NOT EXISTS bdu_records(id TEXT PRIMARY KEY,title TEXT NOT NULL,description TEXT NOT NULL,updated TEXT,record_json TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS bdu_cves(cve TEXT NOT NULL,bdu_id TEXT NOT NULL,PRIMARY KEY(cve,bdu_id));
-        CREATE INDEX IF NOT EXISTS bdu_cves_id ON bdu_cves(bdu_id);")
+        CREATE INDEX IF NOT EXISTS bdu_cves_id ON bdu_cves(bdu_id);
+        CREATE TABLE IF NOT EXISTS bdu_app_index(vendor TEXT NOT NULL,product TEXT NOT NULL,part TEXT NOT NULL,bdu_id TEXT NOT NULL,scope TEXT NOT NULL,version TEXT NOT NULL,cpe_version TEXT NOT NULL,PRIMARY KEY(vendor,product,part,bdu_id,scope,version,cpe_version));
+        CREATE TABLE IF NOT EXISTS bdu_app_meta(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL,digest TEXT NOT NULL);")
 }
 #[derive(Default,Deserialize,Serialize)]
 struct Software{#[serde(default)]name:String,#[serde(default)]vendor:String,#[serde(default)]version:String,#[serde(default)]platform:String,#[serde(default)]bducpe:String}
@@ -41,7 +43,7 @@ struct Record{
     #[serde(default)]exploit_status:String,#[serde(default)]fix_status:String,#[serde(default)]vul_state:String,
     #[serde(default)]vul_incident:String,#[serde(default)]vul_elimination:String,#[serde(default)]sources:String,
 }
-fn valid_id(id:&str)->bool{
+pub(super) fn valid_id(id:&str)->bool{
     let Some((y,n))=id.strip_prefix("BDU:").and_then(|s|s.split_once('-'))else{return false};
     y.len()==4&&(5..=9).contains(&n.len())&&y.bytes().all(|b|b.is_ascii_digit())&&n.bytes().all(|b|b.is_ascii_digit())
 }
@@ -109,7 +111,7 @@ fn import_min(path:&FsPath,source:&FsPath,min:usize)->R<usize>{
     let old:Option<(i64,Option<String>,Option<String>)>=tx.query_row("SELECT records,digest,source_date FROM risk_meta WHERE source='bdu'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     if let Some((n,Some(hash),date))=&old{
         if hash==&digest&&*n>=min as i64&&tx.query_row("SELECT COUNT(*) FROM bdu_records",[],|r|r.get::<_,i64>(0))?==*n{
-            super::risk::metadata(&tx,"bdu",date.as_deref(),*n as usize,Some(&digest))?;tx.commit()?;return Ok(*n as usize)
+            super::risk::metadata(&tx,"bdu",date.as_deref(),*n as usize,Some(&digest))?;index(&tx,&digest)?;tx.commit()?;return Ok(*n as usize)
         }
     }
     let mut zip=zip::ZipArchive::new(file)?;
@@ -137,13 +139,190 @@ fn import_min(path:&FsPath,source:&FsPath,min:usize)->R<usize>{
         },min)?
     };
     if old.as_ref().is_some_and(|(count,_,date)|(n as i64)<count*8/10||date.as_ref().zip(newest.as_ref()).is_some_and(|(o,new)|new<o)){return Err("older or incomplete BDU export".into())}
-    super::risk::metadata(&tx,"bdu",newest.as_deref(),n,Some(&digest))?;tx.commit()?;Ok(n)
+    super::risk::metadata(&tx,"bdu",newest.as_deref(),n,Some(&digest))?;index(&tx,&digest)?;tx.commit()?;Ok(n)
+}
+// The independent index deliberately contains only BDU records with no
+// published CVE identifier. Linked records remain exact enrichment, not
+// additional findings. A malformed CVE identifier is not an independent ID.
+fn scope(s:&str)->Option<&'static str>{
+    match s.trim().to_ascii_lowercase().as_str(){
+        ""|"*"|"-"=>Some("*"),
+        "linux"|"gnu/linux"=>Some("linux"),
+        "macos"|"mac os"|"mac os x"|"os x"|"mac_os_x"|"os_x"=>Some("macos"),
+        _=>None,
+    }
+}
+fn version_bounds(v:&str)->Option<(Option<(&str,bool)>,Option<(&str,bool)>)>{
+    use app_cve::numeric;
+    let v=v.trim();
+    if numeric(v).is_some(){return Some((Some((v,true)),Some((v,true))))}
+    // Accept only explicit numeric rules. A bare "до" has an ambiguous
+    // boundary; exclude equality. No wildcard, build suffix or guessed range.
+    for (prefix,inc) in [("<=",true),("<",false),("до ",false)]{
+        if let Some(raw)=v.strip_prefix(prefix){
+            let raw=raw.trim();
+            let (end,inc)=if prefix=="до "{if let Some(e)=raw.strip_suffix(" включительно"){(e.trim(),true)}else if let Some(e)=raw.strip_suffix(" (не включая)"){(e.trim(),false)}else{(raw,inc)}}else{(raw,inc)};
+            numeric(end)?;return Some((None,Some((end,inc))))
+        }
+    }
+    if let Some((lo,hi))=v.strip_prefix("от ").and_then(|v|v.split_once(" до ")){
+        let (hi,inc)=if let Some(e)=hi.strip_suffix(" включительно"){(e.trim(),true)}else{(hi.trim(),false)};
+        let lo=lo.trim();if app_cve::compare(lo,hi)?!=std::cmp::Ordering::Less{return None}
+        return Some((Some((lo,true)),Some((hi,inc))))
+    }
+    None
+}
+fn matches_version(observed:&str,rule:&str,cpe:&str)->bool{
+    use std::cmp::Ordering::*;
+    if cpe!="*"&&app_cve::compare(observed,cpe)!=Some(Equal){return false}
+    let Some((lo,hi))=version_bounds(rule)else{return false};
+    lo.is_none_or(|(v,inc)|app_cve::compare(observed,v).is_some_and(|o|o==Greater||inc&&o==Equal))
+        &&hi.is_none_or(|(v,inc)|app_cve::compare(observed,v).is_some_and(|o|o==Less||inc&&o==Equal))
+}
+fn software_rule(s:&Software)->Option<(String,String,String,&'static str,String,String)>{
+    let cpe=s.bducpe.trim().to_ascii_lowercase();
+    let p=cpe.split(':').collect::<Vec<_>>();
+    if p.len()!=13||p[0]!="bducpe"||p[1]!="1.0"||!matches!(p[2],"a"|"o"){return None}
+    let key=|s:&str|!s.is_empty()&&s.len()<=150&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'));
+    if !key(p[3])||!key(p[4])||[6,7,8,9,11,12].iter().any(|&n|!matches!(p[n],"*"|"-")){return None}
+    let target=scope(p[10])?;let platform=scope(&s.platform)?;
+    if target!="*"&&platform!="*"&&target!=platform{return None}
+    let platform=if target!="*"{target}else{platform};
+    if p[5]!="*"&&app_cve::numeric(p[5]).is_none(){return None}
+    let version=s.version.trim().to_lowercase();
+    let version=if version.is_empty()&&p[5]!="*"{p[5].to_owned()}else{version};
+    version_bounds(&version)?;
+    Some((p[3].into(),p[4].into(),p[2].into(),platform,version,p[5].into()))
+}
+fn index(c:&Connection,digest:&str)->R<usize>{
+    if c.query_row("SELECT digest FROM bdu_app_meta WHERE id=1",[],|r|r.get::<_,String>(0)).optional()?.as_deref()==Some(digest){return Ok(0)}
+    c.execute("DELETE FROM bdu_app_index",[])?;
+    let mut q=c.prepare("SELECT b.record_json FROM bdu_records b WHERE NOT EXISTS(SELECT 1 FROM bdu_cves x WHERE x.bdu_id=b.id)")?;
+    let mut rows=q.query([])?;
+    let mut put=c.prepare("INSERT OR IGNORE INTO bdu_app_index VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
+    let mut n=0;
+    while let Some(row)=rows.next()?{
+        let r:Record=serde_json::from_str(&row.get::<_,String>(0)?)?;
+        if r.identifiers.identifier.iter().any(|v|v.kind.trim().eq_ignore_ascii_case("CVE")||v.value.trim().to_ascii_uppercase().starts_with("CVE-")){continue}
+        let status=format!("{} {}",r.vul_status,r.vul_state).to_lowercase();
+        if ["отозван","отклон","ошибоч","не подтверж","не является уязвимостью","reject","withdraw"].iter().any(|x|status.contains(*x)){continue}
+        for sw in &r.vulnerable_software.soft{
+            if let Some((vendor,product,part,scope,version,cpe_version))=software_rule(sw){
+                n+=put.execute(params![vendor,product,part,r.identifier,scope,version,cpe_version])?;
+            }
+        }
+    }
+    c.execute("INSERT INTO bdu_app_meta VALUES(1,1,?1) ON CONFLICT(id) DO UPDATE SET revision=revision+1,digest=excluded.digest",[digest])?;
+    Ok(n)
+}
+pub(super) fn backfill(path:&FsPath)->R<usize>{
+    if !path.exists(){return Ok(0)}
+    let mut c=risk::open(path)?;
+    let tx=c.transaction()?;
+    let digest=tx.query_row("SELECT digest FROM risk_meta WHERE source='bdu'",[],|r|r.get::<_,Option<String>>(0)).optional()?.flatten();
+    let n=if let Some(digest)=digest{index(&tx,&digest)?}else{0};
+    tx.commit()?;Ok(n)
+}
+pub(super) fn generation(c:&Connection)->Option<i64>{
+    c.query_row("SELECT revision FROM bdu_app_meta WHERE id=1",[],|r|r.get(0)).ok()
+}
+#[derive(PartialEq,Eq,PartialOrd,Ord)]
+struct Observed{vendor:String,product:String,part:&'static str,name:String,version:String,observed:String}
+fn observed(i:&Inventory)->BTreeSet<Observed>{
+    use app_cve::{numeric,mac_identity,rpm_identity,rpm_upstream,apple_version};
+    let mut out=BTreeSet::new();
+    let mut add=|vendor:&str,product:&str,part:&'static str,name:&str,v:&str,raw:&str|{
+        if numeric(v).is_some(){out.insert(Observed{vendor:vendor.into(),product:product.into(),part,name:name.into(),version:v.into(),observed:raw.into()});}
+    };
+    if i.platform==Platform::Macos{
+        for name in ["macOS","Safari"]{
+            if let Some(raw)=apple_version(i,name){
+                if name=="macOS"{for product in ["macos","mac_os_x","os_x"]{add("apple",product,"o",name,raw.split('@').next().unwrap_or(""),raw);}}
+                else{add("apple","safari","a",name,raw,raw);}
+            }
+        }
+        for a in &i.mac_apps{
+            if a.signature!=isec_update_center::inventory::macos_apps::Signature::SignedMetadata{continue}
+            let Some(v)=a.observed_version()else{continue};
+            let Some(id)=a.bundle_id.as_deref()else{continue};
+            if let Some((vendor,product))=mac_identity(id){add(vendor,product,"a",&a.name,v,v);}
+            // Reuse only the explicit Mattermost and KES aliases from NVD,
+            // not generic name-derived candidates or vendor-specific advisories.
+            if matches!(id.to_ascii_lowercase().as_str(),"mattermost.desktop"|"com.mattermost.desktop"){
+                for product in ["mattermost_desktop","desktop","mattermost_desktop_app","desktop_app"]{add("mattermost",product,"a",&a.name,v,v);}
+            }
+            if id.eq_ignore_ascii_case("com.kaspersky.kav")&&a.name.eq_ignore_ascii_case("Kaspersky Anti-Virus For Mac")&&a.signer.as_deref().is_some_and(|s|s.starts_with("Developer ID Application: Kaspersky Lab Switzerland GmbH (")){
+                for product in ["endpoint_security_for_mac","kaspersky_endpoint_security_for_mac","endpoint_security_for_macos","kaspersky_endpoint_security_for_macos"]{add("kaspersky",product,"a",&a.name,v,v);}
+            }
+        }
+    }else{
+        for p in &i.packages{
+            let (name,v)=match p.source.as_str(){
+                "rpm"=>(p.name.rsplit_once('.').map(|x|x.0).unwrap_or(&p.name),rpm_upstream(&p.version)),
+                "apt"=>{
+                    let raw=p.source_version.as_deref().unwrap_or(&p.version);
+                    let raw=raw.split_once(':').map(|x|x.1).unwrap_or(raw);
+                    (p.name.split(':').next().unwrap_or(&p.name),Some(raw.rsplit_once('-').map(|x|x.0).unwrap_or(raw)))
+                },
+                _=>continue,
+            };
+            let Some(v)=v else{continue};
+            let alias=p.source_package.as_deref().unwrap_or(name);
+            let Some((vendor,product))=rpm_identity(alias).or_else(||rpm_identity(name)).or_else(||match alias{"apache2"=>Some(("apache","http_server")),"openssh-server"|"openssh-client"=>Some(("openbsd","openssh")),_=>None})else{continue};
+            add(vendor,product,if product=="linux_kernel"{"o"}else{"a"},&p.name,v,&p.version);
+        }
+    }
+    out
+}
+fn findings(path:&FsPath,i:&Inventory)->R<Option<Vec<Value>>>{
+    let mut c=risk::read(path)?;let tx=c.transaction()?;
+    if generation(&tx).is_none(){return Ok(None)}
+    let mut q=tx.prepare("SELECT bdu_id,version,cpe_version FROM bdu_app_index WHERE vendor=?1 AND product=?2 AND part=?3 AND scope IN ('*',?4)")?;
+    let mut out=BTreeMap::new();
+    let platform=if i.platform==Platform::Macos{"macos"}else{"linux"};
+    for o in observed(i){
+        let rows=q.query_map(params![o.vendor,o.product,o.part,platform],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?;
+        for row in rows{
+            let (id,rule,cpe)=row?;
+            if !matches_version(&o.version,&rule,&cpe){continue}
+            let key=(id.clone(),o.name.clone(),o.observed.clone());
+            out.entry(key).or_insert_with(||json!({"cve":id,"identifier_kind":"bdu","vendor":"bdu","evidence":"bdu_applicability_review","state":"reported_needs_review","priority":"unknown","source_package":o.name,"source_version":o.observed,"upstream_version":o.version,"bdu_version_rule":rule,"binaries":[o.name],"fixed_source_version":null}));
+        }
+    }
+    Ok(Some(out.into_values().collect()))
+}
+pub(super) fn merge(path:&FsPath,i:&Inventory,mut base:Value)->Value{
+    let extra=match findings(path,i){
+        Ok(Some(v))=>v,
+        Ok(None)=>{base["bdu_assessment"]=json!({"status":"index_pending","matches":0});return base},
+        Err(_)=>{base["bdu_assessment"]=json!({"status":"feed_unavailable","matches":0});return base},
+    };
+    let count=extra.iter().filter_map(|x|x["cve"].as_str()).collect::<BTreeSet<_>>().len();
+    base["bdu_assessment"]=json!({"status":"partial","matches":count});
+    base["bdu_count"]=json!(count);
+    if extra.is_empty(){return base}
+    let mut items=base["items"].as_array().cloned().unwrap_or_default();
+    items.extend(extra);
+    // Keep an authoritative vendor result intact: BDU cannot override it
+    // or disable previously proven native fixes.
+    if !matches!(base["status"].as_str(),Some("ok"|"partial"|"stale")){
+        base["primary_status"]=base["status"].clone();base["status"]=json!("partial");
+    }
+    let n=items.iter().filter(|v|v["identifier_kind"]=="bdu").count() as u64;
+    let cves=base["cve_count"].as_u64().unwrap_or(0);
+    let primary_total=base["total"].as_u64().unwrap_or(0);
+    let primary_review=base["review_total"].as_u64().unwrap_or_else(||base["review_cves"].as_u64().unwrap_or(0));
+    base["total"]=json!(primary_total+n);
+    base["cve_count"]=json!(cves);
+    base["vulnerability_count"]=json!(cves+count as u64);
+    base["review_total"]=json!(primary_review+count as u64);
+    base["items"]=json!(items);base
 }
 // Exact CVE joins only; don't treat BDU's non-public exploit status as PoC evidence.
 #[derive(Clone,Debug,Serialize)]pub(super) struct Link{pub id:String,pub title:String,pub updated:Option<String>}
 pub(super) fn lookup(c:&Connection,ids:&BTreeSet<String>)->BTreeMap<String,Vec<Link>>{
     let mut out=BTreeMap::new();
-    let Ok(mut q)=c.prepare("SELECT b.id,b.title,b.updated FROM bdu_cves x JOIN bdu_records b ON b.id=x.bdu_id WHERE x.cve=?1 ORDER BY b.id LIMIT 50")else{return out};
+    let Ok(mut q)=c.prepare("SELECT b.id,b.title,b.updated FROM bdu_cves x JOIN bdu_records b ON b.id=x.bdu_id WHERE x.cve=?1 UNION SELECT id,title,updated FROM bdu_records WHERE id=?1 ORDER BY 1 LIMIT 50")else{return out};
     for id in ids{if let Ok(rows)=q.query_map([id],|r|Ok(Link{id:r.get(0)?,title:r.get(1)?,updated:r.get(2)?})){if let Ok(v)=rows.collect::<Result<Vec<_>,_>>(){if !v.is_empty(){out.insert(id.clone(),v);}}}}
     out
 }

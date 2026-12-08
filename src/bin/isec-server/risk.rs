@@ -368,6 +368,14 @@ async fn annual(state:&StateHandle,client:&reqwest::Client){
         tokio::select!{_=tokio::time::sleep(Duration::from_secs(3))=>{},_=state.wake.notified()=>{}}
     }
 }
+pub(super) async fn prepare_bdu_index(state:StateHandle){
+    let _writer=state.writer.lock().await;
+    let path=state.path.clone();
+    match tokio::task::spawn_blocking(move||bdu::backfill(&path)).await{
+        Ok(Ok(n))=>{if n>0{println!("ISEC BDU application index: {n} rules indexed");}},
+        _=>eprintln!("ISEC BDU application index unavailable; prior cache retained"),
+    }
+}
 pub(super) async fn maintain(state:StateHandle){
     let Ok(client)=client()else{eprintln!("risk sync HTTP client initialization failed");return};
     // Independent downloads, a single local database writer, no minute-long
@@ -401,6 +409,7 @@ pub(super) fn lookup(path:&FsPath,ids:&BTreeSet<String>)->BTreeMap<String,Info>{
     let edb_checked=meta.get("exploitdb").map(|m|m.checked_at);let edb_fresh=edb&&checked(meta.get("exploitdb"),3*DAY);
     let mut bdu_links=bdu::lookup(&tx,ids);let bdu_fresh=checked(meta.get("bdu"),3*DAY);
     for id in ids{
+        if bdu::valid_id(id){result.insert(id.clone(),Info{bdu:bdu_links.remove(id).unwrap_or_default(),bdu_fresh,..Default::default()});continue}
         let annual=cve_year(id).and_then(|y|meta.get(&format!("nvd:{}",y.max(2002))));
         let covered=annual.is_some();
         let row=q.query_row([id],|r|{
@@ -415,8 +424,9 @@ pub(super) fn lookup(path:&FsPath,ids:&BTreeSet<String>)->BTreeMap<String,Info>{
         if let Ok(mut v)=row{v.bdu=bdu_links.remove(id).unwrap_or_default();v.bdu_fresh=bdu_fresh;result.insert(id.clone(),v);}
     }result
 }
-pub(super) fn app_generation(path:&FsPath)->Option<i64>{
-    let c=read(path).ok()?;c.query_row("SELECT revision FROM nvd_app_generation WHERE id=1",[],|r|r.get(0)).ok()
+pub(super) fn app_generations(path:&FsPath)->(Option<i64>,Option<i64>){
+    let Ok(c)=read(path)else{return (None,None)};
+    (c.query_row("SELECT revision FROM nvd_app_generation WHERE id=1",[],|r|r.get(0)).ok(),bdu::generation(&c))
 }
 pub(super) fn priority_rank(p:&str)->u8{match p{"p1"=>4,"p2"=>3,"p3"=>2,"p4"=>1,_=>0}}
 pub(super) fn describe(info:Option<&Info>,vendor:&str,threshold:f64)->Value{
