@@ -113,8 +113,12 @@ fn import_min(path:&FsPath,source:&FsPath,min:usize)->R<usize>{
         }
     }
     let mut zip=zip::ZipArchive::new(file)?;
-    if zip.len()!=1{return Err("expected one XML member in BDU ZIP".into())}
-    let entry=zip.by_index(0)?;
+    if zip.len()>32{return Err("BDU ZIP has too many members".into())}
+    let mut xml=None;
+    for i in 0..zip.len(){let e=zip.by_index(i)?;if e.is_file()&&e.name().to_ascii_lowercase().ends_with(".xml"){
+        if xml.replace(i).is_some(){return Err("multiple XML members in BDU ZIP".into())}
+    }}
+    let entry=zip.by_index(xml.ok_or("no BDU XML member")?)?;
     if !entry.is_file()||!entry.name().to_ascii_lowercase().ends_with(".xml")||entry.size()==0||entry.size()>MAX_XML{return Err("invalid BDU ZIP member".into())}
     tx.execute_batch("DELETE FROM bdu_cves; DELETE FROM bdu_records;")?;
     let mut newest=None::<String>;

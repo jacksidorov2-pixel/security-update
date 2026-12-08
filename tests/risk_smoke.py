@@ -54,7 +54,8 @@ with tempfile.TemporaryDirectory() as work:
                 bid=f'BDU:2025-{1 if duplicate else n:05d}'
                 links=f'<identifier type="CVE">{ids[0]}</identifier><identifier type="other">{ids[1]}</identifier>' if n==1 else ''
                 records.append(f'<vul><identifier>{bid}</identifier><name>Test {n}</name><description>Text &amp; metadata</description><last_upd_date>01.05.2025</last_upd_date><vulnerable_software><soft><name>Demo</name><vendor>Example</vendor><version>1.0</version></soft></vulnerable_software><cvss3><vector score="9.8">CVSS:3.1/AV:N</vector></cvss3><exploit_status>Существует</exploit_status><identifiers>{links}</identifiers></vul>')
-            z.writestr('vulxml.xml',f'<vulnerabilities count="{declared if declared is not None else count}">'+''.join(records)+'</vulnerabilities>')
+            z.writestr('export/','')
+            z.writestr('export/vulxml.xml',f'<vulnerabilities count="{declared if declared is not None else count}">'+''.join(records)+'</vulnerabilities>')
     make_bdu();run('import-risk','bdu',bdu)
     run('import-risk','bdu',bdu)
     make_bdu(declared=10001);run('import-risk','bdu',bdu,ok=False)

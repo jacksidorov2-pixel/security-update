@@ -21,10 +21,10 @@ if __name__=='__main__':
         print('BDU TLS exception: official URL only, no redirects',flush=True)
         download(path)
         with zipfile.ZipFile(path) as z:
-            infos=z.infolist()
-            assert len(infos)==1 and infos[0].filename.lower().endswith('.xml') and 0<infos[0].file_size<=1024**3
+            infos=[i for i in z.infolist() if not i.is_dir() and i.filename.lower().endswith('.xml')]
+            assert len(z.infolist())<=32 and len(infos)==1 and infos[0].filename.lower().endswith('.xml') and 0<infos[0].file_size<=1024**3
             with z.open(infos[0]) as f:
                 parser=ET.iterparse(f,events=('start','end'))
                 _,root=next(parser)
                 assert root.tag=='vulnerabilities' and int(root.attrib['count'])>10000
-                print('PASS: official BDU ZIP schema; declared count:',root.attrib['count'],flush=True)
+                print('PASS: official BDU ZIP schema; declared count:',root.attrib['count'],'XML bytes:',infos[0].file_size,flush=True)
