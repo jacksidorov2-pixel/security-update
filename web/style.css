@@ -12,7 +12,7 @@ input.check{width:auto;display:inline;margin-right:8px}
 .risk-filters label{display:flex;align-items:center;gap:.4rem;font-size:.8rem;color:var(--muted)}
 .risk-filters input[type=number]{width:5.7rem;min-width:0}
 .risk-filters input[type=checkbox]{width:auto;margin:0}
-.risk-table table{min-width:770px}
+.risk-table table{min-width:930px}
 .risk-vector{overflow-wrap:anywhere}
 .source-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:16px;margin-top:18px}
 .source-card{border:1px solid var(--border);background:var(--card);border-radius:12px;padding:14px;min-width:0}

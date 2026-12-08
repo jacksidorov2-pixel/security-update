@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Offline end-to-end enrichment, risk filters, cache validation, and policy isolation."""
-import datetime, gzip, hashlib, io, json, os, socket, sqlite3, subprocess, tarfile, tempfile, time
+import csv, datetime, gzip, hashlib, io, json, os, socket, sqlite3, subprocess, tarfile, tempfile, time
 from pathlib import Path
 import urllib.request, urllib.error
 ADMIN='a'*64
@@ -9,7 +9,7 @@ with socket.socket() as sock:
 base=f'http://127.0.0.1:{port}'
 with tempfile.TemporaryDirectory() as work:
     root=Path(work);dbpath=root/'test.db';riskpath=root/'test.db.risk.sqlite';archive=root/'fixture.tar.xz'
-    env=dict(os.environ,ISEC_ADMIN_TOKEN=ADMIN,ISEC_VULN_SYNC='0',ISEC_RISK_SYNC='0',ISEC_LISTEN=f'127.0.0.1:{port}',ISEC_DB=str(dbpath))
+    env=dict(os.environ,ISEC_EXPLOIT_EPSS_THRESHOLD='0.20',ISEC_ADMIN_TOKEN=ADMIN,ISEC_VULN_SYNC='0',ISEC_RISK_SYNC='0',ISEC_LISTEN=f'127.0.0.1:{port}',ISEC_DB=str(dbpath))
     def run(*args,ok=True):
         p=subprocess.run(['target/debug/isec-server',*map(str,args)],env=env,capture_output=True,text=True,timeout=30)
         assert (p.returncode==0)==ok,(args,p.stdout,p.stderr)
@@ -33,7 +33,8 @@ with tempfile.TemporaryDirectory() as work:
     records=[{'cve':{'id':i,'lastModified':'2025-05-01T00:00:00.000','vulnStatus':'Analyzed','metrics':m}} for i,m in [
         (ids[0],{'cvssMetricV31':[metric('3.1',3.1)]}),
         (ids[2],{'cvssMetricV40':[metric('4.0',9.5),metric('4.0',9.9,'cna@example.org','Secondary')],'cvssMetricV31':[metric('3.1',8.5)]}),
-        (ids[4],{})]]
+        (ids[3],{}),(ids[4],{})]]
+    records[2]['cve']['references']=[{'url':'https://example.invalid/metadata-only','tags':['Exploit']}]
     raw=json.dumps({'vulnerabilities':records}).encode()
     gz=root/'nvd.gz';gz.write_bytes(gzip.compress(raw))
     meta=root/'nvd.meta'
@@ -102,7 +103,7 @@ with tempfile.TemporaryDirectory() as work:
             time.sleep(.15)
         else:raise AssertionError(a)
         rows={r['cve']:r for r in a['items']}
-        assert a['risk_summary']=={'urgent':2,'kev':1,'cvss_scored':2,'epss_scored':2},a
+        assert a['risk_summary']=={'urgent':2,'kev':1,'cvss_scored':2,'epss_scored':2,'public_exploits':0,'exploit_epss':0},a
         assert rows[ids[0]]['risk']['priority']=='p1' and rows[ids[0]]['priority']=='low'
         assert rows[ids[1]]['risk']['priority']=='p2' and rows[ids[1]]['risk']['epss']['score']==.15
         assert rows[ids[2]]['risk']['priority']=='p1' and rows[ids[2]]['risk']['cvss']['score']==9.5
@@ -118,17 +119,71 @@ with tempfile.TemporaryDirectory() as work:
         dev=call(ap+'/'+id+'/view/vulnerabilities')['assessment']
         assert next(x for x in dev['items'] if x['cve']==ids[2])['risk']['cvss']['version']=='4.0'
         assert call(agent+'/patches/pending',key) is None
+        # No downloaded catalog: KEV does not imply a public PoC; an NVD tag
+        # only supports review. No blanket absence from a missing data source.
+        assert rows[ids[0]]['risk']['public_exploit']['status']=='unknown'
+        assert rows[ids[3]]['risk']['public_exploit']['status']=='review'
+        assert rows[ids[3]]['risk']['public_exploit']['nvd_tagged_references']==1
+        edb=root/'catalog.csv'
+        def catalog(entries):
+            with edb.open('w',newline='') as f:
+                w=csv.writer(f)
+                w.writerow(['id','file','description','date_published','verified','codes'])
+                for i,verified,codes in entries:w.writerow([i,'unused','a quoted, description',today,verified,codes])
+        catalog([(100,1,ids[1]+';'+ids[2]+';'+ids[2]),(101,0,ids[3]),(102,1,'prefix-'+ids[4]+';'+ids[4]+'0')])
+        run('import-risk','exploitdb',edb)
+        a=call(vp);rows={r['cve']:r for r in a['items']}
+        assert rows[ids[0]]['risk']['public_exploit']['status']=='not_found'
+        assert rows[ids[0]]['risk']['priority']=='p1' and rows[ids[0]]['risk']['kev']
+        assert rows[ids[1]]['risk']['public_exploit']['status']=='present'
+        assert rows[ids[1]]['risk']['priority']=='p2' and rows[ids[1]]['risk']['public_exploit']['combined'] is False
+        assert rows[ids[2]]['risk']['public_exploit']['combined'] is True
+        assert rows[ids[3]]['risk']['public_exploit']['status']=='review'
+        assert rows[ids[4]]['risk']['public_exploit']['status']=='not_found'
+        assert call(vp+'?exploit=present')['total']==2
+        assert call(vp+'?exploit=review')['total']==1
+        assert call(vp+'?exploit_epss=true')['total']==1
+        assert call(vp+'?exploit=not_found')['total']==2
+        call(vp+'?exploit=bad',status=400)
+        assert call(vp+'/'+ids[1])['risk']['public_exploit']['verified_edb_id']==100
+        assert next(x for x in call(ap+'/'+id+'/view/vulnerabilities')['assessment']['items'] if x['cve']==ids[1])['risk']['public_exploit']['status']=='present'
+        assert next(x for x in call(sp)['items'] if x['id']=='exploitdb')['metadata']['records']==3
+        # Duplicate IDs, malformed marker and incomplete data cannot erase the last-good snapshot.
+        catalog([(100,1,ids[1]),(100,0,ids[4])]);run('import-risk','exploitdb',edb,ok=False)
+        catalog([(100,'bad',ids[1])]);run('import-risk','exploitdb',edb,ok=False)
+        assert call(vp+'?exploit=present')['total']==2
+        # Configurable threshold, still only an analytical recommendation.
+        p.terminate();p.wait(timeout=10)
+        env['ISEC_EXPLOIT_EPSS_THRESHOLD']='0.10'
+        p=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL)
+        for _ in range(60):
+            try:
+                if call('/healthz')['status']=='ok':break
+            except OSError:time.sleep(.1)
+        else:raise AssertionError('server did not restart')
+        for _ in range(100):
+            a=call(vp)
+            if a['total']==5:break
+            time.sleep(.15)
+        assert a['total']==5,a
+        assert call(vp+'?exploit_epss=true')['total']==2
+        assert call(vp+'/'+ids[1])['risk']['reason']=='exploit_and_epss'
+        assert call(vp+'/'+ids[1])['risk']['priority']=='p1'
+        assert call(agent+'/patches/pending',key) is None
         # Risk enrichment must not change vendor-level automatic policy selection.
         pp='/api/v1/admin/policies';rules=call(pp)['default_rules']
         group=call(pp,body={'id':None,'revision':None,'name':'Risk advisory','enabled':False,'rules':rules,'exclusions':[],'device_ids':[id]})
         assert call(pp+'/'+group['id']+'/run',body={})['devices'][0]['result']['candidates']==1
         # Expired snapshots remain available, but stale EPSS does not promote.
         with sqlite3.connect(riskpath) as c:
-            c.execute("UPDATE risk_meta SET checked_at=0 WHERE source IN ('kev','epss')")
+            c.execute("UPDATE risk_meta SET checked_at=0 WHERE source IN ('kev','epss','exploitdb')")
         old=call(vp);rows={r['cve']:r for r in old['items']}
         assert rows[ids[0]]['risk']['kev'] is True and rows[ids[0]]['risk']['kev_status']=='stale'
-        assert rows[ids[1]]['risk']['kev'] is None and rows[ids[1]]['risk']['epss_status']=='stale' and rows[ids[1]]['risk']['priority']=='p3'
+        assert rows[ids[1]]['risk']['kev'] is None and rows[ids[1]]['risk']['epss_status']=='stale' and rows[ids[1]]['risk']['priority']=='p2' and rows[ids[1]]['risk']['reason']=='public_exploit'
         assert call(vp+'?min_epss=0.1')['total']==0
-        print('PASS: offline CVSS/KEV/EPSS, advisory priority, last-good cache, filters, device view, vendor-only policy, stale values and auth')
+        assert call(vp+'?exploit_epss=true')['total']==0
+        assert rows[ids[4]]['risk']['public_exploit']['status']=='unknown'
+        assert rows[ids[1]]['risk']['public_exploit']['status']=='present' and not rows[ids[1]]['risk']['public_exploit']['edb_fresh']
+        print('PASS: offline CVSS/KEV/EPSS/public exploit, exact catalog joins, configurable combined prioritization, advisory priority, last-good cache, filters, device view, vendor-only policy, stale values and auth')
     finally:
         p.terminate();p.wait(timeout=10)
