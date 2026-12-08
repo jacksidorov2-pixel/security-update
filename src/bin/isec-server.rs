@@ -1,5 +1,5 @@
-// Server-only releases do not change the Cargo/agent identity.
-const SERVER_VERSION: &str = "0.8.19";
+// Shared build version keeps CI packaging and the agent smoke upgrade aligned.
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 use axum::{Router, Json, extract::{State,Path,DefaultBodyLimit}, http::{HeaderMap,StatusCode,header,HeaderValue,Request}, middleware::{self,Next}, response::{IntoResponse,Response,Html}, routing::{get,post}};
 use isec_update_center::{Inventory,Platform,JobKind,NewJob,Lease,JobResult,Outcome,now,valid_text,valid_inventory,EnrollmentRequest,vulnerability,debian,rhel_vex,rpm_feed,apple_advisory,vendor_evidence,release};

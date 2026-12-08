@@ -5,13 +5,16 @@ const path = require('node:path');
 const { chromium, expect } = require('playwright/test');
 
 const origin = 'http://isec-fixture.invalid';
+const serverVersion = fs.readFileSync(path.join(__dirname, '../Cargo.toml'), 'utf8')
+  .match(/^version = "([^"]+)"$/m)[1];
 const assets = new Map([
   ['/', ['index.html', 'text/html']],
   ['/app.js', ['app.js', 'application/javascript']],
   ['/style.css', ['style.css', 'text/css']],
 ].map(([url, [file, type]]) => [url, {
   contentType: type + '; charset=utf-8',
-  body: fs.readFileSync(path.join(__dirname, '../web', file), 'utf8'),
+  body: fs.readFileSync(path.join(__dirname, '../web', file), 'utf8')
+    .replaceAll('{{ISEC_VERSION}}', serverVersion),
 }]));
 const target = { version: '0.8.15', platform: 'linux', arch: 'x86_64', sha256: 'a'.repeat(64) };
 const station = {
@@ -50,6 +53,8 @@ const station = {
       });
 
       await page.goto(origin);
+      await expect(page.locator('#login .eyebrow')).toContainText(serverVersion);
+      assert.notEqual(station.agent_version, serverVersion);
       await page.locator('#token').fill('synthetic-test-token-not-a-credential');
       await page.locator('#login-form button').click();
       await page.locator('#agents-tab').click();
@@ -87,6 +92,7 @@ const station = {
       await refresh.click();
       await expect(row).toContainText('Релиз не опубликован');
       await expect(row).toContainText('На связи');
+      await expect(row).toContainText(station.agent_version);
       await expect(row.getByRole('checkbox')).toBeDisabled();
       await expect(row.getByRole('checkbox')).not.toBeChecked();
       await expect(approve).toBeDisabled();
