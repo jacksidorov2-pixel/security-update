@@ -54,6 +54,11 @@ with tempfile.TemporaryDirectory() as work:
             records=[]
             for n in range(1,count+1):
                 bid=f'BDU:2025-{1 if duplicate else n:05d}'
+                if n>10:
+                    # Keep the real import floor without repeating enrichment
+                    # fields on padding rows that never match test inventory.
+                    records.append(f'<vul><identifier>{bid}</identifier><name>Test {n}</name></vul>')
+                    continue
                 links=f'<identifier type="CVE">{ids[0]}</identifier><identifier type="other">{ids[1]}</identifier>' if n==1 else ''
                 sw='<name>Demo</name><vendor>Example</vendor><version>1.0</version>'
                 if independent and 1<=n<=10:

@@ -96,15 +96,24 @@ const station = {
       await expect(row.getByRole('checkbox')).toBeDisabled();
       await expect(row.getByRole('checkbox')).not.toBeChecked();
       await expect(approve).toBeDisabled();
+      await expect(view.locator('#agents-select')).toBeDisabled();
+      await expect(row).not.toContainText('Цель:');
       await expect(warning).toBeHidden();
 
       fleet = { ...fleet, bootstrap_ready: false };
       await refresh.click();
       await expect(warning).toBeVisible();
       await expect(warning).toContainText('Публичный ключ для первоначального доверия не опубликован.');
-      fleet = { ...fleet, bootstrap_ready: true };
+      fleet = {
+        bootstrap_ready: true, manifests: [target],
+        devices: [{ ...station, eligible: true, target_manifest: target }],
+      };
       await refresh.click();
       await expect(warning).toBeHidden();
+      await expect(row).toContainText('Цель: 0.8.15 · linux / x86_64');
+      await expect(row.getByRole('checkbox')).toBeEnabled();
+      await expect(row.getByRole('checkbox')).not.toBeChecked();
+      await expect(approve).toBeDisabled();
       assert.deepEqual(errors, []);
       assert.deepEqual(unexpected, []);
       await page.close();
