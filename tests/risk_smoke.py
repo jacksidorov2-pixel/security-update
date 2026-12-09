@@ -10,9 +10,11 @@ base=f'http://127.0.0.1:{port}'
 with tempfile.TemporaryDirectory() as work:
     root=Path(work);dbpath=root/'test.db';riskpath=root/'test.db.risk.sqlite';archive=root/'fixture.tar.xz'
     env=dict(os.environ,ISEC_EXPLOIT_EPSS_THRESHOLD='0.20',ISEC_ADMIN_TOKEN=ADMIN,ISEC_VULN_SYNC='0',ISEC_RISK_SYNC='0',ISEC_LISTEN=f'127.0.0.1:{port}',ISEC_DB=str(dbpath))
-    def run(*args,ok=True):
+    def run(*args,ok=True,error=None):
         p=subprocess.run(['target/debug/isec-server',*map(str,args)],env=env,capture_output=True,text=True,timeout=30)
         assert (p.returncode==0)==ok,(args,p.stdout,p.stderr)
+        if error is not None:
+            assert error in p.stderr,(args,p.stdout,p.stderr)
     ids=[f'CVE-2025-{n}' for n in range(1001,1006)]
     names=['git','libdemo','libhello','libmeh','libunknown']
     levels=['low','medium','low','high','negligible']
@@ -52,6 +54,11 @@ with tempfile.TemporaryDirectory() as work:
             records=[]
             for n in range(1,count+1):
                 bid=f'BDU:2025-{1 if duplicate else n:05d}'
+                if n>10:
+                    # Keep the real import floor without repeating enrichment
+                    # fields on padding rows that never match test inventory.
+                    records.append(f'<vul><identifier>{bid}</identifier><name>Test {n}</name></vul>')
+                    continue
                 links=f'<identifier type="CVE">{ids[0]}</identifier><identifier type="other">{ids[1]}</identifier>' if n==1 else ''
                 sw='<name>Demo</name><vendor>Example</vendor><version>1.0</version>'
                 if independent and 1<=n<=10:
@@ -66,7 +73,13 @@ with tempfile.TemporaryDirectory() as work:
             z.writestr('export/vulxml.xml',f'<vulnerabilities count="{declared if declared is not None else count}">'+''.join(records)+'</vulnerabilities>')
     make_bdu();run('import-risk','bdu',bdu)
     run('import-risk','bdu',bdu)
-    make_bdu(declared=10001);run('import-risk','bdu',bdu,ok=False)
+    def bdu_snapshot():
+        with sqlite3.connect(riskpath) as c:
+            return (c.execute("SELECT * FROM risk_meta WHERE source='bdu'").fetchone(),
+                    c.execute("SELECT * FROM bdu_app_meta WHERE id=1").fetchone())
+    before=bdu_snapshot()
+    make_bdu(declared=10001);run('import-risk','bdu',bdu,ok=False,error='truncated/incomplete BDU XML')
+    assert bdu_snapshot()==before
     make_bdu(duplicate=True);run('import-risk','bdu',bdu,ok=False)
     make_bdu(count=100);run('import-risk','bdu',bdu,ok=False)
     with sqlite3.connect(riskpath) as c:
@@ -286,7 +299,9 @@ with tempfile.TemporaryDirectory() as work:
         run('import-risk','bdu',bdu)
         with sqlite3.connect(riskpath) as c:
             assert c.execute("SELECT revision FROM bdu_app_meta").fetchone()==(1,)
-        make_bdu(declared=10001);run('import-risk','bdu',bdu,ok=False)
+        before=bdu_snapshot()
+        make_bdu(declared=10001);run('import-risk','bdu',bdu,ok=False,error='truncated/incomplete BDU XML')
+        assert bdu_snapshot()==before
         assert call(vp+'?source=bdu_only')['total']==1
         # A replacement archive removing the candidate invalidates old results.
         make_bdu();run('import-risk','bdu',bdu)

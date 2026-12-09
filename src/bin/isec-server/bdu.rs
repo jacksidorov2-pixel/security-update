@@ -52,7 +52,8 @@ fn iso_date(s:&str)->Option<String>{
     if p.next().is_some()||d.len()!=2||m.len()!=2||y.len()!=4{return None}
     let s=format!("{y}-{m}-{d}");super::risk::date_epoch(&s)?;Some(s)
 }
-fn parse<Rd:std::io::BufRead,F:FnMut(Record)->R<()>>(input:Rd,mut save:F,min:usize)->R<usize>{
+// With no sink, validate the XML envelope and count without decoding records.
+fn parse<Rd:std::io::BufRead>(input:Rd,mut save:Option<&mut dyn FnMut(Record)->R<()>>,min:usize)->R<usize>{
     let mut reader=Reader::from_reader(input);
     let mut buf=Vec::new();let mut record=Writer::new(Vec::new());
     let mut depth=0usize;let mut total=0usize;let mut declared=None;let mut closed=false;
@@ -68,21 +69,23 @@ fn parse<Rd:std::io::BufRead,F:FnMut(Record)->R<()>>(input:Rd,mut save:F,min:usi
                     if declared.is_none_or(|n|n<min||n>500_000){return Err("BDU archive count exceeds bounds".into())}
                 }else if depth==1{
                     if e.name().as_ref()!=b"vul"{return Err("unexpected BDU record".into())}
-                    record=Writer::new(Vec::new());
                 }
                 depth+=1;if depth>40{return Err("BDU XML nesting exceeds limit".into())}
-                if depth>=2{record.write_event(event.borrow())?;}
+                if depth>=2&&save.is_some(){record.write_event(event.borrow())?;}
             },
             Event::End(e)=>{
                 if depth==0{return Err("unbalanced BDU XML".into())}
-                if depth>=2{record.write_event(event.borrow())?;}
+                if depth>=2&&save.is_some(){record.write_event(event.borrow())?;}
                 if depth==2{
                     if e.name().as_ref()!=b"vul"{return Err("invalid BDU closing record".into())}
-                    let raw=std::mem::replace(&mut record,Writer::new(Vec::new())).into_inner();
-                    if raw.len()>8*1024*1024{return Err("BDU record exceeds limit".into())}
-                    let r:Record=quick_xml::de::from_reader(raw.as_slice())?;
-                    if !valid_id(&r.identifier)||r.name.trim().is_empty()||r.vulnerable_software.soft.len()>10000||r.identifiers.identifier.len()>1000{return Err("invalid BDU record fields".into())}
-                    save(r)?;total+=1;
+                    if let Some(save)=save.as_deref_mut(){
+                        let raw=record.get_mut();
+                        if raw.len()>8*1024*1024{return Err("BDU record exceeds limit".into())}
+                        let r:Record=quick_xml::de::from_reader(raw.as_slice())?;
+                        if !valid_id(&r.identifier)||r.name.trim().is_empty()||r.vulnerable_software.soft.len()>10000||r.identifiers.identifier.len()>1000{return Err("invalid BDU record fields".into())}
+                        save(r)?;raw.clear();
+                    }
+                    total+=1;
                     if declared.is_none_or(|n|total>n){return Err("BDU record count mismatch".into())}
                 }else if depth==1{
                     if e.name().as_ref()!=b"vulnerabilities"{return Err("invalid BDU root close".into())}closed=true;
@@ -93,7 +96,7 @@ fn parse<Rd:std::io::BufRead,F:FnMut(Record)->R<()>>(input:Rd,mut save:F,min:usi
             Event::Text(t) if depth<2=>{if !t.as_ref().iter().all(|b|b.is_ascii_whitespace()){return Err("unexpected BDU root text".into())}},
             Event::Decl(_) if depth==0&&!closed&&declared.is_none()=>{},
             Event::Comment(_)=>{},
-            _ if depth>=2=>{record.write_event(event.borrow())?;},
+            _ if depth>=2=>{if save.is_some(){record.write_event(event.borrow())?;}},
             _=>return Err("unexpected BDU XML content".into())
         }
         if record.get_ref().len()>8*1024*1024{return Err("BDU record exceeds limit".into())}
@@ -120,14 +123,20 @@ fn import_min(path:&FsPath,source:&FsPath,min:usize)->R<usize>{
     for i in 0..zip.len(){let e=zip.by_index(i)?;if e.is_file()&&e.name().to_ascii_lowercase().ends_with(".xml"){
         if xml.replace(i).is_some(){return Err("multiple XML members in BDU ZIP".into())}
     }}
-    let entry=zip.by_index(xml.ok_or("no BDU XML member")?)?;
-    if !entry.is_file()||!entry.name().to_ascii_lowercase().ends_with(".xml")||entry.size()==0||entry.size()>MAX_XML{return Err("invalid BDU ZIP member".into())}
+    let xml=xml.ok_or("no BDU XML member")?;
+    {
+        let entry=zip.by_index(xml)?;
+        if !entry.is_file()||!entry.name().to_ascii_lowercase().ends_with(".xml")||entry.size()==0||entry.size()>MAX_XML{return Err("invalid BDU ZIP member".into())}
+        // Reject an incomplete export before decoding records or replacing any rows.
+        parse(BufReader::new(entry.take(MAX_XML+1)),None,min)?;
+    }
+    let entry=zip.by_index(xml)?;
     tx.execute_batch("DELETE FROM bdu_cves; DELETE FROM bdu_records;")?;
     let mut newest=None::<String>;
     let n={
         let mut insert=tx.prepare("INSERT INTO bdu_records VALUES(?1,?2,?3,?4,?5)")?;
         let mut link=tx.prepare("INSERT OR IGNORE INTO bdu_cves VALUES(?1,?2)")?;
-        parse(BufReader::new(entry.take(MAX_XML+1)),|r|{
+        parse(BufReader::new(entry.take(MAX_XML+1)),Some(&mut |r|{
             let date=iso_date(&r.last_upd_date);
             if let Some(d)=date.as_ref(){if newest.as_ref().is_none_or(|v|d>v){newest=Some(d.clone());}}
             insert.execute(params![r.identifier,r.name,r.description,date,serde_json::to_string(&r)?])?;
@@ -136,7 +145,7 @@ fn import_min(path:&FsPath,source:&FsPath,min:usize)->R<usize>{
                 if super::risk::cve_year(id).is_some(){link.execute(params![id,r.identifier])?;}
             }
             Ok(())
-        },min)?
+        }),min)?
     };
     if old.as_ref().is_some_and(|(count,_,date)|(n as i64)<count*8/10||date.as_ref().zip(newest.as_ref()).is_some_and(|(o,new)|new<o)){return Err("older or incomplete BDU export".into())}
     super::risk::metadata(&tx,"bdu",newest.as_deref(),n,Some(&digest))?;index(&tx,&digest)?;tx.commit()?;Ok(n)
@@ -384,6 +393,14 @@ pub(super) async fn detail(State(s):State<App>,h:HeaderMap,Path(id):Path<String>
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn count_preflight_preserves_record_validation(){
+        let xml=|count|format!("<vulnerabilities count=\"{count}\"><vul><identifier>invalid</identifier><name>Test</name></vul></vulnerabilities>");
+        assert_eq!(parse(xml(2).as_bytes(),None,1).unwrap_err().to_string(),"truncated/incomplete BDU XML");
+        let complete=xml(1);
+        assert_eq!(parse(complete.as_bytes(),None,1).unwrap(),1);
+        let mut save=|_| -> R<()> { panic!("invalid record must not reach storage") };
+        assert_eq!(parse(complete.as_bytes(),Some(&mut save),1).unwrap_err().to_string(),"invalid BDU record fields");
+    }
     #[test]fn conservative_rules(){
         assert!(matches_version("1.2","до 1.3","*"));
         assert!(!matches_version("1.3","до 1.3","*"));

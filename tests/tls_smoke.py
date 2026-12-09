@@ -21,6 +21,9 @@ from pathlib import Path
 ADMIN = 'a' * 64
 INGEST = 'i' * 64
 CURRENT_VERSION = subprocess.check_output(['target/debug/isec-server','--version'],text=True).strip()
+assert subprocess.check_output(['target/debug/isec-agent','--version'],text=True).strip() == CURRENT_VERSION, (
+    'Server and base agent must use the same build version until artifact lifecycles are split'
+)
 major, minor, patch_version = map(int,CURRENT_VERSION.split('.'))
 NEXT_VERSION = f'{major}.{minor}.{patch_version+1}'
 BROKEN_VERSION = f'{major}.{minor}.{patch_version+2}'
@@ -163,6 +166,8 @@ def verify_managed_update(root, ca, http, https, device, tls):
     if not candidate:
         return
     assert os.environ.get('GITHUB_ACTIONS') == 'true', 'privileged integration test is CI-only'
+    candidate_version = subprocess.check_output([candidate,'--version'],text=True).strip()
+    assert candidate_version == NEXT_VERSION, (candidate_version, NEXT_VERSION)
     installed = Path('/usr/local/bin/isec-agent')
     previous = Path('/usr/local/bin/isec-agent.previous')
     good = Path('/usr/local/bin/isec-agent.known-good')
@@ -341,9 +346,13 @@ with tempfile.TemporaryDirectory() as work:
                 time.sleep(.1)
         else:
             raise AssertionError(f'TLS listener did not start: {last_error}')
-        assert CURRENT_VERSION.encode() in call(http, '/')
-        assert portal('/healthz')['version']==CURRENT_VERSION
-        assert CURRENT_VERSION.encode() in portal('/')
+        expected_health = {'status': 'ok', 'protocol': 1, 'version': CURRENT_VERSION}
+        for listener in (lambda path: call(http, path), tls, portal):
+            assert listener('/healthz') == expected_health
+        for listener in (lambda path: call(http, path), portal):
+            page = listener('/')
+            assert f'ПИЛОТНЫЙ КОНТУР · {CURRENT_VERSION}'.encode() in page
+            assert f'ISEC Security Update Center {CURRENT_VERSION} ·'.encode() in page
         assert b'function' in portal('/app.js')
         assert portal('/style.css')
         portal('/api/v1/admin/devices',status=401)
