@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """End-to-end server test via a local temporary database. No real update commands."""
 import gzip, json, os, subprocess, tempfile, time, urllib.request, urllib.error, socket, uuid, sqlite3, tarfile, io
+from functools import partial
 from pathlib import Path
 ADMIN='a'*64
 INGEST='i'*64
 CURRENT_VERSION=subprocess.check_output(['target/debug/isec-server','--version'],text=True).strip()
 major,minor,patch_version=map(int,CURRENT_VERSION.split('.'))
 NEXT_VERSION=f'{major}.{minor}.{patch_version+1}'
+# Debug signing scans and hashes the full agent twice, then syncs it to disk.
+# Approval and download also verify the full artifact. Keep bounded headroom
+# on contended runners without changing the deadline for ordinary API calls.
+RELEASE_ARTIFACT_TIMEOUT = 120
 with socket.socket() as sock:
     sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
 base=f'http://127.0.0.1:{port}'
@@ -28,13 +33,13 @@ with tempfile.TemporaryDirectory() as work:
     assert feed.execute("SELECT count(*) FROM entries").fetchone()[0]==2
     feed.close()
     p=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL)
-    def call(path,token=None,body=None,method=None,status=200):
+    def call(path,token=None,body=None,method=None,status=200,*,timeout=10):
         data=json.dumps(body).encode() if body is not None else None
         headers={'Content-Type':'application/json'}
         if token:headers['Authorization']='Bearer '+token
         request=urllib.request.Request(base+path,data=data,headers=headers,method=method or ('POST' if data is not None else 'GET'))
         try:
-            with urllib.request.urlopen(request,timeout=10) as r:
+            with urllib.request.urlopen(request,timeout=timeout) as r:
                 assert r.status==status,(path,r.status,status)
                 data=r.read();return json.loads(data) if 'application/json' in r.headers.get('Content-Type','') else data
         except urllib.error.HTTPError as e:
@@ -335,16 +340,18 @@ with tempfile.TemporaryDirectory() as work:
         kdir=Path(work)/'signing';release_dir=Path(work)/'agent-releases';payload=Path(work)/'fixture-agent'
         subprocess.run(['strip','-o',str(payload),'target/debug/isec-agent'],check=True)
         subprocess.run(['target/debug/isec-server','release-keygen',str(kdir)],check=True,timeout=10)
+        print(f'Checking signed release fixture ({payload.stat().st_size} bytes)',flush=True)
         for wrong,v,arch in [(payload,NEXT_VERSION,'x86_64'),(payload,CURRENT_VERSION,'aarch64'),(Path('target/debug/isec-server'),CURRENT_VERSION,'x86_64')]:
             wrong_dir=Path(work)/'wrong-release'
-            result=subprocess.run(['target/debug/isec-server','sign-agent-release',str(kdir/'private.pkcs8'),str(wrong),v,arch,str(wrong_dir)],capture_output=True,timeout=20)
+            result=subprocess.run(['target/debug/isec-server','sign-agent-release',str(kdir/'private.pkcs8'),str(wrong),v,arch,str(wrong_dir)],capture_output=True,timeout=RELEASE_ARTIFACT_TIMEOUT)
             assert result.returncode!=0 and not wrong_dir.exists(),result.stderr
 
-        subprocess.run(['target/debug/isec-server','sign-agent-release',str(kdir/'private.pkcs8'),str(payload),CURRENT_VERSION,'x86_64',str(release_dir)],check=True,timeout=10,stdout=subprocess.DEVNULL)
+        subprocess.run(['target/debug/isec-server','sign-agent-release',str(kdir/'private.pkcs8'),str(payload),CURRENT_VERSION,'x86_64',str(release_dir)],check=True,timeout=RELEASE_ARTIFACT_TIMEOUT,stdout=subprocess.DEVNULL)
         (release_dir/'agent-release.pub').write_bytes((kdir/'agent-release.pub').read_bytes())
         m=json.loads((release_dir/'current.json').read_text())
+        artifact_call=partial(call,timeout=RELEASE_ARTIFACT_TIMEOUT)
         rp=ap+'/'+id+'/releases'
-        call(rp,ADMIN,{'sha256':m['sha256']},status=409)
+        artifact_call(rp,ADMIN,{'sha256':m['sha256']},status=409)
         snap['agent_release_key']=m['public_key'];call(agent+'/inventory',key,snap)
         assert not call(ap+'/'+id,ADMIN)['release_catalog']['eligible'] # desktop alone is insufficient
         hb={'version':'0.4.8','arch':'x86_64','public_key':m['public_key']}
@@ -352,9 +359,9 @@ with tempfile.TemporaryDirectory() as work:
         call(mp,other,hb,status=401)
         call(mp,key,dict(hb,version='0.4.1'),status=400)
         assert call(mp,key,dict(hb,arch='aarch64')) is None
-        call(rp,ADMIN,{'sha256':m['sha256']},status=409)
+        artifact_call(rp,ADMIN,{'sha256':m['sha256']},status=409)
         assert call(mp,key,dict(hb,public_key='0'*64)) is None
-        call(rp,ADMIN,{'sha256':m['sha256']},status=409)
+        artifact_call(rp,ADMIN,{'sha256':m['sha256']},status=409)
         assert call(mp,key,hb) is None
         assert call(ap+'/'+id,ADMIN)['release_catalog']['eligible']
         call(rp,key,{'sha256':m['sha256']},status=401)
@@ -378,40 +385,40 @@ with tempfile.TemporaryDirectory() as work:
         assert drows[b['device_id']]['reason']=='not_published'
         assert drows[id]['agent_version']=='0.4.1' and drows[id]['managed_updater']['version']=='0.4.8'
         assert 'packages' not in drows[id] and 'token' not in drows[id]
-        bulk=call(bulk_path,ADMIN,{'sha256':m['sha256'],'device_ids':[id,id,canary_id,skip['device_id'],b['device_id']]})
+        bulk=artifact_call(bulk_path,ADMIN,{'sha256':m['sha256'],'device_ids':[id,id,canary_id,skip['device_id'],b['device_id']]})
         assert bulk['created']==2 and bulk['skipped']==2,bulk
         assigned={d['device_id']:d['result'] for d in bulk['devices']}
         assert assigned[skip['device_id']]['reason']=='updater_missing'
-        assert call(bulk_path,ADMIN,{'sha256':m['sha256'],'device_ids':[id,canary_id]})['created']==0
+        assert artifact_call(bulk_path,ADMIN,{'sha256':m['sha256'],'device_ids':[id,canary_id]})['created']==0
         assert next(d for d in call(fleet_path,ADMIN)['devices'] if d['id']==id)['reason']=='release_active'
         for did in [id,canary_id]:call(ap+'/'+did+'/releases/'+assigned[did]['id']+'/cancel',ADMIN,{})
         # A package assignment reserves the station until the operator closes it.
         blocked_patch=str(uuid.uuid4());t=int(time.time())
         with sqlite3.connect(Path(work)/'test.db') as db:
             db.execute("INSERT INTO patch_assignments(id,device_id,plan,status,created_at,updated_at,next_reminder) VALUES(?,?,?,'awaiting_user',?,?,?)",(blocked_patch,canary_id,json.dumps({'updates':[]}),t,t,t))
-        assert call(bulk_path,ADMIN,{'sha256':m['sha256'],'device_ids':[canary_id]})['devices'][0]['result']['reason']=='patch_active'
+        assert artifact_call(bulk_path,ADMIN,{'sha256':m['sha256'],'device_ids':[canary_id]})['devices'][0]['result']['reason']=='patch_active'
         call(ap+'/'+canary_id+'/patches/'+blocked_patch+'/cancel',ADMIN,{})
         assert call(canary_mp,canary['token'],dict(hb,version=m['version'],supervisor='configured')) is None
         assert next(d for d in call(fleet_path,ADMIN)['devices'] if d['id']==canary_id)['reason']=='already_current'
         # Old heartbeat and incompatible key cannot be bypassed by bulk assignment.
         with sqlite3.connect(Path(work)/'test.db') as db:
             db.execute("UPDATE managed_updaters SET last_seen=0 WHERE device_id=?",(canary_id,))
-        assert call(bulk_path,ADMIN,{'sha256':m['sha256'],'device_ids':[canary_id]})['devices'][0]['result']['reason']=='heartbeat_stale'
+        assert artifact_call(bulk_path,ADMIN,{'sha256':m['sha256'],'device_ids':[canary_id]})['devices'][0]['result']['reason']=='heartbeat_stale'
         assert call(canary_mp,canary['token'],dict(hb,public_key='0'*64)) is None
-        assert call(bulk_path,ADMIN,{'sha256':m['sha256'],'device_ids':[canary_id]})['devices'][0]['result']['reason']=='incompatible'
+        assert artifact_call(bulk_path,ADMIN,{'sha256':m['sha256'],'device_ids':[canary_id]})['devices'][0]['result']['reason']=='incompatible'
         print('PASS: fleet diagnostics, canary/mass approval, shared compatibility gate, deduplication and authorization',flush=True)
-        cancelled=call(rp,ADMIN,{'sha256':m['sha256']})
+        cancelled=artifact_call(rp,ADMIN,{'sha256':m['sha256']})
         assert cancelled['status']=='queued'
         call(rp+'/'+cancelled['id']+'/cancel',ADMIN,{})
         assert call(mp,key,hb) is None
-        rj=call(rp,ADMIN,{'sha256':m['sha256']})['id'];rpath=agent+'/releases/'+rj
-        call(rp,ADMIN,{'sha256':m['sha256']},status=409)
+        rj=artifact_call(rp,ADMIN,{'sha256':m['sha256']})['id'];rpath=agent+'/releases/'+rj
+        artifact_call(rp,ADMIN,{'sha256':m['sha256']},status=409)
         assert call(agent+'/releases/pending',key) is None # old GUI cannot acquire managed job
         assert call(mp,key,hb)['manifest']==m
         call(rpath+'/binary',key,status=404)
         call(rpath+'/claim',key,{'sha256':m['sha256'],'consent':True,'network_confirmed':True},status=422)
         rl=call(rpath+'/claim',key,{'sha256':m['sha256']})
-        assert call(rpath+'/binary',key)==payload.read_bytes()
+        assert artifact_call(rpath+'/binary',key)==payload.read_bytes()
         call(rpath+'/binary',other,status=401)
         call(rp+'/'+rj+'/cancel',ADMIN,{},status=409)
         rr={'nonce':rl['nonce'],'installed':True,'message':'installed, restart pending'}
@@ -424,7 +431,7 @@ with tempfile.TemporaryDirectory() as work:
         frow=next(d for d in call(fleet_path,ADMIN)['devices'] if d['id']==id)
         assert frow['latest_release']['status']=='failed' and frow['last_error']['kind']=='agent' and 'actual managed updater' in frow['last_error']['message']
         # A recovered updater may retry the correct release; do not unlock an unrelated active job.
-        rj=call(rp,ADMIN,{'sha256':m['sha256']})['id'];rpath=agent+'/releases/'+rj
+        rj=artifact_call(rp,ADMIN,{'sha256':m['sha256']})['id'];rpath=agent+'/releases/'+rj
         assert call(mp,key,hb)['manifest']==m
         rl=call(rpath+'/claim',key,{'sha256':m['sha256']})
         assert call(rpath+'/report',key,dict(rr,nonce=rl['nonce']))['status']=='installed_pending_restart'
@@ -433,7 +440,7 @@ with tempfile.TemporaryDirectory() as work:
         assert detail['agent_releases'][0]['status']=='succeeded'
         assert detail['release_catalog']['managed_updater']['version']==CURRENT_VERSION
         assert detail['device']['agent_version']=='0.4.1' # desktop inventory is independent
-        call(rp,ADMIN,{'sha256':m['sha256']},status=409) # no same-version reinstall/downgrade
+        artifact_call(rp,ADMIN,{'sha256':m['sha256']},status=409) # no same-version reinstall/downgrade
         assert len(call('/api/v1/admin/audit',ADMIN)['events'])>=5
         call(ap+'/'+id+'/revoke',ADMIN,{});call(agent+'/poll',key,{},status=401);call(ap+'/'+id+'/jobs',ADMIN,{'kind':'scan'},status=404)
         print('PASS: enrollment keys, automatic registration, approval, CLI configuration, portal, authorization boundaries, isolated device credentials, inventory deltas, Ubuntu OSV, typed APT/Snap patch assignment, silent managed signed agent release flow, package reminders and consent, exact reports, audit and revocation')
