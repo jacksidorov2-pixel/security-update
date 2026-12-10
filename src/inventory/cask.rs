@@ -1,4 +1,4 @@
-//! Restricted app-only Cask pilot. Unrecognised metadata is review-only.
+//! App-only Cask adapter. Eligibility comes from exact local receipts and recipes, not product names.
 use serde::{Deserialize,Serialize};
 use serde_json::Value;
 use sha2::{Digest,Sha256};
@@ -19,21 +19,26 @@ pub fn valid_pin(p:&Pin)->bool{
         &&p.bundle_id.bytes().all(|b|b.is_ascii_alphanumeric()||b".-".contains(&b))
         &&p.team_id.len()==10&&p.team_id.bytes().all(|b|b.is_ascii_uppercase()||b.is_ascii_digit())
 }
-pub fn app_name(name:&str)->Option<&'static str>{
+pub fn legacy_app_name(name:&str)->Option<&'static str>{
     let (arch,full)=name.split_once(':')?;
     if !matches!(arch,"aarch64"|"x86_64"){return None}
     Some(match full.strip_prefix("homebrew/cask/")?{
         "krita"=>"Krita.app","joplin"=>"Joplin.app","freecad"=>"FreeCAD.app","kdenlive"=>"kdenlive.app",_=>return None
     })
 }
-pub fn native_name(name:&str)->bool{app_name(name).is_some()&&name.split_once(':').is_some_and(|(a,_)|a==std::env::consts::ARCH)}
+pub fn valid_name(name:&str)->bool{
+    let Some((arch,full))=name.split_once(':')else{return false};
+    matches!(arch,"aarch64"|"x86_64")&&full.strip_prefix("homebrew/cask/").is_some_and(|n|
+        !n.is_empty()&&n.len()<=120&&n.as_bytes()[0].is_ascii_alphanumeric()&&n.bytes().all(|b|b.is_ascii_alphanumeric()||b"@._+-".contains(&b)))
+}
+pub fn native_name(name:&str)->bool{valid_name(name)&&name.split_once(':').is_some_and(|(a,_)|a==std::env::consts::ARCH)}
 fn parts(v:&str)->Option<Vec<u32>>{
     if v.len()>40{return None}
     let a=v.split('.').map(|s|if !s.is_empty()&&s.bytes().all(|b|b.is_ascii_digit())&&(s.len()==1||!s.starts_with('0')){s.parse::<u32>().ok()}else{None}).collect::<Option<Vec<_>>>()?;
     (a.len()>=2&&a.len()<=5).then_some(a)
 }
 pub fn version(v:&str)->bool{parts(v).is_some()}
-pub fn upgrade(name:&str,old:&str,new:&str)->bool{app_name(name).is_some()&&parts(old).zip(parts(new)).is_some_and(|(a,b)|{
+pub fn upgrade(name:&str,old:&str,new:&str)->bool{valid_name(name)&&parts(old).zip(parts(new)).is_some_and(|(a,b)|{
     let n=a.len().max(b.len());let mut a=a;let mut b=b;a.resize(n,0);b.resize(n,0);b>a
 })}
 fn empty(v:&Value)->bool{v.is_null()||v.as_object().is_some_and(|m|m.is_empty())||v.as_array().is_some_and(|a|a.is_empty())}
@@ -62,19 +67,29 @@ fn artifacts(v:&Value,app:&str)->bool{
     }
     apps==1&&zaps<=1
 }
+// Derive the app path from the actual declarative recipe, not a token-to-path
+// mapping. Only a single plain .app in /Applications is accepted.
+fn artifact_app(v:&Value)->Option<String>{
+    let rows=v.as_array()?;
+    let mut apps=rows.iter().filter_map(|r|r.get("app"));
+    let args=apps.next()?.as_array()?;if apps.next().is_some(){return None}
+    let app=args.first()?.as_str()?;
+    if app.len()>200||!crate::valid_text(app,200)||app.starts_with('.')||app.starts_with('-')||app.contains('/')||app.contains('\\')||!app.ends_with(".app")||app.len()<=4{return None}
+    artifacts(v,app).then(||app.to_owned())
+}
 fn identity(row:&Value,name:&str)->bool{
     let token=name.rsplit('/').next().unwrap_or("");
-    row["tap"]=="homebrew/cask"&&row["token"]==token
+    valid_name(name)&&row["tap"]=="homebrew/cask"&&row["token"]==token
         &&row["full_token"].as_str().is_none_or(|s|s==token||s==format!("homebrew/cask/{token}"))
 }
 pub fn recipe(row:&Value,name:&str,target:&str)->Option<(String,String)>{
-    let app=app_name(name)?;
+    let app=artifact_app(&row["artifacts"])?;
     if !identity(row,name)||!version(target)||row["version"]!=target||row["deprecated"]!=false||row["disabled"]!=false
         ||row["auto_updates"].as_bool()==Some(true)||!(row["auto_updates"].is_null()||row["auto_updates"]==false)
         ||row["pinned"].as_bool()==Some(true)||!empty(&row["container"])||!empty(&row["conflicts_with"])
         ||!empty(&row["url_specs"])||!(row["caveats"].is_null()||row["caveats"]=="")
         ||!row["depends_on"].as_object().is_some_and(|m|m.keys().all(|k|matches!(k.as_str(),"macos"|"arch")))
-        ||!artifacts(&row["artifacts"],app){return None}
+        ||!artifacts(&row["artifacts"],&app){return None}
     let url=url::Url::parse(row["url"].as_str()?).ok()?;
     if url.scheme()!="https"||url.host().is_none()||!url.username().is_empty()||url.password().is_some()||url.fragment().is_some(){return None}
     let hash=row["sha256"].as_str()?.to_owned();if !patch::flatpak_commit(&hash){return None}
@@ -86,16 +101,17 @@ pub fn recipe(row:&Value,name:&str,target:&str)->Option<(String,String)>{
     Some((hash,format!("{:x}",Sha256::digest(bytes))))
 }
 fn old_tab(tab:&Value,definition:&Value,name:&str,installed:&str)->bool{
-    let Some(app)=app_name(name)else{return false};
+    let Some(app)=artifact_app(&tab["uninstall_artifacts"])else{return false};
+    if !valid_name(name){return false}
     tab["source"]["tap"]=="homebrew/cask"&&tab["source"]["version"]==installed
         &&(tab["loaded_from_api"]==true||tab["loaded_from_internal_api"]==true)
         &&tab["installed_on_request"]==true&&tab["uninstall_flight_blocks"]==false
         &&tab.get("runtime_dependencies").is_some_and(empty)
-        &&tab.get("uninstall_artifacts").is_some_and(|x|artifacts(x,app))
+        &&tab.get("uninstall_artifacts").is_some_and(|x|artifacts(x,&app))
         &&definition.as_object().is_some_and(|_|definition["token"].as_str().is_none_or(|s|s==name.rsplit('/').next().unwrap_or(""))
             &&definition["tap"].as_str().is_none_or(|s|s=="homebrew/cask")
             &&definition["version"].as_str().is_none_or(|s|s==installed)
-            &&definition.get("artifacts").is_none_or(|a|artifacts(a,app))
+            &&definition.get("artifacts").is_none_or(|a|artifact_app(a).as_deref()==Some(app.as_str()))
             &&definition["uninstall_flight_blocks"].as_bool()!=Some(true))
 }
 fn regular(p:&Path)->bool{std::fs::symlink_metadata(p).is_ok_and(|m|m.is_file()&&!m.file_type().is_symlink())}
@@ -104,7 +120,8 @@ fn read_json(p:&Path)->Option<Value>{
     if !regular(p)||std::fs::metadata(p).ok()?.len()>2*1024*1024{return None}
     serde_json::from_slice(&std::fs::read(p).ok()?).ok()
 }
-fn receipt(prefix:&Path,name:&str,installed:&str)->Option<()>{
+fn receipt(prefix:&Path,name:&str,installed:&str)->Option<String>{
+    if !native_name(name)||!version(installed){return None}
     let token=name.rsplit('/').next()?;
     let root=prefix.join("Caskroom").join(token).join(".metadata");
     if !directory(&prefix.join("Caskroom"))||!directory(&prefix.join("Caskroom").join(token))||!directory(&root){return None}
@@ -122,7 +139,8 @@ fn receipt(prefix:&Path,name:&str,installed:&str)->Option<()>{
     let path=rows.next()?.ok()?.path();
     if rows.next().is_some()||path!=casks.join(format!("{token}.json")){return None}
     let def=read_json(&path)?;
-    old_tab(&tab,&def,name,installed).then_some(())
+    if !old_tab(&tab,&def,name,installed){return None}
+    artifact_app(&tab["uninstall_artifacts"])
 }
 #[derive(Debug,Clone,PartialEq,Eq,PartialOrd,Ord,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,9 +162,13 @@ fn signing_fields(s:&str)->Option<Evidence>{
     let e=Evidence{bundle_id:id?.into(),team_id:team?.into()};
     valid_evidence(&e).then_some(e)
 }
+fn local_app(name:&str,installed:&str)->Option<String>{
+    let scope=super::homebrew::native_scope()?;
+    receipt(Path::new(scope.prefix()),name,installed)
+}
 pub async fn app_evidence(name:&str,installed:&str,verify:bool)->Option<Evidence>{
     if !cfg!(target_os="macos")||!native_name(name)||!version(installed){return None}
-    let path=PathBuf::from("/Applications").join(app_name(name)?);
+    let path=PathBuf::from("/Applications").join(local_app(name,installed)?);
     if !directory(&path)||path.canonicalize().ok()?!=path{return None}
     let app=path.to_str()?;let contents=path.join("Contents");if !directory(&contents){return None}
     let plist=contents.join("Info.plist");if !regular(&plist){return None}let plist=plist.to_str()?;
@@ -162,8 +184,8 @@ pub async fn app_evidence(name:&str,installed:&str,verify:bool)->Option<Evidence
     }
     Some(signer)
 }
-pub async fn writable(name:&str)->bool{
-    let Some(app)=app_name(name)else{return false};let path=PathBuf::from("/Applications").join(app);
+pub async fn writable(name:&str,installed:&str)->bool{
+    let Some(app)=local_app(name,installed)else{return false};let path=PathBuf::from("/Applications").join(app);
     let Some(uid)=text("/usr/bin/id",&["-u"]).await.and_then(|s|s.parse::<u32>().ok())else{return false};
     #[cfg(unix)]{use std::os::unix::fs::MetadataExt;if uid==0||!std::fs::metadata(&path).is_ok_and(|m|m.uid()==uid){return false}}
     output("/bin/test",&["-w","/Applications"],5).await.is_some()&&output("/bin/test",&["-w",path.to_str().unwrap_or("")],5).await.is_some()
@@ -176,12 +198,12 @@ pub(super) async fn enrich(scope:Scope,raw:&Value,s:&mut Snapshot){
         let name=format!("{}:homebrew/cask/{token}",scope.arch);
         if !native_name(&name)||!identity(row,&name){continue}
         let Some(installed)=row["installed"].as_str().filter(|v|version(v))else{continue};
-        if receipt(Path::new(scope.prefix()),&name,installed).is_none(){continue}
+        let Some(app)=receipt(Path::new(scope.prefix()),&name,installed)else{continue};
         let Some(e)=app_evidence(&name,installed,false).await else{continue};
         s.packages.push(Package{source:APP.into(),name:name.clone(),version:installed.into(),source_package:None,source_version:None,cask_identity:Some(e.clone())});
         s.cask_evidence.insert(name.clone(),e.clone());
         let Some(a)=s.available.iter_mut().find(|a|a.source==CASK&&a.name==name)else{continue};
-        if !upgrade(&name,installed,&a.target)||!writable(&name).await{continue}
+        if !upgrade(&name,installed,&a.target)||artifact_app(&row["artifacts"]).as_deref()!=Some(app.as_str())||!writable(&name,installed).await{continue}
         let Some((sha256,recipe_sha256))=recipe(row,&name,&a.target)else{continue};
         let pin=Pin{sha256,recipe_sha256,bundle_id:e.bundle_id,team_id:e.team_id};
         if !valid_pin(&pin){continue}
@@ -206,9 +228,9 @@ fn processes_match(ps:&str,app:&str)->bool{
     ps.lines().any(|l|{let l=l.trim().to_ascii_lowercase();l.contains(&format!("/{app}/"))||l.ends_with(&format!("/{app}"))||l==app||l==app.trim_end_matches(".app")})
 }
 const WORKSPACE:&str=r#"ObjC.import('AppKit');var a=$.NSWorkspace.sharedWorkspace.runningApplications;var r=[];for(var i=0;i<a.count;i++){var p=a.objectAtIndex(i);var id='',path='';try{id=ObjC.unwrap(p.bundleIdentifier)||''}catch(e){};try{path=ObjC.unwrap(p.bundleURL.path)||''}catch(e){};r.push([id,path]);}JSON.stringify(r)"#;
-pub async fn idle(name:&str,pin:&Pin)->bool{
-    let Some(app)=app_name(name)else{return false};
-    bundle_idle(app,&pin.bundle_id).await
+pub async fn idle(name:&str,installed:&str,pin:&Pin)->bool{
+    let Some(app)=local_app(name,installed)else{return false};
+    bundle_idle(&app,&pin.bundle_id).await
 }
 pub(super) async fn bundle_idle(app:&str,bundle:&str)->bool{
     let Some(ps)=text("/bin/ps",&["-ww","-axo","comm="]).await else{return false};
@@ -236,6 +258,16 @@ pub fn verify_archive(path:&Path,expected:&str)->bool{
         r["url"]=json!("https://example.org/other.dmg");assert_ne!(recipe(&r,&name(),"3.4.5").unwrap(),pin);
         for (k,v) in [("auto_updates",json!(true)),("sha256",json!("no_check")),("depends_on",json!({"formula":["openssl"]})),("url_specs",json!({"cookies":{}})),("artifacts",json!([{"pkg":["Joplin.pkg"]}])),("artifacts",json!([{"app":["Joplin.app"]},{"uninstall":[{"quit":"com.example"}]}])),("artifacts",json!([{"app":["Joplin.app"],"target":"/tmp/Joplin.app"}])),("artifacts",json!([{"app":["Joplin.app"]},{"postflight":null}])),("tap",json!("other/tap"))]{let mut r=row();r[k]=v;assert!(recipe(&r,&name(),"3.4.5").is_none(),"{k} {r}")}
         assert!(upgrade(&name(),"3.4.9","3.4.10"));assert!(!upgrade(&name(),"3.4.10","3.4.9"));assert!(!upgrade(&name(),"3.4","3.4.0"));assert!(!version("latest"));assert!(!version("3,12"));
+    }
+    #[test]fn arbitrary_official_app_only_recipe(){
+        let mut r=row();r["token"]=json!("new-vendor-app");r["full_token"]=json!("new-vendor-app");
+        r["artifacts"]=json!([{"app":["New Vendor.app"],"target":"/Applications/New Vendor.app"}]);
+        let name=format!("{}:homebrew/cask/new-vendor-app",std::env::consts::ARCH);
+        assert!(legacy_app_name(&name).is_none());assert!(recipe(&r,&name,"3.4.5").is_some());
+        for v in [json!([{"app":["../Escape.app"]}]),json!([{"app":["/Applications/Escape.app"]}]),json!([{"app":["New Vendor.app"]},{"app":["Extra.app"]}]),json!([{"app":["New Vendor.app"],"target":"/tmp/New Vendor.app"}]),json!([{"app":["New Vendor.app"]},{"postflight":null}])]{let mut bad=r.clone();bad["artifacts"]=v;assert!(recipe(&bad,&name,"3.4.5").is_none());}
+        assert!(!valid_name("aarch64:homebrew/cask/--force"));
+        assert!(!valid_name("aarch64:homebrew/cask/../new-vendor-app"));
+        assert!(!valid_name("aarch64:third/party/new-vendor-app"));
     }
     #[test]fn installed_receipt_and_signature(){
         let mut tab=json!({"source":{"tap":"homebrew/cask","version":"3.4.5"},"installed_on_request":true,"loaded_from_api":true,"uninstall_flight_blocks":false,"uninstall_artifacts":[{"app":["Joplin.app"],"target":"/Applications/Joplin.app"}],"runtime_dependencies":[]});
