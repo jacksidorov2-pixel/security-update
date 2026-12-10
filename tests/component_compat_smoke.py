@@ -144,10 +144,15 @@ with tempfile.TemporaryDirectory() as work:
         wait_for(lambda: snapshot(device, "0.8.15", revision), 600, "inventory after upgrade")
         def result():
             with sqlite3.connect(db, timeout=10) as conn:
-                row = conn.execute("SELECT status FROM jobs WHERE id=?", (job,)).fetchone()
-            if row and row[0] == "failed":
-                raise AssertionError("old agent failed scan")
-            return row and row[0] == "scanned"
+                row = conn.execute("SELECT status,message,exit_code FROM jobs WHERE id=?", (job,)).fetchone()
+            if row and row[0] in ("failed", "expired", "cancelled", "manual_review"):
+                raise AssertionError("old agent scan did not succeed: " + repr(row))
+            # Wire outcome is 'scanned'; the persistent successful status is
+            # 'succeeded' for both scan and native update results.
+            if row and row[0] == "succeeded":
+                assert row[1] == "Inventory received by server" and row[2] is None, row
+                return True
+            return False
         wait_for(result, 660, "old agent scan report")
         assert_no_upgrade(device, token, "0.8.15")
         stop(agent)
