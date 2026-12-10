@@ -8,9 +8,8 @@ use tokio::{process::Command,task::JoinSet,time::{timeout,timeout_at,Instant}};
 
 pub const STORE_REVIEW:&str="app_store_review";
 pub const STORE_MANUAL:&str="app_store_manual";
-// Narrow pilot. Historical Mac IDs and the current universal listing IDs
-// are accepted only if the public lookup independently identifies Mac software.
-// Exact Apple signing requirement and standard global path are mandatory.
+// Historical identities retained only for old agent/server compatibility.
+// New agents accept any unique Mac Store listing with verified MAS signature.
 pub const MANUAL_APPS:&[(&str,&str,&str)]=&[
     ("409201541","com.apple.iWork.Pages","Pages"),
     ("361309726","com.apple.iWork.Pages","Pages"),
@@ -23,9 +22,12 @@ pub fn manual_app(key:&str)->Option<&'static str>{
     let (id,bundle)=key.split_once(':')?;
     MANUAL_APPS.iter().find(|(i,b,_)|*i==id&&*b==bundle).map(|(_,_,n)|*n)
 }
+pub fn manual_key(key:&str)->bool{
+    key.split_once(':').is_some_and(|(id,bundle)|store_id(id)&&bundle_id(bundle))
+}
 pub fn manual_version(v:&str)->bool{version_parts(v).is_some()}
 pub fn manual_upgrade(key:&str,old:&str,target:&str)->bool{
-    manual_app(key).is_some()&&compare(old,target)==Some(std::cmp::Ordering::Less)
+    manual_key(key)&&compare(old,target)==Some(std::cmp::Ordering::Less)
 }
 pub const MAX_APPS:usize=2000;
 const MAX_LOOKUP:usize=50;
@@ -114,12 +116,21 @@ fn valid_receipt(r:&HomebrewReceipt)->bool{
         && valid_text(&r.version,300)
 }
 fn token(v:&str)->bool{!v.is_empty()&&v.len()<=120&&v.as_bytes()[0].is_ascii_alphanumeric()&&v.bytes().all(|b|b.is_ascii_alphanumeric()||b"@._+-".contains(&b))}
-fn manual_identity(a:&Application)->bool{
+fn legacy_identity(a:&Application)->bool{
     a.scope==Scope::Global&&a.origin==Origin::AppStoreReceipt&&a.store_receipt&&a.homebrew_receipt.is_none()
         &&a.signature==Signature::SignedMetadata&&a.store_key().as_ref().and_then(|k|manual_app(k))
             .is_some_and(|n|a.name==n&&a.relative_path==format!("{n}.app"))
         &&a.short_version.as_ref().is_some_and(|v|manual_version(v))
         &&a.build_version.is_some()
+}
+fn manual_identity(a:&Application)->bool{
+    a.scope!=Scope::System&&a.origin==Origin::AppStoreReceipt&&a.store_receipt&&a.homebrew_receipt.is_none()
+        &&a.signature==Signature::SignedMetadata&&a.store_key().is_some()
+        &&relative(&a.relative_path)&&a.short_version.as_ref().is_some_and(|v|manual_version(v))&&a.build_version.is_some()
+}
+fn expanded_agent(i:&Inventory)->bool{crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,8,22))}
+pub fn restrict_legacy_signatures(i:&mut Inventory){
+    for a in &mut i.mac_apps{if !legacy_identity(a){a.apple_signature_verified=false;}}
 }
 pub fn manual_inventory_verified(i:&Inventory)->bool{
     i.platform==Platform::Macos&&crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,8,8))
@@ -129,11 +140,11 @@ pub fn manual_inventory_verified(i:&Inventory)->bool{
 /// Check the actual installed unique bundle, even when the public catalogue
 /// is unavailable after a previously consented manual handoff.
 pub fn manual_installed<'a>(i:&'a Inventory,key:&str)->Option<&'a str>{
-    if !manual_inventory_verified(i)||manual_app(key).is_none(){return None}
+    if !manual_inventory_verified(i)||!manual_key(key){return None}
     let mut matches=unique_store_rows(&i.mac_apps).into_iter().filter(|(_,id,b)|format!("{id}:{b}")==key);
     let (n,_,_)=matches.next()?;if matches.next().is_some(){return None}
     let a=&i.mac_apps[n];
-    if !a.apple_signature_verified||!manual_identity(a){return None}
+    if !a.apple_signature_verified||!manual_identity(a)||(!expanded_agent(i)&&!legacy_identity(a)){return None}
     a.short_version.as_deref()
 }
 pub fn manual_candidates(i:&Inventory)->Vec<crate::patch::Update>{
@@ -172,7 +183,7 @@ pub fn valid_inventory(i:&Inventory)->bool{
     if i.mac_apps.len()>MAX_APPS||(!i.mac_apps.is_empty()&&i.platform!=Platform::Macos){return false}
     let mut paths=BTreeSet::new();let mut ids=BTreeMap::new();let mut bundles=BTreeMap::new();
     for a in &i.mac_apps{
-        if !valid_app(a,&i.os_version)||!paths.insert((a.scope,a.relative_path.as_str())){return false}
+        if !valid_app(a,&i.os_version)||(!expanded_agent(i)&&a.apple_signature_verified&&!legacy_identity(a))||!paths.insert((a.scope,a.relative_path.as_str())){return false}
         if let Some(id)=&a.store_id{*ids.entry(id.as_str()).or_insert(0usize)+=1;}
         if let Some(b)=&a.bundle_id{*bundles.entry(b.as_str()).or_insert(0usize)+=1;}
         if let Some(r)=&a.homebrew_receipt{
@@ -286,6 +297,15 @@ async fn apple_signed_bundle(path:&Path,bundle:&str)->bool{
     let requirement=format!("=anchor apple and identifier = \"{bundle}\"");
     output("/usr/bin/codesign",&["--verify","--strict","-R",&requirement,path],20).await.is_some()
 }
+// Apple TN3127: this leaf extension identifies the Apple Mac OS
+// Application Signing certificate, not arbitrary Developer ID code.
+// https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/
+async fn store_signed_bundle(path:&Path,bundle:&str)->bool{
+    let Some(path)=path.to_str()else{return false};
+    if !bundle_id(bundle){return false}
+    let requirement=format!("=anchor apple generic and identifier = \"{bundle}\" and certificate leaf[field.1.2.840.113635.100.6.1.9] exists");
+    output("/usr/bin/codesign",&["--verify","--strict","-R",&requirement,path],20).await.is_some()
+}
 async fn inspect(p:BundlePath)->Option<(PathBuf,Application)>{
     let contents=p.path.join("Contents");if !directory(&contents){return None}
     let (id,short,build)=plist(&contents.join("Info.plist")).await?;
@@ -299,11 +319,8 @@ async fn inspect(p:BundlePath)->Option<(PathBuf,Application)>{
     }else{None};
     let name=Path::new(&p.relative).file_stem()?.to_str()?.to_owned();
     let origin=if p.scope==Scope::System{Origin::System}else if receipt{Origin::AppStoreReceipt}else{Origin::Unattributed};
-    let mut a=Application{name,scope:p.scope,relative_path:p.relative,bundle_id:id,short_version:short,build_version:build,
+    let a=Application{name,scope:p.scope,relative_path:p.relative,bundle_id:id,short_version:short,build_version:build,
         signature:sig.0,team_id:sig.1,signer:sig.2,origin,store_receipt:receipt,store_id:sid,homebrew_receipt:None,store_catalog:None,apple_signature_verified:false,microsoft_update:None,microsoft_signature_verified:false};
-    if manual_identity(&a){
-        a.apple_signature_verified=apple_signed_bundle(&p.path,a.bundle_id.as_deref().unwrap_or("")).await;
-    }
     Some((p.path,a))
 }
 pub(super) async fn inspect_global(name:&str)->Option<Application>{
@@ -435,18 +452,38 @@ async fn collect_store(i:&mut Inventory,enabled:bool){
     }
     status(i,source,if found.len()==receipt_count{"ok"}else{"unavailable"},&format!("Public Mac catalogue ({region}), matched {}/{} receipt markers; account/actual offer not verified; review only",found.len(),receipt_count));
 }
+// Keep metadata collection independent of signature verification. A slow
+// signature check never removes an installed application from inventory.
+async fn verify_store_signatures(i:&mut Inventory,rows:Vec<(usize,PathBuf,String,bool)>){
+    let mut tasks=JoinSet::new();let mut iter=rows.into_iter();
+    let check=|(n,path,bundle,legacy):(usize,PathBuf,String,bool)|async move{
+        let ok=store_signed_bundle(&path,&bundle).await||(legacy&&apple_signed_bundle(&path,&bundle).await);
+        (n,ok)
+    };
+    for row in iter.by_ref().take(8){tasks.spawn(check(row));}
+    let deadline=Instant::now()+Duration::from_secs(60);
+    while !tasks.is_empty(){
+        match timeout_at(deadline,tasks.join_next()).await{
+            Ok(Some(Ok((n,ok))))=>{i.mac_apps[n].apple_signature_verified=ok;},
+            Ok(Some(Err(_)))=>{},
+            _=>break
+        }
+        if let Some(row)=iter.next(){tasks.spawn(check(row));}
+    }
+    tasks.abort_all();
+}
 pub(super) async fn collect(i:&mut Inventory,brew:&[BrewPath],store_enabled:bool){
     use super::{add,status};
     let (paths,discovery_complete)=discover(&roots());let mut complete=discovery_complete;let total=paths.len();
-    let mut iter=paths.into_iter();let mut tasks=JoinSet::new();
+    let mut iter=paths.into_iter();let mut tasks=JoinSet::new();let mut signatures=Vec::new();
     for p in iter.by_ref().take(8){tasks.spawn(inspect(p));}
     let deadline=Instant::now()+Duration::from_secs(55);
     while !tasks.is_empty(){
         match timeout_at(deadline,tasks.join_next()).await{
             Ok(Some(Ok(Some((path,mut app)))))=>{
                 associate(&path,&mut app,brew);
-                if !manual_identity(&app){app.apple_signature_verified=false;}
                 if valid_app(&app,&i.os_version){
+                    if manual_identity(&app){if let Some(bundle)=app.bundle_id.clone(){signatures.push((i.mac_apps.len(),path,bundle,legacy_identity(&app)));}}
                     if let Some(v)=app.observed_version(){add(i,"app_bundle",&app.name,v)}else{complete=false}
                     i.mac_apps.push(app);
                 }else{complete=false}
@@ -458,6 +495,7 @@ pub(super) async fn collect(i:&mut Inventory,brew:&[BrewPath],store_enabled:bool
     }
     tasks.abort_all();
     if i.mac_apps.len()!=total{complete=false}
+    verify_store_signatures(i,signatures).await;
     i.mac_apps.sort_by(|a,b|(&a.scope,&a.relative_path).cmp(&(&b.scope,&b.relative_path)));
     status(i,"app_bundle",if complete&&!i.mac_apps.is_empty(){"ok"}else{"unavailable"},
         "Standard app roots, two folder levels; actual bundle versions; nested app helpers not scanned");
@@ -488,6 +526,8 @@ pub(super) async fn collect(i:&mut Inventory,brew:&[BrewPath],store_enabled:bool
         assert!(unique_store_rows(&[a.clone(),a.clone()]).is_empty());
         a.store_catalog=Some(StoreObservation{country:"ru".into(),version:"1.10".into(),minimum_os:"14.0".into(),state:StoreState::Newer});
         assert!(valid_app(&a,"15.2"));assert!(!valid_app(&a,"13.0"));a.relative_path="../Demo.app".into();assert!(!valid_app(&a,"15.2"));
+        assert!(manual_key("1234567:org.example.demo"));assert!(!manual_key("1234567:org.example.demo\""));
+        assert!(manual_upgrade("1234567:org.example.demo","1.9","1.10"));
         assert_eq!(locale_country("ru_RU@calendar=gregorian").as_deref(),Some("ru"));assert!(locale_country("en").is_none());
     }
     #[cfg(target_os="macos")]
@@ -496,6 +536,8 @@ pub(super) async fn collect(i:&mut Inventory,brew:&[BrewPath],store_enabled:bool
         let path=Path::new("/System/Applications/TextEdit.app");
         assert!(apple_signed_bundle(path,"com.apple.TextEdit").await);
         assert!(!apple_signed_bundle(path,"com.apple.iWork.Pages").await);
+        assert!(!store_signed_bundle(path,"com.apple.TextEdit").await);
+        assert!(!store_signed_bundle(path,"com.apple.iWork.Pages").await);
     }
     #[tokio::test]
     #[ignore="requires public Apple catalogue; independent of fixture tests"]
