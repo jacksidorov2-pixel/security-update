@@ -353,7 +353,7 @@ with tempfile.TemporaryDirectory() as work:
         assert portal('/api/v1/admin/policies',token=ADMIN)['groups']==[]
         assert portal('/api/v1/admin/risk-feeds',token=ADMIN)['enabled'] is False
         portal('/api/v1/admin/risk-feeds',status=401)
-        assert {x['id'] for x in portal('/api/v1/admin/sources',token=ADMIN)['items']}=={'canonical','debian','rhel','rpm','apple','kev','epss','exploitdb','bdu','nvd:modified','nvd:annual'}
+        assert {x['id'] for x in portal('/api/v1/admin/sources',token=ADMIN)['items']}=={'canonical','debian','rhel','rpm','apple','kev','epss','exploitdb','nvd:modified','nvd:annual'}
         portal('/api/v1/admin/sources',status=401)
         portal('/api/v1/admin/policies',status=401)
         portal('/api/v1/admin/agents',status=401)
