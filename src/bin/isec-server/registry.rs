@@ -36,9 +36,9 @@ fn matching<'a>(snap:&'a Snapshot,meta:&DeviceMeta,feed:&Option<FeedStamp>)->Opt
 fn display_entry<'a>(snap:&'a Snapshot,meta:&DeviceMeta)->Option<&'a Entry>{
     snap.entries.get(&meta.id).filter(|e|e.revision==meta.revision).map(Arc::as_ref)
 }
-pub(super) fn cached_assessment(s:&App,id:&str,revision:i64)->Option<Value>{
+pub(super) fn cached_assessment(s:&App,id:&str,revision:i64,inventory_digest:Option<[u8;32]>)->Option<Value>{
     let entry=s.registry.cache.lock().ok()?.entries.get(id)?.clone();
-    if entry.revision!=revision||entry.feed!=scoped(&stamp(s),&entry.vendor)||now().saturating_sub(entry.calculated_at)>=300||entry.status=="feed_unavailable"{return None}
+    if (entry.revision!=revision&&(inventory_digest.is_none()||entry.inventory_digest!=inventory_digest))||entry.feed!=scoped(&stamp(s),&entry.vendor)||now().saturating_sub(entry.calculated_at)>=300||entry.status=="feed_unavailable"{return None}
     Some(entry.assessment.clone())
 }
 fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>,feed:&Option<FeedStamp>,inventory_digest:Option<[u8;32]>)->Entry{
@@ -176,7 +176,7 @@ fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
         }
     }
     let all=map.len();let q=f.q.to_ascii_lowercase();
-    let ids=map.keys().cloned().collect();let infos=risk::lookup(&s.risk.path,&ids);
+    let ids=map.keys().cloned().collect();let infos=risk::display_lookup(&s.risk.path,&ids);
     let mut urgent=0;let mut kev_count=0;let mut cvss_scored=0;let mut epss_scored=0;let mut public_exploits=0;let mut exploit_epss=0;
     let score=|r:&Value,k:&str|r[k]["score"].as_f64().unwrap_or(-1.0);
     let mut rows:Vec<_>=map.into_iter().filter_map(|(id,x)|{
@@ -198,7 +198,7 @@ pub(super) async fn detail(State(s):State<App>,h:HeaderMap,Path(cve):Path<String
     for m in &devices{let Some(e)=display_entry(&snap,m)else{continue};let current=matching(&snap,m,&feed).is_some();let Some(items)=e.findings.get(&cve)else{continue};if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"nvd_cna_affected_review"|"kaspersky_advisory_review"))){review_devices+=1;}let p=strongest(items);if rank(&p)>=rank(&priority){priority=p}let fixes=if current{e.fixes.get(&cve).cloned().unwrap_or_default()}else{vec![]};if !fixes.is_empty(){fixable+=1}rows.push(json!({"device_id":m.id,"label":m.label,"os":e.os,"status":if current{e.status.as_str()}else{"stale"},"refreshing":!current,"findings":items,"updates":fixes,"inventory_at":m.inventory_at}));}
     if rows.is_empty(){return Err(missing())}
     let path=s.risk.path.clone();let id=cve.clone();let vendor=priority.clone();let threshold=s.risk.exploit_epss_threshold;
-    let r=tokio::task::spawn_blocking(move||{let infos=risk::lookup(&path,&BTreeSet::from([id.clone()]));risk::describe(infos.get(&id),&vendor,threshold)}).await.map_err(|_|bad("risk enrichment unavailable"))?;
+    let r=tokio::task::spawn_blocking(move||{let infos=risk::display_lookup(&path,&BTreeSet::from([id.clone()]));risk::describe(infos.get(&id),&vendor,threshold)}).await.map_err(|_|bad("risk enrichment unavailable"))?;
     Ok(Json(json!({"cve":cve,"priority":priority,"device_count":rows.len(),"review_devices":review_devices,"fixable_devices":fixable,"devices":rows,"risk":r})))
 }
 fn outcome(s:&App,m:&DeviceMeta,plan:Option<Plan>,revision:Option<i64>)->Value{
