@@ -3,7 +3,28 @@
 set -euo pipefail
 test -f /.dockerenv
 test -x /usr/bin/zypper
-zypper --non-interactive --gpg-auto-import-keys install --no-recommends -y rpm-build createrepo_c shadow util-linux python3 gpg2
+# Rolling-release mirrors can briefly disagree with repository metadata.
+# Retry only dependency setup, never the signed native transaction assertions.
+bootstrap_ok=0
+for attempt in 1 2 3; do
+  echo "openSUSE test dependency setup: attempt $attempt/3"
+  if timeout 100s zypper --non-interactive --gpg-auto-import-keys refresh --force &&
+     timeout 150s zypper --non-interactive --gpg-auto-import-keys install --no-recommends -y rpm-build createrepo_c shadow util-linux python3 gpg2; then
+    bootstrap_ok=1
+    break
+  fi
+  if [ "$attempt" -lt 3 ]; then
+    zypper --non-interactive clean --all
+    sleep "$((attempt * 5))"
+  fi
+done
+if [ "$bootstrap_ok" -ne 1 ]; then
+  echo "ERROR: openSUSE CI dependencies unavailable after three attempts" >&2
+  exit 1
+fi
+for tool in rpmbuild rpmsign createrepo_c python3 gpg useradd su; do
+  command -v "$tool" >/dev/null
+done
 export GNUPGHOME=/tmp/isec-zypper-gpg
 mkdir -m 700 "$GNUPGHOME"
 gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key 'ISEC Zypper CI <ci@example.invalid>' rsa2048 sign 0

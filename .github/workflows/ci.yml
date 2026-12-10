@@ -133,7 +133,7 @@ jobs:
         timeout-minutes: 7
       - name: Verify native signed Zypper transaction in openSUSE Tumbleweed
         run: docker run --rm -v "$PWD/target/release/isec-agent:/isec-agent:ro" -v "$PWD/tests/zypper_fixture.sh:/fixture.sh:ro" opensuse/tumbleweed:latest bash /fixture.sh
-        timeout-minutes: 7
+        timeout-minutes: 15
       - name: Verify real signed Flatpak user and system transactions
         run: |
           docker run --rm -v "$PWD/target/release/isec-agent:/isec-agent:ro" -v "$PWD/src/adapters/flatpak.py:/flatpak.py:ro" -v "$PWD/tests/flatpak_fixture.sh:/fixture.sh:ro" ubuntu:24.04 bash /fixture.sh
