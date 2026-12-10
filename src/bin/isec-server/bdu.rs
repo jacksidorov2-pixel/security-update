@@ -487,6 +487,50 @@ pub(super) async fn detail(State(s):State<App>,h:HeaderMap,Path(id):Path<String>
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn cvss_local_migration_and_provenance(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("risk.sqlite");
+        let c=risk::open(&path).unwrap();
+        let make=|id:&str,links:&str,metrics:&str,status:&str|->Record{
+            quick_xml::de::from_str(&format!("<vul><identifier>{id}</identifier><name>fixture</name><identifiers>{links}</identifiers>{metrics}<vul_status>{status}</vul_status></vul>")).unwrap()
+        };
+        let single="<identifier type=\"CVE\">CVE-2025-1010</identifier>";
+        let v3="<cvss3><vector score=\"8.8\">CVSS:3.1/AV:N</vector></cvss3>";
+        let v4="<cvss4><vector score=\"9.5\">CVSS:4.0/AV:N</vector></cvss4>";
+        let rows=[
+            make("BDU:2025-00001",single,v3,""),
+            make("BDU:2025-00002",single,v4,""),
+            make("BDU:2025-00003","<identifier type=\"CVE\">CVE-2025-1011</identifier><identifier type=\"CVE\">CVE-2025-1012</identifier>",v4,""),
+            make("BDU:2025-00004","","<cvss3><vector score=\"0.0\">CVSS:3.0/AV:L</vector></cvss3>",""),
+            make("BDU:2025-00005","","<cvss3><vector score=\"NaN\">CVSS:3.1/AV:N</vector></cvss3><cvss><vector score=\"6.5\">AV:N/AC:L</vector></cvss>",""),
+            make("BDU:2025-00006","",v4,"Отозвана"),
+            make("BDU:2025-00007","<identifier type=\"CVE\">CVE-2025-1013</identifier>",v4,""),
+            make("BDU:2025-00008","<identifier type=\"CVE\">CVE-2025-1014</identifier><identifier type=\"CVE\">invalid</identifier>",v4,""),
+            make("BDU:2025-00009","","<cvss3><vector score=\"10.1\">CVSS:3.1/AV:N</vector></cvss3>",""),
+        ];
+        for r in &rows{c.execute("INSERT INTO bdu_records VALUES(?1,?2,?3,?4,?5)",params![r.identifier,r.name,r.description,"2025-01-01",serde_json::to_string(r).unwrap()]).unwrap();}
+        risk::metadata(&c,"bdu",Some("2025-01-01"),rows.len(),Some("fixture")).unwrap();
+        assert_eq!(score_backfill(&c,"fixture").unwrap(),7);
+        assert_eq!(score_backfill(&c,"fixture").unwrap(),0);
+        c.execute("INSERT INTO nvd VALUES('CVE-2025-1013',2025,NULL,NULL,NULL,NULL,NULL,'2025-01-01','Rejected',0)",[]).unwrap();
+        let ids=BTreeSet::from(["CVE-2025-1010","CVE-2025-1011","CVE-2025-1012","CVE-2025-1013","CVE-2025-1014","BDU:2025-00004","BDU:2025-00005","BDU:2025-00006","BDU:2025-00009"].map(str::to_owned));
+        let info=risk::lookup(&path,&ids);
+        let x=|id:&str|risk::describe(info.get(id),"unknown",0.2);
+        assert_eq!(x("CVE-2025-1010")["cvss"]["bdu_id"],"BDU:2025-00002");
+        assert_eq!(x("CVE-2025-1010")["cvss_origin"],"bdu");
+        assert_eq!(x("CVE-2025-1010")["cvss_status"],"fresh");
+        assert_eq!(x("CVE-2025-1010")["priority"],"p2");
+        assert_eq!(x("BDU:2025-00004")["cvss"]["score"],0.0);
+        assert_eq!(x("BDU:2025-00005")["cvss"]["version"],"2.0");
+        for id in ["CVE-2025-1011","CVE-2025-1012","CVE-2025-1013","CVE-2025-1014","BDU:2025-00006","BDU:2025-00009"]{assert!(x(id)["cvss"].is_null(),"{id}");}
+        c.execute("UPDATE risk_meta SET checked_at=0 WHERE source='bdu'",[]).unwrap();
+        let info=risk::lookup(&path,&ids);
+        let x=risk::describe(info.get("CVE-2025-1010"),"unknown",0.2);
+        assert_eq!(x["cvss_status"],"stale");assert_eq!(x["priority"],"unknown");
+        c.execute("INSERT INTO nvd VALUES('CVE-2025-1010',2025,2.0,'3.1','CVSS:3.1/AV:N','nvd@nist.gov','Primary','2025-01-01','Analyzed',0)",[]).unwrap();
+        let info=risk::lookup(&path,&ids);
+        let x=risk::describe(info.get("CVE-2025-1010"),"unknown",0.2);
+        assert_eq!(x["cvss"]["score"],2.0);assert_eq!(x["cvss_origin"],"nvd");
+    }
     #[test]fn conservative_rules(){
         assert!(matches_version("1.2","до 1.3","*"));
         assert!(!matches_version("1.3","до 1.3","*"));
