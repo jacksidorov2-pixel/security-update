@@ -14,7 +14,6 @@ use uuid::Uuid;
 #[path="isec-server/registry.rs"] mod registry;
 #[path="isec-server/policy.rs"] mod policy;
 #[path="isec-server/risk.rs"] mod risk;
-#[path="isec-server/bdu.rs"] mod bdu;
 #[path="isec-server/app_cve.rs"] mod app_cve;
 #[path="isec-server/sources.rs"] mod sources;
 
@@ -22,8 +21,7 @@ use uuid::Uuid;
 fn vendor_assessment(s:&App,i:Option<&Inventory>,full:bool)->Value{
     let base=primary_assessment(s,i,full||i.is_some_and(|i|i.platform==Platform::Macos||i.distro_id.as_deref()==Some("fedora")));
     if let Some(i)=i{
-        let base=if i.platform==Platform::Macos||i.distro_id.as_deref()==Some("fedora"){app_cve::merge(&s.risk.path,i,base)}else{base};
-        return bdu::merge(&s.risk.path,i,base)
+        return if i.platform==Platform::Macos||i.distro_id.as_deref()==Some("fedora"){app_cve::merge(&s.risk.path,i,base)}else{base};
     }
     base
 }
@@ -233,8 +231,6 @@ fn operator_routes()->Router<App>{
         .route("/api/v1/admin/audit",get(audit_log))
         .route("/api/v1/admin/vulnerability-feed",get(feed_status).post(feed_refresh))
         .route("/api/v1/admin/risk-feeds",get(risk_status).post(risk_refresh))
-        .route("/api/v1/admin/bdu",get(bdu::catalog))
-        .route("/api/v1/admin/bdu/{id}",get(bdu::detail))
         .route("/api/v1/admin/sources",get(sources::list))
         .route("/api/v1/admin/sources/{id}/settings",post(sources::settings))
         .route("/api/v1/admin/sources/{id}/refresh",post(sources::refresh))
@@ -316,9 +312,9 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
             "sync-apple"=>{if args.next().is_some(){return Err("unexpected arguments".into())}apple_advisory::refresh(apple_advisory::cache_path(std::path::Path::new(&path)),&vulnerability::SyncState::new(true)).await.map_err(|e|e.to_string())?;return Ok(())},
             "probe-apple"=>{if args.next().is_some(){return Err("unexpected arguments".into())}apple_advisory::probe().await.map_err(|e|e.to_string())?;return Ok(())},
             "import-apple"=>{let dir=args.next().ok_or("Apple fixture directory required")?;if args.next().is_some(){return Err("unexpected arguments".into())}apple_advisory::import_dir(std::path::Path::new(&dir),&apple_advisory::cache_path(std::path::Path::new(&path))).map_err(|e|e.to_string())?;return Ok(())},
-            "sync-risk"=>{let key=args.next().ok_or("sync-risk kev|epss|exploitdb|bdu|nvd:modified|nvd:YEAR")?;if args.next().is_some(){return Err("unexpected arguments".into())}let n=risk::sync_now(risk::cache_path(std::path::Path::new(&path)),&key).await.map_err(|e|e.to_string())?;println!("Synchronized {n} records for {key}");return Ok(())},
+            "sync-risk"=>{let key=args.next().ok_or("sync-risk kev|epss|exploitdb|nvd:modified|nvd:YEAR")?;if args.next().is_some(){return Err("unexpected arguments".into())}let n=risk::sync_now(risk::cache_path(std::path::Path::new(&path)),&key).await.map_err(|e|e.to_string())?;println!("Synchronized {n} records for {key}");return Ok(())},
             "import-risk"=>{let target=risk::cache_path(std::path::Path::new(&path));let a:Vec<_>=args.collect();
-                let n=match a.as_slice(){[kind,file] if kind=="kev"=>risk::import_kev(&target,std::path::Path::new(file)),[kind,file] if kind=="epss"=>risk::import_epss(&target,std::path::Path::new(file)),[kind,file] if kind=="exploitdb"=>risk::import_exploitdb(&target,std::path::Path::new(file)),[kind,file] if kind=="bdu"=>bdu::import(&target,std::path::Path::new(file)),[kind,label,gz,meta] if kind=="nvd"=>risk::import_nvd(&target,label,std::path::Path::new(gz),std::path::Path::new(meta)),_=>return Err("import-risk kev|epss|exploitdb|bdu FILE; import-risk nvd YEAR|modified JSON.GZ META".into())}.map_err(|e|e.to_string())?;
+                let n=match a.as_slice(){[kind,file] if kind=="kev"=>risk::import_kev(&target,std::path::Path::new(file)),[kind,file] if kind=="epss"=>risk::import_epss(&target,std::path::Path::new(file)),[kind,file] if kind=="exploitdb"=>risk::import_exploitdb(&target,std::path::Path::new(file)),[kind,label,gz,meta] if kind=="nvd"=>risk::import_nvd(&target,label,std::path::Path::new(gz),std::path::Path::new(meta)),_=>return Err("import-risk kev|epss|exploitdb FILE; import-risk nvd YEAR|modified JSON.GZ META".into())}.map_err(|e|e.to_string())?;
                 println!("Imported {n} risk records");return Ok(())},
             "import-osv"=>{let archive=args.next().ok_or("archive path required")?;if args.next().is_some(){return Err("unexpected arguments".into())}vulnerability::import_archive(std::path::Path::new(&archive),&cache).map_err(|e|e.to_string())?;return Ok(())},
             _=>return Err("unknown server command".into())
@@ -351,7 +347,6 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
         if !risk.exploit_epss_threshold.is_finite()||!(0.0..=1.0).contains(&risk.exploit_epss_threshold){return Err("ISEC_EXPLOIT_EPSS_THRESHOLD must be a probability 0..1".into())}
     }
     sources::apply(&c,&feed_sync,&debian_sync,&rhel_sync,&rpm_sync,&apple_sync,&risk)?;
-    tokio::spawn(risk::prepare_bdu_index(risk.clone()));
     if risk_enabled{tokio::spawn(risk::maintain(risk.clone()));}
     let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),debian_cache:debian_cache.clone(),debian_sync:debian_sync.clone(),rhel_cache:rhel_cache.clone(),rhel_sync:rhel_sync.clone(),rpm_cache:rpm_cache.clone(),rpm_sync:rpm_sync.clone(),apple_cache:apple_cache.clone(),apple_sync:apple_sync.clone(),release_dir,install_cache:Default::default(),assessment_cache:Default::default(),registry:Default::default(),risk};
     if enabled{tokio::spawn(vulnerability::maintain(vulnerability_cache,feed_sync));}

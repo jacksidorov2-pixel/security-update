@@ -2,9 +2,9 @@
 //! Freshness thresholds remain conservative and independent of scheduling.
 use super::*;
 
-const SPECS:[(&str,i64,i64,i64);11]=[
+const SPECS:[(&str,i64,i64,i64);10]=[
     ("canonical",24,6,48),("debian",24,6,48),("rhel",24,12,168),("rpm",24,6,48),("apple",24,6,48),("kev",24,6,72),("epss",24,6,72),
-    ("exploitdb",24,6,72),("bdu",24,6,72),("nvd:modified",6,1,24),("nvd:annual",168,24,168),
+    ("exploitdb",24,6,72),("nvd:modified",6,1,24),("nvd:annual",168,24,168),
 ];
 pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
     c.execute_batch("CREATE TABLE IF NOT EXISTS source_sync_settings(source TEXT PRIMARY KEY, hours INTEGER NOT NULL);")?;
@@ -43,7 +43,7 @@ pub(super) async fn list(State(s):State<App>,h:HeaderMap)->Api{
             }else if key=="nvd:annual"{
                 row["enabled"]=r["enabled"].clone();row["interval_hours"]=r["annual_interval_hours"].clone();row["activity"]=r["annual_activity"].clone();row["loaded"]=r["nvd_years_loaded"].clone();row["indexed"]=r["nvd_years_indexed"].clone();row["total"]=r["nvd_years_total"].clone();row["queued"]=json!(r["queued_sources"].as_array().is_some_and(|a|a.iter().any(|v|v==key)));row["years"]=r["years"].clone();
             }else{
-                let data=&r["sources"][key];for field in ["interval_hours","metadata","activity","fresh","queued","tls_unverified"]{row[field]=data[field].clone()}row["enabled"]=r["enabled"].clone();
+                let data=&r["sources"][key];for field in ["interval_hours","metadata","activity","fresh","queued"]{row[field]=data[field].clone()}row["enabled"]=r["enabled"].clone();
             }
             rows.push(row);
         }
