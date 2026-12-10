@@ -4,7 +4,9 @@ import gzip, json, os, subprocess, tempfile, time, urllib.request, urllib.error,
 from pathlib import Path
 ADMIN='a'*64
 INGEST='i'*64
-CURRENT_VERSION=subprocess.check_output(['target/debug/isec-server','--version'],text=True).strip()
+SERVER_VERSION=subprocess.check_output(['target/debug/isec-server','--version'],text=True).strip()
+CURRENT_VERSION=subprocess.check_output(['target/debug/isec-agent','--version'],text=True).strip()
+assert CURRENT_VERSION == Path('AGENT_VERSION').read_text().strip()
 major,minor,patch_version=map(int,CURRENT_VERSION.split('.'))
 NEXT_VERSION=f'{major}.{minor}.{patch_version+1}'
 with socket.socket() as sock:
@@ -45,7 +47,8 @@ with tempfile.TemporaryDirectory() as work:
                 if call('/healthz')['status']=='ok':break
             except OSError:time.sleep(.1)
         else:raise AssertionError('server did not start')
-        assert b'ISEC' in call('/')
+        assert call('/healthz') == {'status':'ok','protocol':1,'version':SERVER_VERSION}
+        assert SERVER_VERSION.encode() in call('/')
         ap='/api/v1/admin/devices';call(ap,status=401)
         a=call(ap,ADMIN,{'label':'PILOT-LINUX','platform':'linux'});b=call(ap,ADMIN,{'label':'PILOT-MAC','platform':'macos'});id=a['device_id'];key=a['token'];other=b['token'];agent=f'/api/v1/agent/{id}'
         assert key!=other;call(agent+'/poll',other,{},status=401);call(ap,key,status=401)

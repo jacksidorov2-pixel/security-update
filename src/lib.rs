@@ -13,7 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PROTOCOL: u32 = 1;
 pub const MAX_PACKAGES: usize = 25_000;
-pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+// Server package version, independent agent identity, and stable wire protocol.
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const AGENT_VERSION: &str = env!("ISEC_AGENT_VERSION");
 pub fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs().min(i64::MAX as u64) as i64 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

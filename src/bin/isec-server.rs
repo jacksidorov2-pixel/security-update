@@ -208,7 +208,7 @@ fn agent_routes()->Router<App>{
         .route("/api/v1/agent/{id}/jobs/{job}/result",post(result))
 }
 fn finalize_routes(routes:Router<App>,s:App)->Router{
-    routes.route("/healthz",get(||async{Json(json!({"status":"ok","protocol":1,"version":env!("CARGO_PKG_VERSION")}))}))
+    routes.route("/healthz",get(||async{Json(json!({"status":"ok","protocol":isec_update_center::PROTOCOL,"version":isec_update_center::SERVER_VERSION}))}))
         .layer(DefaultBodyLimit::max(16*1024*1024)).layer(middleware::from_fn(secure_headers)).with_state(s)
 }
 fn public_router(s:App)->Router{finalize_routes(agent_routes(),s)}
@@ -216,7 +216,7 @@ fn portal_router(s:App)->Router{finalize_routes(operator_routes(),s)}
 fn router(s:App)->Router{finalize_routes(agent_routes().merge(operator_routes()),s)}
 fn operator_routes()->Router<App>{
     Router::new()
-        .route("/",get(||async{Html(include_str!("../../web/index.html").replace("{{ISEC_VERSION}}",env!("CARGO_PKG_VERSION")))}))
+        .route("/",get(||async{Html(include_str!("../../web/index.html").replace("{{ISEC_VERSION}}",isec_update_center::SERVER_VERSION))}))
         .route("/app.js",get(||async{([(header::CONTENT_TYPE,"application/javascript; charset=utf-8")],include_str!("../../web/app.js"))}))
         .route("/style.css",get(||async{([(header::CONTENT_TYPE,"text/css; charset=utf-8")],include_str!("../../web/style.css"))}))
         .route("/api/v1/admin/enrollment-keys",get(list_enrollment_keys).post(create_enrollment_key))
@@ -300,7 +300,7 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
         let path=std::env::var("ISEC_DB").unwrap_or_else(|_|"isec.db".into());
         let cache=vulnerability::cache_path(std::path::Path::new(&path));
         match command.as_str(){
-            "--version"=>{println!("{}",env!("CARGO_PKG_VERSION"));return Ok(())},
+            "--version"=>{println!("{}",isec_update_center::SERVER_VERSION);return Ok(())},
             "release-keygen"=>{let dir=args.next().ok_or("release-keygen DIRECTORY")?;if args.next().is_some(){return Err("unexpected arguments".into())}release::keygen(std::path::Path::new(&dir)).map_err(|e|e.to_string())?;return Ok(())},
             "sign-agent-target"=>{let a:Vec<_>=args.collect();if a.len()!=6{return Err("sign-agent-target KEY BINARY VERSION PLATFORM ARCH OUTPUT_DIR".into())}let platform=release::parse_platform(&a[3]).ok_or("unsupported platform")?;let m=release::sign_for(std::path::Path::new(&a[0]),std::path::Path::new(&a[1]),&a[2],platform,&a[4],std::path::Path::new(&a[5])).map_err(|e|e.to_string())?;println!("{}",serde_json::to_string_pretty(&m)?);return Ok(())},
             "sign-agent-release"=>{let a:Vec<_>=args.collect();if a.len()!=5{return Err("sign-agent-release KEY BINARY VERSION ARCH OUTPUT_DIR".into())}let m=release::sign(std::path::Path::new(&a[0]),std::path::Path::new(&a[1]),&a[2],&a[3],std::path::Path::new(&a[4])).map_err(|e|e.to_string())?;println!("{}",serde_json::to_string_pretty(&m)?);return Ok(())},

@@ -3,7 +3,9 @@
 import base64, hashlib, json, os, socket, sqlite3, struct, subprocess, tempfile, time, urllib.error, urllib.request, uuid
 from pathlib import Path
 server=Path('target/debug/isec-server').resolve()
-version=subprocess.check_output([server,'--version'],text=True).strip()
+server_version=subprocess.check_output([server,'--version'],text=True).strip()
+version=subprocess.check_output([str(server.with_name('isec-agent')),'--version'],text=True).strip()
+assert version==Path('AGENT_VERSION').read_text().strip()
 next_version='.'.join(version.split('.')[:-1]+[str(int(version.split('.')[-1])+1)])
 admin='a'*64
 ap='/api/v1/admin'
@@ -52,6 +54,7 @@ with tempfile.TemporaryDirectory() as work:
                 if call('/healthz')['status']=='ok':break
             except OSError:time.sleep(.1)
         else:raise AssertionError('no server')
+        assert call('/healthz') == {'status':'ok','protocol':1,'version':server_version}
         key=call(ap+'/enrollment-keys',body={'label':'test','ttl_minutes':30,'max_uses':1})['key']
         script=call('/install.sh')
         assert b'@@MAC_' not in script and b'@@USER_UNIT@@' not in script
@@ -74,6 +77,8 @@ with tempfile.TemporaryDirectory() as work:
                 call(agent+'/releases/managed-poll',reg['token'],dict(hb,version='0.8.0'),status=400)
             assert call(agent+'/releases/managed-poll',reg['token'],hb) is None
             cat=call(dev+'/view/agent')['release_catalog'];assert cat['manifest']==m and cat['eligible'],cat
+            # A newer server and even an available signed agent do not create an assignment.
+            assert call(dev+'/view/agent')['agent_releases']==[]
             # Linux reboot notices are historical, while staged Apple transactions
             # must be verified/closed before replacing their reporting agent.
             pending=str(uuid.uuid4());now=int(time.time())

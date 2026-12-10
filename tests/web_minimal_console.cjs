@@ -56,6 +56,10 @@ assert.ok(contents(controls['agents-rows'],true).includes('Последняя о
 assert.ok(!contents(controls['agents-rows'],true).includes('DETAILED-ERROR'));
 assert.ok(contents(controls['agents-rows']).includes('DETAILED-ERROR'));
 assert.ok(!contents(controls['agent-release-info']).includes('SECRET-DIGEST'));
+agentFleet={devices:[{...devices[0],eligible:false,target_manifest:null,reason:'not_published'}],manifests:[],bootstrap_ready:true};
+renderAgents();assert.ok(contents(controls['agent-release-info']).includes('не означает, что установленный агент устарел'));
+assert.ok(contents(controls['agents-rows'],true).includes('Нет опубликованной цели'));
+assert.equal(controls['agents-rows'].children[0].children[0].children[0].disabled,true);
 console.log('PASS: contextual section chrome, compact sources and agents, retained errors and actions, collapsed patch evidence');
 `,ctx);
 // HTML retains all operational controls and all six section targets.

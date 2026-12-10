@@ -4,6 +4,17 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      agent_target:
+        description: Explicit agent artifact target (only main; no production signing or deployment)
+        type: choice
+        default: none
+        options:
+          - none
+          - linux-x86_64
+          - linux-aarch64
+          - macos-arm64
+          - macos-x86_64
 permissions:
   contents: read
 concurrency:
@@ -86,18 +97,16 @@ jobs:
       - run: node tests/web_macos_apps.cjs
       - name: Verify real headless signed agent upgrade
         run: |
-          cp Cargo.toml target/managed-test-Cargo.toml
-          cp Cargo.lock target/managed-test-Cargo.lock
+          cp AGENT_VERSION target/managed-test-AGENT_VERSION
           cp target/debug/isec-agent target/managed-old
-          trap 'cp target/managed-test-Cargo.toml Cargo.toml; cp target/managed-test-Cargo.lock Cargo.lock; cp target/managed-old target/debug/isec-agent' EXIT
+          trap 'cp target/managed-test-AGENT_VERSION AGENT_VERSION; cp target/managed-old target/debug/isec-agent' EXIT
           version="$(target/debug/isec-agent --version)"
           next="$(python3 -c 'import sys; p=sys.argv[1].split("."); p[-1]=str(int(p[-1])+1); print(".".join(p))' "$version")"
-          sed -i "s/^version = \"$version\"/version = \"$next\"/" Cargo.toml
+          printf '%s\n' "$next" > AGENT_VERSION
           cargo build --bin isec-agent
           cp target/debug/isec-agent target/managed-candidate
           strip target/managed-candidate target/managed-old
-          cp target/managed-test-Cargo.toml Cargo.toml
-          cp target/managed-test-Cargo.lock Cargo.lock
+          cp target/managed-test-AGENT_VERSION AGENT_VERSION
           cp target/managed-old target/debug/isec-agent
           ISEC_MANAGED_TEST_BINARY="$PWD/target/managed-candidate" python3 tests/tls_smoke.py
       - run: node --check web/app.js
@@ -133,9 +142,11 @@ jobs:
         id: bundle
         run: |
           version="$(target/release/isec-agent --version)"
-          test "$version" = "$(target/release/isec-server --version)"
-          test "$version" = "$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          server_version="$(target/release/isec-server --version)"
+          test "$version" = "$(cat AGENT_VERSION)"
+          test "$server_version" = "$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
+          echo "server_version=$server_version" >> "$GITHUB_OUTPUT"
+          echo "agent_version=$version" >> "$GITHUB_OUTPUT"
           keydir="$(mktemp -d)"
           target/release/isec-server release-keygen "$keydir/key"
           target/release/isec-server sign-agent-release "$keydir/key/private.pkcs8" target/release/isec-agent "$version" x86_64 "$keydir/published"
@@ -146,14 +157,22 @@ jobs:
             echo "ERROR: server binary accepted as agent"; exit 1
           fi
           rm -rf "$keydir"
-          mkdir -p dist
-          cp target/release/isec-agent target/release/isec-server deploy/isec-agent.service deploy/isec-agent-supervisor.sh deploy/isec-agent-entrypoint.sh deploy/isec-agent-updater.service deploy/isec-agent-updater.timer deploy/isec-server.service deploy/server.env.example README.md Cargo.lock dist/
-          printf "%s\n" "$version" > dist/VERSION
-          (cd dist && sha256sum isec-agent isec-server isec-agent-supervisor.sh isec-agent-entrypoint.sh isec-agent-updater.service isec-agent-updater.timer > SHA256SUMS)
+          mkdir -p dist-server dist-agent
+          cp target/release/isec-server deploy/isec-server.service deploy/server.env.example README.md Cargo.lock dist-server/
+          printf '%s\n' "$server_version" > dist-server/VERSION
+          (cd dist-server && sha256sum isec-server VERSION > SHA256SUMS)
+          cp target/release/isec-agent deploy/isec-agent.service deploy/isec-agent-supervisor.sh deploy/isec-agent-entrypoint.sh deploy/isec-agent-updater.service deploy/isec-agent-updater.timer README.md dist-agent/
+          printf '%s\n' "$version" > dist-agent/VERSION
+          (cd dist-agent && sha256sum isec-agent isec-agent-supervisor.sh isec-agent-entrypoint.sh isec-agent-updater.service isec-agent-updater.timer VERSION > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
-          name: isec-linux-x86_64-${{ steps.bundle.outputs.version }}
-          path: dist/
+          name: isec-server-linux-x86_64-${{ steps.bundle.outputs.server_version }}
+          path: dist-server/
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.agent_target == 'linux-x86_64'
+        with:
+          name: isec-agent-linux-x86_64-${{ steps.bundle.outputs.agent_version }}
+          path: dist-agent/
       - name: Verify live Canonical OSV archive
         run: python3 tests/osv_live_smoke.py
         timeout-minutes: 10
@@ -173,14 +192,15 @@ jobs:
           mkdir -p dist-arm64
           cp target/aarch64-unknown-linux-musl/release/isec-agent dist-arm64/
           version="$(dist-arm64/isec-agent --version)"
-          test "$version" = "$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
+          test "$version" = "$(cat AGENT_VERSION)"
           file dist-arm64/isec-agent
           echo "version=$version" >> "$GITHUB_OUTPUT"
           printf '%s\n' "$version" > dist-arm64/VERSION
           (cd dist-arm64 && sha256sum isec-agent VERSION > SHA256SUMS)
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.agent_target == 'linux-aarch64'
         with:
-          name: isec-linux-aarch64-${{ steps.armbundle.outputs.version }}
+          name: isec-agent-linux-aarch64-${{ steps.armbundle.outputs.version }}
           path: dist-arm64/
   macos:
     runs-on: macos-latest
@@ -252,6 +272,7 @@ jobs:
           cargo build --release --bin isec-agent --target aarch64-apple-darwin
           cargo build --release --bin isec-agent --target x86_64-apple-darwin
           version="$(target/debug/isec-agent --version)"
+          test "$version" = "$(cat AGENT_VERSION)"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           keydir="$(mktemp -d)"
           target/debug/isec-server release-keygen "$keydir/key"
@@ -277,12 +298,11 @@ jobs:
         run: |
           version="$(target/debug/isec-agent --version)"
           next="$(python3 -c 'import sys; p=sys.argv[1].split("."); p[-1]=str(int(p[-1])+1); print(".".join(p))' "$version")"
-          cp Cargo.toml target/mac-Cargo.toml
-          cp Cargo.lock target/mac-Cargo.lock
-          trap 'cp target/mac-Cargo.toml Cargo.toml; cp target/mac-Cargo.lock Cargo.lock' EXIT
+          cp AGENT_VERSION target/mac-AGENT_VERSION
+          trap 'cp target/mac-AGENT_VERSION AGENT_VERSION' EXIT
           arch="$(uname -m)"
           target_arch="$arch"; if [ "$arch" = arm64 ]; then target_arch=aarch64; fi
-          sed -i '' "s/^version = \"$version\"/version = \"$next\"/" Cargo.toml
+          printf '%s\n' "$next" > AGENT_VERSION
           cargo build --release --bin isec-agent --target "$target_arch-apple-darwin"
           cp "target/$target_arch-apple-darwin/release/isec-agent" target/mac-next
           codesign --force --sign - target/mac-next
@@ -291,10 +311,38 @@ jobs:
           export PATH="$(brew --prefix openssl@3)/bin:$PATH"
           ISEC_MACOS_MANAGED_TEST=1 ISEC_MACOS_TEST_OLD="$PWD/dist-macos-$arch/isec-agent" ISEC_MACOS_TEST_NEW="$PWD/target/mac-next" python3 tests/macos_release_upgrade.py
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.agent_target == 'macos-arm64'
         with:
-          name: isec-macos-arm64-${{ steps.macbundle.outputs.version }}
+          name: isec-agent-macos-arm64-${{ steps.macbundle.outputs.version }}
           path: dist-macos-arm64/
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.agent_target == 'macos-x86_64'
         with:
-          name: isec-macos-x86_64-${{ steps.macbundle.outputs.version }}
+          name: isec-agent-macos-x86_64-${{ steps.macbundle.outputs.version }}
           path: dist-macos-x86_64/
+  historical-agent-compatibility:
+    name: Historical agent compatibility (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 7a0f2f9db400fa646afa831cd2e85fbd12a2dd79
+          path: compat-source
+          persist-credentials: false
+      - run: rustup default stable
+      - name: Build historical 0.8.15 and current components from source
+        run: |
+          cargo build --manifest-path compat-source/Cargo.toml --target-dir target/compat --bins
+          mkdir -p target/compat-old
+          cp target/compat/debug/isec-server target/compat/debug/isec-agent target/compat-old/
+          test "$(target/compat-old/isec-agent --version)" = 0.8.15
+          cargo build --target-dir target/compat --bins
+      - name: Verify real historical agent and server upgrade, mixed fleet and preserved releases
+        run: |
+          python3 tests/component_compat_smoke.py target/compat-old/isec-server target/compat-old/isec-agent target/compat/debug/isec-server target/compat/debug/isec-agent

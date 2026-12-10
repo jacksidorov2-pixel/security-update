@@ -450,7 +450,7 @@ $('update-prev').addEventListener('click',()=>{updateOffset=Math.max(0,updateOff
 $('update-next').addEventListener('click',()=>{updateOffset+=100;void refreshUpdateCatalog()});
 $('approve-update-fleet').addEventListener('click',()=>bulkApprove('/updates/approve-all','Одобрить все доступные поддерживаемые обновления на всех станциях?'));
 $('approve-update-os').addEventListener('click',()=>{const os=$('update-os').value;if(os)void bulkApprove('/updates/approve-os','Одобрить все доступные обновления для '+osLabel(os)+'?',{os})});
-const agentReasonLabels={device_not_approved_linux:'Отозвано / не одобрено / неподдерживаемая ОС',updater_missing:'Нет системного модуля',heartbeat_stale:'Связь с модулем устарела',already_current:'Уже актуальная версия',incompatible:'Несовместимая архитектура, версия или ключ',release_active:'Есть активное / неподтверждённое назначение',patch_active:'Сначала завершите задание обновления ПО',not_published:'Релиз не опубликован'};
+const agentReasonLabels={device_not_approved_linux:'Отозвано / не одобрено / неподдерживаемая ОС',updater_missing:'Нет системного модуля',heartbeat_stale:'Связь с модулем устарела',already_current:'Уже актуальная версия',incompatible:'Несовместимая архитектура, версия или ключ',release_active:'Есть активное / неподтверждённое назначение',patch_active:'Сначала завершите задание обновления ПО',not_published:'Нет опубликованной цели'};
 function supervisorLabel(v){return ({configured:'Настроен',legacy:'Старая схема',unknown:'Не определён'})[v]||'Нет данных (старый агент)'}
 let agentFleet=null,agentSelection=new Set(),agentRequest=null,agentBusy=false;
 function stopAgents(){agentRequest?.abort();agentRequest=null}
@@ -488,7 +488,7 @@ function renderAgents(){
   $('agents-count').textContent='Станций: '+a.devices.length+' · доступно к обновлению: '+valid.size+' · системных модулей на связи: '+a.devices.filter(d=>d.managed_updater?.online).length+' · показано: '+filtered.length;
   const info=$('agent-release-info');info.replaceChildren();
   if(fleetManifests(a).length){const versions=disclosure('Доступные версии','agent-versions');for(const m of fleetManifests(a))versions.append(row(m.platform+' · '+m.arch,'',m.version));info.append(versions);}
-  else info.append(el('p','warning','Нет опубликованных версий агента.'));
+  else info.append(el('p','muted','Нет опубликованных версий агента. Это не означает, что установленный агент устарел.'));
   if(!a.bootstrap_ready)info.append(el('p','warning','Публичный ключ для первоначального доверия не опубликован.'));
   for(const d of filtered){
     const w=d.managed_updater,r=d.latest_release,e=d.last_error;
@@ -500,7 +500,7 @@ function renderAgents(){
     const history=el('td');
     if(r){history.append(pill(r.status==='succeeded'?'Подтверждён':labels[r.status]||r.status,r.status==='succeeded'?'ok':r.status==='failed'?'bad':'warning'),el('small','device-sub',r.version+' · '+time(r.updated_at)),el('small','device-sub',r.message||''));if(['queued','manual_review','installed_pending_restart'].includes(r.status))history.append(button('Закрыть',async()=>{if(confirm('Закрыть назначение '+d.label+'? Это не откатывает бинарник. Убедитесь, что установка не выполняется.'))try{await api('/devices/'+d.id+'/releases/'+r.id+'/cancel','POST');await refreshAgents()}catch(err){error(err)}}));}
     else history.append(el('small','muted','Назначений нет'));
-    const diag=add(el('td'),pill(d.eligible?'Можно обновить':agentReasonLabels[d.reason]||'Недоступно',d.eligible?'ok':'warning'));
+    const diag=add(el('td'),pill(d.eligible?'Можно обновить':agentReasonLabels[d.reason]||'Недоступно',d.eligible?'ok':d.reason==='not_published'?'':'warning'));
     const target=fleetTarget(a,d);if(target)diag.append(el('small','device-sub','Цель: '+target.version+' · '+target.platform+' / '+target.arch));
     if(w&&d.agent_version&&w.version!==d.agent_version)diag.append(el('small','warning','Версии различаются; проверьте следующий снимок'));
     if(d.reboot_required===true)diag.append(el('small','warning','Требуется перезагрузка'));
