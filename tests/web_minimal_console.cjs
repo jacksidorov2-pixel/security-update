@@ -20,7 +20,7 @@ slice('function setSection(','function priorityPill(')+
 slice('const agentReasonLabels=','async function assignAgents(')+
 slice('function sourceCard(','function drawSources(')+`
 const $=id=>{assert.ok(controls[id],id);return controls[id]};
-let mainSection='ws',token='test',epoch=0,detail,selected='d',agentBusy=false;
+let mainSection='ws',token='test',epoch=0,detail,selected='d';
 const labels={failed:'Ошибка',succeeded:'Готово',awaiting_user:'Ожидает согласия'};
 function stopView(){} function stopCves(){} function stopUpdates(){} function stopPolicies(){} function stopSources(){}
 function refresh(){} function error(e){throw e}
