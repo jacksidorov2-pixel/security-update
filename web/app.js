@@ -127,7 +127,7 @@ const macStoreStates={newer:'Найдена более новая версия',
 function drawMacApps(c,inv){
   const apps=inv.mac_apps||[];if(!apps.length&&!inv.sources.some(s=>s.source==='app_store_receipts'))return;
   title(c,'Приложения macOS');
-  const explain=disclosure('Об инвентаризации приложений','mac-app-explain');explain.append(el('p','muted','Показаны фактические сведения из bundle и признаки источника установки. Receipt и метаданные подписи не доказывают подлинность или доверие. Неопознанные приложения не считаются установленными вручную автоматически.'));
+  const explain=disclosure('Об инвентаризации приложений','mac-app-explain-'+(typeof selected==='undefined'?'':selected));explain.append(el('p','muted','Показаны фактические сведения из bundle и признаки источника установки. Receipt и метаданные подписи не доказывают подлинность или доверие. Неопознанные приложения не считаются установленными вручную автоматически.'));
   const counts=Object.keys(macOrigins).map(o=>macOrigins[o]+': '+apps.filter(a=>a.origin===o).length);
   c.append(el('p','muted',apps.length+' приложений'));explain.append(el('p','muted',counts.join(' · ')));
   const field=el('input');field.placeholder='Имя, Bundle ID, Team ID, подпись или путь';
@@ -142,7 +142,8 @@ function drawMacApps(c,inv){
       meta.append(el('small','muted',(macScopes[a.scope]||'')+a.relative_path));
       if(a.bundle_id)meta.append(el('small','',a.bundle_id));
       meta.append(el('small','muted',(macSignatures[a.signature]||a.signature)+(a.team_id?' · Team '+a.team_id:'')+(a.signer?' · '+a.signer:'')));
-      if(a.microsoft_update)left.append(el('small','muted','Microsoft AutoUpdate: '+a.microsoft_update.installed+' → '+a.microsoft_update.target+(a.microsoft_update.native_ready?' · отдельное одобрение':' · только обзор')+', подпись Microsoft проверена'));
+      if(a.microsoft_update)left.append(el('small','muted','Microsoft AutoUpdate: '+a.microsoft_update.installed+' → '+a.microsoft_update.target+(a.microsoft_update.native_ready?' · отдельное одобрение':' · только обзор')));
+      if(a.microsoft_update)meta.append(el('small','muted','Microsoft AutoUpdate · подпись Microsoft проверена'));
       if(a.microsoft_signature_verified&&!a.microsoft_update)meta.append(el('small','muted','Подпись Microsoft и установленная сборка проверены агентом'));
       if(a.apple_signature_verified)meta.append(el('small','muted','Подпись Apple проверена агентом'));
       if(a.homebrew_receipt)meta.append(el('small','muted','Homebrew: '+a.homebrew_receipt.key+' · receipt '+a.homebrew_receipt.version));
@@ -323,7 +324,8 @@ function stopCves(){riskFeedRequest?.abort();riskFeedRequest=null;cveRequest?.ab
 function setSection(section,load=true){
   mainSection=section;
   $('section-heading').textContent=({ws:'Рабочие станции',cve:'Уязвимости',updates:'Обновления',agents:'Агенты',policies:'Политики',sources:'Источники данных'})[section]||'Центр обновления';
-  $('metrics').hidden=section!=='ws';
+  $('metrics').hidden=section!=='ws';$('registration-menu').hidden=section!=='ws';
+  for(const menu of document.querySelectorAll('.action-menu'))menu.open=false;
   for(const [key,tabId,viewId] of [['ws','ws-tab','workstations-view'],['cve','cve-tab','vulnerabilities-view'],['updates','updates-tab','updates-view'],['agents','agents-tab','agents-view'],['policies','policies-tab','policies-view'],['sources','sources-tab','sources-view']]){
     $(tabId).classList.toggle('active',section===key);$(tabId).setAttribute('aria-pressed',String(section===key));$(viewId).hidden=section!==key;
   }
@@ -695,6 +697,7 @@ function sourceCard(x){
   detail.append(row('Последняя попытка','',time(a.attempt_at)));
   if(a.phase==='downloading'&&a.downloaded!=null)detail.append(el('p','muted',(a.downloaded/1048576).toFixed(1)+(a.total?' / '+(a.total/1048576).toFixed(1):'')+' МБ'));
   if(a.error){card.append(el('small','warning','Ошибка синхронизации · подробности в настройках'));detail.append(el('p','source-error',a.error));}
+  else if(x.fresh===false)card.append(el('small','warning','Данные устарели или ещё недоступны'));
   if(!x.enabled)detail.append(el('p','warning','Автоматическая загрузка отключена настройкой службы.'));
   const controls=el('div','actions source-controls');const label=el('label','','Период, ч');
   const input=el('input');input.type='number';input.min=x.min_hours;input.max=x.max_hours;input.step=1;input.value=x.interval_hours;input.dataset.source=x.id;label.append(input);
