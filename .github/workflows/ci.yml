@@ -320,3 +320,29 @@ jobs:
         with:
           name: isec-agent-macos-x86_64-${{ steps.macbundle.outputs.version }}
           path: dist-macos-x86_64/
+  historical-agent-compatibility:
+    name: Historical agent compatibility (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 7a0f2f9db400fa646afa831cd2e85fbd12a2dd79
+          path: compat-source
+          persist-credentials: false
+      - run: rustup default stable
+      - name: Build historical 0.8.15 and current components from source
+        run: |
+          cargo build --manifest-path compat-source/Cargo.toml --target-dir target/compat --bins
+          mkdir -p target/compat-old
+          cp target/compat/debug/isec-server target/compat/debug/isec-agent target/compat-old/
+          test "$(target/compat-old/isec-agent --version)" = 0.8.15
+          cargo build --target-dir target/compat --bins
+      - name: Verify real historical agent and server upgrade, mixed fleet and preserved releases
+        run: |
+          python3 tests/component_compat_smoke.py target/compat-old/isec-server target/compat-old/isec-agent target/compat/debug/isec-server target/compat/debug/isec-agent
