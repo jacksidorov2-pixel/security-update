@@ -383,7 +383,7 @@ pub(super) async fn maintain(state:StateHandle){
     tokio::join!(periodic(&state,&client,"kev"),periodic(&state,&client,"epss"),periodic(&state,&client,"nvd:modified"),periodic(&state,&client,"exploitdb"),periodic(&state,&client,"bdu"),annual(&state,&client));
 }
 
-#[derive(Clone,Debug,Serialize)]pub(super) struct Cvss{score:f64,version:String,vector:String,source:String,metric_type:String,modified:String}
+#[derive(Clone,Debug,Serialize)]pub(super) struct Cvss{score:f64,version:String,vector:String,source:String,metric_type:String,modified:String,#[serde(skip_serializing_if="Option::is_none")]bdu_id:Option<String>}
 #[derive(Clone,Debug,Serialize)]pub(super) struct Epss{score:f64,percentile:f64,score_date:Option<String>}
 #[derive(Clone,Debug,Serialize)]pub(super) struct Kev{date_added:String,due_date:String,ransomware:Option<String>,triage:Option<String>}
 #[derive(Clone,Debug,Default)]pub(super) struct Info{cvss:Option<Cvss>,epss:Option<Epss>,kev:Option<Kev>,kev_fresh:bool,epss_fresh:bool,cvss_fresh:bool,nvd_covered:bool,exploit:ExploitInfo,bdu:Vec<bdu::Link>,bdu_fresh:bool}
@@ -408,21 +408,31 @@ pub(super) fn lookup(path:&FsPath,ids:&BTreeSet<String>)->BTreeMap<String,Info>{
     let Ok(mut q)=tx.prepare(&sql)else{return result};
     let edb_checked=meta.get("exploitdb").map(|m|m.checked_at);let edb_fresh=edb&&checked(meta.get("exploitdb"),3*DAY);
     let mut bdu_links=bdu::lookup(&tx,ids);let bdu_fresh=checked(meta.get("bdu"),3*DAY);
+    let mut missing=BTreeSet::new();
     for id in ids{
-        if bdu::valid_id(id){result.insert(id.clone(),Info{bdu:bdu_links.remove(id).unwrap_or_default(),bdu_fresh,..Default::default()});continue}
+        if bdu::valid_id(id){missing.insert(id.clone());result.insert(id.clone(),Info{bdu:bdu_links.remove(id).unwrap_or_default(),bdu_fresh,..Default::default()});continue}
         let annual=cve_year(id).and_then(|y|meta.get(&format!("nvd:{}",y.max(2002))));
         let covered=annual.is_some();
         let row=q.query_row([id],|r|{
             let score:Option<f64>=r.get(0)?;let seen:Option<i64>=r.get(6)?;
-            let cvss=if let Some(score)=score{Some(Cvss{score,version:r.get(1)?,vector:r.get(2)?,source:r.get(3)?,metric_type:r.get(4)?,modified:r.get(5)?})}else{None};
+            let cvss=if let Some(score)=score{Some(Cvss{score,version:r.get(1)?,vector:r.get(2)?,source:r.get(3)?,metric_type:r.get(4)?,modified:r.get(5)?,bdu_id:None})}else{None};
             let epss=if let Some(score)=r.get::<_,Option<f64>>(7)?{Some(Epss{score,percentile:r.get(8)?,score_date:date.clone()})}else{None};
             let kev=if let Some(date_added)=r.get::<_,Option<String>>(9)?{Some(Kev{date_added,due_date:r.get(10)?,ransomware:r.get(11)?,triage:r.get(12)?})}else{None};
             let cvss_fresh=checked(annual,7*DAY)||seen.is_some_and(|t|now().saturating_sub(t)<=7*DAY);
             let rejected=r.get::<_,Option<String>>(13)?.is_some_and(|s|s.eq_ignore_ascii_case("Rejected"));
-            Ok(Info{cvss,epss,kev,kev_fresh,epss_fresh:ef,cvss_fresh,nvd_covered:(covered||seen.is_some())&&cvss_fresh,exploit:if rejected{ExploitInfo::default()}else{ExploitInfo{verified_id:r.get(14)?,review_id:r.get(15)?,edb_checked,edb_fresh,nvd_tagged:r.get(16)?,nvd_checked:seen,nvd_fresh:cvss_fresh}},bdu:vec![],bdu_fresh:false})
+            Ok((Info{cvss,epss,kev,kev_fresh,epss_fresh:ef,cvss_fresh,nvd_covered:(covered||seen.is_some())&&cvss_fresh,exploit:if rejected{ExploitInfo::default()}else{ExploitInfo{verified_id:r.get(14)?,review_id:r.get(15)?,edb_checked,edb_fresh,nvd_tagged:r.get(16)?,nvd_checked:seen,nvd_fresh:cvss_fresh}},bdu:vec![],bdu_fresh:false},rejected))
         });
-        if let Ok(mut v)=row{v.bdu=bdu_links.remove(id).unwrap_or_default();v.bdu_fresh=bdu_fresh;result.insert(id.clone(),v);}
-    }result
+        if let Ok((mut v,rejected))=row{v.bdu=bdu_links.remove(id).unwrap_or_default();v.bdu_fresh=bdu_fresh;if v.cvss.is_none()&&!rejected{missing.insert(id.clone());}result.insert(id.clone(),v);}
+    }
+    // Only missing NVD metrics need a BDU lookup. The BDU score is for
+    // analyst prioritization, not proof of affectedness or a native fix.
+    for (id,m) in bdu::scores(&tx,&missing){
+        if let Some(v)=result.get_mut(&id){
+            v.cvss=Some(Cvss{score:m.score,version:m.version,vector:m.vector,source:"БДУ ФСТЭК".into(),metric_type:"Published".into(),modified:m.updated.unwrap_or_default(),bdu_id:Some(m.id)});
+            v.cvss_fresh=bdu_fresh;
+        }
+    }
+    result
 }
 pub(super) fn app_generations(path:&FsPath)->(Option<i64>,Option<i64>){
     let Ok(c)=read(path)else{return (None,None)};
@@ -430,7 +440,7 @@ pub(super) fn app_generations(path:&FsPath)->(Option<i64>,Option<i64>){
 }
 pub(super) fn priority_rank(p:&str)->u8{match p{"p1"=>4,"p2"=>3,"p3"=>2,"p4"=>1,_=>0}}
 pub(super) fn describe(info:Option<&Info>,vendor:&str,threshold:f64)->Value{
-    let empty=Info::default();let i=info.unwrap_or(&empty);let cvss=i.cvss.as_ref().map(|x|x.score);
+    let empty=Info::default();let i=info.unwrap_or(&empty);let cvss=i.cvss.as_ref().filter(|x|x.bdu_id.is_none()||i.cvss_fresh).map(|x|x.score);
     // Stale exploit probabilities are displayed, never used to demote or
     // elevate a finding. Known exploitation remains a meaningful last-known fact.
     let ep=i.epss.as_ref().filter(|_|i.epss_fresh).map(|x|x.score);
@@ -445,7 +455,7 @@ pub(super) fn describe(info:Option<&Info>,vendor:&str,threshold:f64)->Value{
     else if vendor=="medium"||cvss.is_some_and(|v|v>=4.0){("p3","medium_or_cvss")}
     else if matches!(vendor,"low"|"negligible")||cvss.is_some(){("p4","low_or_cvss")}
     else{("unknown","insufficient_data")};
-    json!({"priority":priority,"reason":reason,"cvss":i.cvss,"cvss_status":if i.cvss.is_some(){if i.cvss_fresh{"fresh"}else{"stale"}}else if i.nvd_covered{"not_scored"}else{"not_loaded"},
+    json!({"priority":priority,"reason":reason,"cvss":i.cvss,"cvss_origin":i.cvss.as_ref().map(|x|if x.bdu_id.is_some(){"bdu"}else{"nvd"}),"cvss_status":if i.cvss.is_some(){if i.cvss_fresh{"fresh"}else{"stale"}}else if i.nvd_covered{"not_scored"}else{"not_loaded"},
         "epss":i.epss,"epss_status":if i.epss.is_some(){if i.epss_fresh{"fresh"}else{"stale"}}else if i.epss_fresh{"not_scored"}else{"not_loaded"},
         "kev":if i.kev.is_some(){Some(true)}else if i.kev_fresh{Some(false)}else{None},"kev_details":i.kev,"kev_status":if i.kev_fresh{"fresh"}else if i.kev.is_some(){"stale"}else{"not_loaded"},
         "bdu":{"links":i.bdu,"fresh":i.bdu_fresh},"public_exploit":{"status":i.exploit.status(),"verified_edb_id":i.exploit.verified_id,"review_edb_id":i.exploit.review_id,"edb_checked_at":i.exploit.edb_checked,"edb_fresh":i.exploit.edb_fresh,"nvd_tagged_references":i.exploit.nvd_tagged,"nvd_checked_at":i.exploit.nvd_checked,"nvd_fresh":i.exploit.nvd_fresh,
