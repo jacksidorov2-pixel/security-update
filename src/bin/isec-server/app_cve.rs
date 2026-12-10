@@ -352,7 +352,7 @@ fn lookup(path:&std::path::Path,i:&Inventory,products:&BTreeSet<Product>)->Resul
     for (key,finding) in cna{if !cna_unaffected.contains(&key){out.insert(key,finding);}}
     Ok((out.into_values().collect(),years,affected_years,scope_years,ready,mapped,catalog))
 }
-pub(super) fn is_review(v:&Value)->bool{matches!(v["evidence"].as_str(),Some("nvd_applicability_review"|"nvd_cna_affected_review"|"kaspersky_advisory_review"|"bdu_applicability_review"))}
+pub(super) fn is_review(v:&Value)->bool{matches!(v["evidence"].as_str(),Some("nvd_applicability_review"|"nvd_cna_affected_review"|"kaspersky_advisory_review"))}
 pub(super) fn merge(path:&std::path::Path,i:&Inventory,mut base:Value)->Value{
     let (products,names)=products(i);let total=names.len();
     let (supplemental,years,affected_years,scope_years,state,mapped,catalog)=match lookup(path,i,&products){
