@@ -20,7 +20,7 @@ fn active_devices(c:&Connection)->Result<Vec<DeviceMeta>,ApiError>{
     let rows=q.query_map([],|r|Ok(DeviceMeta{id:r.get(0)?,label:r.get(1)?,revision:r.get(2)?,inventory_at:r.get(3)?}))?.collect::<Result<Vec<_>,_>>()?;Ok(rows)
 }
 #[derive(Clone)]struct CatalogItem{source:String,name:String,target:String,installed:Option<String>,candidate:Option<Update>}
-struct Entry{revision:i64,feed:Option<FeedStamp>,calculated_at:i64,assessment:Value,status:String,vendor:String,os:String,os_group:String,updates:Vec<CatalogItem>,counts:Value,findings:BTreeMap<String,Vec<Value>>,fixes:BTreeMap<String,Vec<Update>>}
+#[derive(Clone)]struct Entry{revision:i64,inventory_digest:Option<[u8;32]>,feed:Option<FeedStamp>,calculated_at:i64,assessment:Value,status:String,vendor:String,os:String,os_group:String,updates:Vec<CatalogItem>,counts:Value,findings:BTreeMap<String,Vec<Value>>,fixes:BTreeMap<String,Vec<Update>>}
 #[derive(Clone,Default)]struct Snapshot{built_at:Option<i64>,entries:BTreeMap<String,Arc<Entry>>}
 #[derive(Default)]pub(super) struct RegistryState{cache:Mutex<Snapshot>,pub(super) wake:tokio::sync::Notify}
 pub(super) type Registry=Arc<RegistryState>;
@@ -41,7 +41,7 @@ pub(super) fn cached_assessment(s:&App,id:&str,revision:i64)->Option<Value>{
     if entry.revision!=revision||entry.feed!=scoped(&stamp(s),&entry.vendor)||now().saturating_sub(entry.calculated_at)>=300||entry.status=="feed_unavailable"{return None}
     Some(entry.assessment.clone())
 }
-fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>,feed:&Option<FeedStamp>)->Entry{
+fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>,feed:&Option<FeedStamp>,inventory_digest:Option<[u8;32]>)->Entry{
     let assessment=vendor_assessment(s,inv.as_ref(),true);
     let vendor=assessment["vendor"].as_str().unwrap_or("").to_owned();
     let status=assessment["status"].as_str().unwrap_or("feed_unavailable").to_owned();
@@ -54,11 +54,15 @@ fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>,feed:&Option<FeedStam
     let mut updates=Vec::new();
     if let Some(i)=inv.as_ref(){
         let exact:BTreeMap<_,_>=candidates.updates.iter().map(|u|((u.source.as_str(),u.name.as_str(),u.target.as_str()),u)).collect();
+        let store=isec_update_center::inventory::macos_apps::manual_candidates(i);
+        let mau=isec_update_center::inventory::mau::native_candidates(i);
+        let separate:BTreeMap<_,_>=store.iter().map(|u|((isec_update_center::inventory::macos_apps::STORE_REVIEW,u.name.as_str(),u.target.as_str()),u))
+            .chain(mau.iter().map(|u|((isec_update_center::inventory::mau::SOURCE,u.name.as_str(),u.target.as_str()),u))).collect();
         let mut installed=BTreeMap::new();for p in &i.packages{installed.entry((p.source.as_str(),p.name.as_str())).and_modify(|v|*v=None).or_insert(Some(p.version.as_str()));}
         let mut seen=BTreeSet::new();
         for a in &i.available{
             if !seen.insert((&a.source,&a.name,&a.target)){continue}
-            updates.push(CatalogItem{source:a.source.clone(),name:a.name.clone(),target:a.target.clone(),installed:(if a.source==isec_update_center::inventory::macos_apps::STORE_REVIEW{isec_update_center::inventory::macos_apps::installed_review(i,&a.name)}else if a.source==isec_update_center::inventory::mau::SOURCE{isec_update_center::inventory::mau::installed_review(i,&a.name)}else{installed.get(&(a.source.as_str(),a.name.as_str())).copied().flatten()}).map(str::to_owned),candidate:exact.get(&(a.source.as_str(),a.name.as_str(),a.target.as_str())).map(|u|(**u).clone())});
+            updates.push(CatalogItem{source:a.source.clone(),name:a.name.clone(),target:a.target.clone(),installed:(if a.source==isec_update_center::inventory::macos_apps::STORE_REVIEW{isec_update_center::inventory::macos_apps::installed_review(i,&a.name)}else if a.source==isec_update_center::inventory::mau::SOURCE{isec_update_center::inventory::mau::installed_review(i,&a.name)}else{let source=if a.source==isec_update_center::inventory::homebrew::REVIEW{isec_update_center::inventory::homebrew::FORMULA}else{a.source.as_str()};installed.get(&(source,a.name.as_str())).copied().flatten()}).map(str::to_owned),candidate:exact.get(&(a.source.as_str(),a.name.as_str(),a.target.as_str())).or_else(||separate.get(&(a.source.as_str(),a.name.as_str(),a.target.as_str()))).map(|u|(**u).clone())});
         }
     }
     let apt:BTreeMap<_,_>=candidates.updates.iter().filter(|u|u.source==PatchSource::Apt).map(|u|(u.name.as_str(),u)).collect();
@@ -108,7 +112,7 @@ fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>,feed:&Option<FeedStam
         }}
     }}
     let counts=json!({"status":status,"total":assessment["cve_count"],"critical":assessment["critical"],"high":assessment["high"],"fetched_at":assessment["fetched_at"],"review_cves":assessment["review_cves"],"investigating_cves":assessment["investigating_cves"],"review_total":assessment["review_total"]});
-    Entry{revision:meta.revision,feed:scoped(feed,&vendor),calculated_at:now(),assessment,status,vendor,os,os_group,updates,counts,findings,fixes}
+    Entry{revision:meta.revision,inventory_digest,feed:scoped(feed,&vendor),calculated_at:now(),assessment,status,vendor,os,os_group,updates,counts,findings,fixes}
 }
 fn rebuild(s:&App)->Result<(),ApiError>{
     let feed=stamp(s);let old=snapshot(s);let devices={let c=db(s)?;active_devices(&c)?};
@@ -117,7 +121,17 @@ fn rebuild(s:&App)->Result<(),ApiError>{
         if matching(&old,&meta,&feed).is_some_and(|e|now().saturating_sub(e.calculated_at)<if e.status=="feed_unavailable"{30}else{300}){continue}
         let raw:Option<(Option<String>,i64)>={let c=db(s)?;c.query_row("SELECT inventory_json,inventory_revision FROM devices WHERE id=?1 AND revoked=0",[&meta.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?};
         let Some((raw,revision))=raw else{continue};if revision!=meta.revision{continue}
-        let inv=raw.and_then(|v|serde_json::from_str::<Inventory>(&v).ok());let entry=Arc::new(calculate(s,&meta,inv,&feed));
+        let inventory_digest=raw.as_deref().map(digest);
+        // Keep the monotonic revision for claims and Store reconciliation,
+        // but do not repeat expensive CVE queries for byte-identical snapshots.
+        // Feed stamp and the original evaluation age still invalidate reuse.
+        let reusable=old.entries.get(&meta.id).filter(|e|inventory_digest.is_some()&&e.inventory_digest==inventory_digest
+            &&e.feed==scoped(&feed,&e.vendor)&&e.status!="feed_unavailable"&&now().saturating_sub(e.calculated_at)<300);
+        let entry=if let Some(previous)=reusable{
+            let mut entry=(**previous).clone();entry.revision=meta.revision;Arc::new(entry)
+        }else{
+            let inv=raw.and_then(|v|serde_json::from_str::<Inventory>(&v).ok());Arc::new(calculate(s,&meta,inv,&feed,inventory_digest))
+        };
         // Publish each completed device, never discard an entire fleet pass
         // merely because another feed arrived. A stale input stamp is visible
         // to readers but strict matching still gates all actions.
@@ -232,7 +246,7 @@ pub(super) async fn updates(State(s):State<App>,h:HeaderMap,Query(f):Query<Updat
             let Some(e)=update_entry(&snap,m)else{if m.inventory_at.is_some(){indexing+=1}continue};
             let g=groups.entry(e.os_group.clone()).or_default();g.0+=1;
             for u in &e.updates{
-                let eligible=fresh(m)&&u.candidate.is_some();g.1+=1;if eligible{g.2+=1}
+                let eligible=fresh(m)&&u.candidate.is_some();g.1+=1;if eligible&&u.candidate.as_ref().is_some_and(|p|!matches!(p.source,PatchSource::AppStoreManual|PatchSource::MicrosoftOffice)){g.2+=1}
                 let row=map.entry((e.os_group.clone(),u.source.clone(),u.name.clone(),u.target.clone())).or_default();row.0+=1;if eligible{row.1+=1}
             }
         }
@@ -248,7 +262,9 @@ pub(super) async fn update_detail(State(s):State<App>,h:HeaderMap,Query(k):Query
     admin(&s,&h)?;if !k.valid(){return Err(bad("invalid update key"))}
     let devices={let c=db(&s)?;active_devices(&c)?};let snap=snapshot(&s);let mut rows=Vec::new();
     for m in &devices{let Some(e)=update_entry(&snap,m)else{continue};for u in &e.updates{if k.matches(e,u){
-        rows.push(json!({"device_id":m.id,"label":m.label,"installed":u.installed,"target":u.target,"inventory_at":m.inventory_at,"eligible":fresh(m)&&u.candidate.is_some()}));
+        let mode=u.candidate.as_ref().map(|p|if p.source==PatchSource::AppStoreManual{"manual"}else if p.source==PatchSource::MicrosoftOffice{"separate_native"}else{"native"}).unwrap_or("review");
+        let reason=if !fresh(m){"inventory stale; scan first"}else if mode=="review"{"exact native plan or verified identity unavailable; use local vendor mechanism"}else{""};
+        rows.push(json!({"device_id":m.id,"label":m.label,"installed":u.installed,"target":u.target,"inventory_at":m.inventory_at,"eligible":fresh(m)&&u.candidate.is_some(),"mode":mode,"reason":reason}));
     }}}
     if rows.is_empty(){return Err(missing())}Ok(Json(json!({"devices":rows})))
 }
@@ -258,9 +274,16 @@ fn bulk_updates(s:&App,os:&str,key:Option<&UpdateKey>)->Result<Value,ApiError>{
         if e.os_group!=os{continue}
         let matching:Vec<_>=e.updates.iter().filter(|u|key.is_none_or(|k|k.matches(e,u))).collect();
         if matching.is_empty(){continue}
-        let updates:Vec<_>=matching.iter().filter_map(|u|u.candidate.clone()).collect();
-        if updates.is_empty()||!fresh(m){rows.push(json!({"device_id":m.id,"label":m.label,"result":{"status":"skipped","reason":"unsupported source or stale inventory"}}));continue}
-        rows.push(outcome(s,m,Some(Plan{updates}),Some(m.revision)));
+        let separate=|u:&Update|matches!(u.source,PatchSource::AppStoreManual|PatchSource::MicrosoftOffice);
+        let updates:Vec<_>=matching.iter().filter_map(|u|u.candidate.clone()).filter(|u|key.is_some()||!separate(u)).collect();
+        if updates.is_empty()||!fresh(m){rows.push(json!({"device_id":m.id,"label":m.label,"result":{"status":"skipped","reason":if !fresh(m){"inventory stale; scan first"}else if key.is_none()&&matching.iter().any(|u|u.candidate.as_ref().is_some_and(separate)){"Store/MAU: approve exact application in catalog separately"}else{"exact supported candidate unavailable"}}}));continue}
+        // A fleet click on a single Store/MAU offer creates an independent
+        // locally consented assignment per device, never merges it into a
+        // general install plan or a policy. Existing active jobs still gate it.
+        if updates.len()==1&&separate(&updates[0]){
+            let result=patch_api::approve_target(s,&m.id,Some(Plan{updates}),Some(m.revision),false).unwrap_or_else(|e|json!({"status":"skipped","reason":e.1}));
+            rows.push(json!({"device_id":m.id,"label":m.label,"result":result}));
+        }else{rows.push(outcome(s,m,Some(Plan{updates}),Some(m.revision)));}
     }
     if rows.is_empty(){return Err(conflict("no current matching updates; refresh catalog"))}
     Ok(bulk_summary(rows))
