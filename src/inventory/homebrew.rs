@@ -12,13 +12,16 @@ pub const REVIEW:&str="homebrew_formula_review";
 pub const KEG:&str="homebrew_keg";
 pub const CASK:&str="homebrew_cask";
 const MAX_JSON:usize=16*1024*1024;
-// Intentionally not a general-purpose package execution surface. Shared
-// libraries, runtimes, VPN/security products and services stay review-only.
-const PILOT:&[&str]=&["tree","hello","dos2unix","less","file","gnu-sed","grep","findutils","zip","unzip","jq","ripgrep","fd","bat"];
+// Historical compatibility only. New agents use verified native metadata,
+// never a product list. Older binaries cannot execute newly eligible names.
+const LEGACY_PILOT:&[&str]=&["tree","hello","dos2unix","less","file","gnu-sed","grep","findutils","zip","unzip","jq","ripgrep","fd","bat"];
 
 pub fn approved_name(s:&str)->bool{
     let Some((arch,formula))=s.split_once(':')else{return false};
-    matches!(arch,"aarch64"|"x86_64")&&formula.strip_prefix("homebrew/core/").is_some_and(|n|PILOT.contains(&n))
+    matches!(arch,"aarch64"|"x86_64")&&formula.strip_prefix("homebrew/core/").is_some_and(token)
+}
+pub fn legacy_name(s:&str)->bool{
+    approved_name(s)&&s.rsplit('/').next().is_some_and(|n|LEGACY_PILOT.contains(&n))
 }
 pub fn version(s:&str)->bool{
     !s.is_empty()&&s.len()<=200&&s.as_bytes()[0].is_ascii_digit()&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b".+_-".contains(&b))
@@ -282,7 +285,18 @@ mod tests{
         let mut r=raw.clone();r["formulae"][0]["linked_keg"]=Value::Null;assert!(parse(&r,&o,true).safe.is_empty());
         let mut r=raw.clone();r["formulae"][0]["pinned"]=json!(true);assert!(parse(&r,&o,true).safe.is_empty());
         let mut o2=o.clone();o2["formulae"][0]["current_version"]=json!("2.3.0");assert!(parse(&raw,&o2,true).safe.is_empty());
-        assert!(!approved_name("aarch64:homebrew/core/python@3.14"));assert!(!approved_name("aarch64:homebrew/core/--force"));
+        assert!(approved_name("aarch64:homebrew/core/python@3.14"));assert!(!legacy_name("aarch64:homebrew/core/python@3.14"));
+        assert!(!approved_name("aarch64:homebrew/core/--force"));assert!(!approved_name("aarch64:homebrew/core/../tree"));
+        let mut r=raw.clone();let mut offer=o.clone();
+        r["formulae"][0]["name"]=json!("new-tool");r["formulae"][0]["full_name"]=json!("new-tool");
+        offer["formulae"][0]["name"]=json!("new-tool");
+        let leaves=BTreeSet::from(["new-tool".into()]);
+        let (_,f,c)=parse_installed("aarch64",&r,&leaves).unwrap();
+        let (_,safe)=parse_updates("aarch64",&r,&offer,&f,&c,true).unwrap();
+        assert_eq!(safe.len(),1);assert_eq!(safe[0].name,"aarch64:homebrew/core/new-tool");
+        r["formulae"][0]["dependencies"]=json!(["dep"]);
+        let (_,f,c)=parse_installed("aarch64",&r,&leaves).unwrap();
+        assert!(parse_updates("aarch64",&r,&offer,&f,&c,true).unwrap().1.is_empty());
     }
     #[test]fn exact_post_inventory_detects_extra_changes(){
         let (raw,o)=fixture();let s=parse(&raw,&o,true);let u=&s.safe[0];let mut after=s.clone();
