@@ -19,7 +19,10 @@ pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
         CREATE TABLE IF NOT EXISTS bdu_cves(cve TEXT NOT NULL,bdu_id TEXT NOT NULL,PRIMARY KEY(cve,bdu_id));
         CREATE INDEX IF NOT EXISTS bdu_cves_id ON bdu_cves(bdu_id);
         CREATE TABLE IF NOT EXISTS bdu_app_index(vendor TEXT NOT NULL,product TEXT NOT NULL,part TEXT NOT NULL,bdu_id TEXT NOT NULL,scope TEXT NOT NULL,version TEXT NOT NULL,cpe_version TEXT NOT NULL,PRIMARY KEY(vendor,product,part,bdu_id,scope,version,cpe_version));
-        CREATE TABLE IF NOT EXISTS bdu_app_meta(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL,digest TEXT NOT NULL);")
+        CREATE TABLE IF NOT EXISTS bdu_app_meta(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL,digest TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS bdu_cvss(id TEXT PRIMARY KEY,cve TEXT,score REAL NOT NULL,version TEXT NOT NULL,vector TEXT NOT NULL,updated TEXT);
+        CREATE INDEX IF NOT EXISTS bdu_cvss_cve ON bdu_cvss(cve);
+        CREATE TABLE IF NOT EXISTS bdu_cvss_meta(id INTEGER PRIMARY KEY CHECK(id=1),digest TEXT NOT NULL);")
 }
 #[derive(Default,Deserialize,Serialize)]
 struct Software{#[serde(default)]name:String,#[serde(default)]vendor:String,#[serde(default)]version:String,#[serde(default)]platform:String,#[serde(default)]bducpe:String}
@@ -51,6 +54,79 @@ fn iso_date(s:&str)->Option<String>{
     let mut p=s.split('.');let d=p.next()?;let m=p.next()?;let y=p.next()?;
     if p.next().is_some()||d.len()!=2||m.len()!=2||y.len()!=4{return None}
     let s=format!("{y}-{m}-{d}");super::risk::date_epoch(&s)?;Some(s)
+}
+// Store published base scores, not guessed scores from severity labels.
+// Prefer the newest supported version; a missing/invalid newer metric
+// does not hide a valid older one. The vector is source evidence, not recalculated.
+fn metric(r:&Record)->Option<(f64,&'static str,&str)>{
+    for (field,versions) in [(&r.cvss4,&["4.0"][..]),(&r.cvss3,&["3.1","3.0"][..]),(&r.cvss,&["2.0"][..])]{
+        let Some(v)=field.vector.as_ref()else{continue};
+        let Ok(score)=v.score.trim().replace(',',".").parse::<f64>()else{continue};
+        if !score.is_finite()||!(0.0..=10.0).contains(&score){continue}
+        let vector=v.value.trim();
+        if vector.is_empty()||vector.len()>512||!vector.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b':'|b'/'|b'.'|b'-'|b'_'|b'(' |b')')){continue}
+        for &version in versions{
+            if vector.starts_with(&format!("CVSS:{version}/"))||(version=="2.0"&&(vector.starts_with("AV:")||vector.starts_with("(AV:"))){
+                return Some((score,version,vector))
+            }
+        }
+    }
+    None
+}
+fn single_cve(r:&Record)->Option<&str>{
+    let mut ids=BTreeSet::new();
+    for i in &r.identifiers.identifier{
+        if i.kind=="CVE"{
+            let id=i.value.trim();risk::cve_year(id)?;ids.insert(id);
+        }
+    }
+    if ids.len()==1{ids.into_iter().next()}else{None}
+}
+fn withdrawn(r:&Record)->bool{
+    let status=format!("{} {}",r.vul_status,r.vul_state).to_lowercase();
+    ["отозван","отклон","ошибоч","не подтверж","не является уязвимостью","reject","withdraw"].iter().any(|x|status.contains(*x))
+}
+fn save_score(put:&mut rusqlite::Statement<'_>,r:&Record,date:Option<&str>)->R<usize>{
+    if withdrawn(r){return Ok(0)}
+    let Some((score,version,vector))=metric(r)else{return Ok(0)};
+    Ok(put.execute(params![r.identifier,single_cve(r),score,version,vector,date])?)
+}
+const SCORE_PUT:&str="INSERT INTO bdu_cvss(id,cve,score,version,vector,updated) VALUES(?1,?2,?3,?4,?5,?6)";
+fn score_ready(c:&Connection,digest:&str)->R<bool>{
+    Ok(c.query_row("SELECT digest FROM bdu_cvss_meta WHERE id=1",[],|r|r.get::<_,String>(0)).optional()?.as_deref()==Some(digest))
+}
+fn score_mark(c:&Connection,digest:&str)->R<()>{
+    c.execute("INSERT INTO bdu_cvss_meta VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET digest=excluded.digest",[digest])?;Ok(())
+}
+// Upgrade locally, once per snapshot; normal imports populate this index
+// during the XML pass, without rereading the entire JSON catalogue.
+fn score_backfill(c:&Connection,digest:&str)->R<usize>{
+    if score_ready(c,digest)?{return Ok(0)}
+    c.execute("DELETE FROM bdu_cvss",[])?;
+    let mut q=c.prepare("SELECT record_json,updated FROM bdu_records")?;
+    let mut rows=q.query([])?;let mut put=c.prepare(SCORE_PUT)?;let mut n=0;
+    while let Some(row)=rows.next()?{
+        let r:Record=serde_json::from_str(&row.get::<_,String>(0)?)?;
+        let date:Option<String>=row.get(1)?;n+=save_score(&mut put,&r,date.as_deref())?;
+    }
+    score_mark(c,digest)?;Ok(n)
+}
+#[derive(Clone,Debug)]
+pub(super) struct IndexedScore{pub id:String,pub score:f64,pub version:String,pub vector:String,pub updated:Option<String>}
+pub(super) fn scores(c:&Connection,ids:&BTreeSet<String>)->BTreeMap<String,IndexedScore>{
+    let mut out=BTreeMap::new();
+    // Read only a complete index for the current snapshot.
+    let ready=c.query_row("SELECT EXISTS(SELECT 1 FROM bdu_cvss_meta m JOIN risk_meta r ON r.source='bdu' AND r.digest=m.digest WHERE m.id=1)",[],|r|r.get::<_,bool>(0)).unwrap_or(false);
+    if !ready{return out}
+    let Ok(mut by_cve)=c.prepare("SELECT id,score,version,vector,updated FROM bdu_cvss WHERE cve=?1 ORDER BY version DESC,score DESC,updated DESC,id LIMIT 1")else{return out};
+    let Ok(mut by_id)=c.prepare("SELECT id,score,version,vector,updated FROM bdu_cvss WHERE id=?1")else{return out};
+    for id in ids{
+        let q=if valid_id(id){&mut by_id}else{&mut by_cve};
+        if let Ok(v)=q.query_row([id],|r|Ok(IndexedScore{id:r.get(0)?,score:r.get(1)?,version:r.get(2)?,vector:r.get(3)?,updated:r.get(4)?})){
+            out.insert(id.clone(),v);
+        }
+    }
+    out
 }
 fn parse<Rd:std::io::BufRead,F:FnMut(Record)->R<()>>(input:Rd,mut save:F,min:usize)->R<usize>{
     let mut reader=Reader::from_reader(input);
@@ -111,7 +187,7 @@ fn import_min(path:&FsPath,source:&FsPath,min:usize)->R<usize>{
     let old:Option<(i64,Option<String>,Option<String>)>=tx.query_row("SELECT records,digest,source_date FROM risk_meta WHERE source='bdu'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     if let Some((n,Some(hash),date))=&old{
         if hash==&digest&&*n>=min as i64&&tx.query_row("SELECT COUNT(*) FROM bdu_records",[],|r|r.get::<_,i64>(0))?==*n{
-            super::risk::metadata(&tx,"bdu",date.as_deref(),*n as usize,Some(&digest))?;index(&tx,&digest)?;tx.commit()?;return Ok(*n as usize)
+            super::risk::metadata(&tx,"bdu",date.as_deref(),*n as usize,Some(&digest))?;index(&tx,&digest)?;score_backfill(&tx,&digest)?;tx.commit()?;return Ok(*n as usize)
         }
     }
     let mut zip=zip::ZipArchive::new(file)?;
@@ -122,15 +198,17 @@ fn import_min(path:&FsPath,source:&FsPath,min:usize)->R<usize>{
     }}
     let entry=zip.by_index(xml.ok_or("no BDU XML member")?)?;
     if !entry.is_file()||!entry.name().to_ascii_lowercase().ends_with(".xml")||entry.size()==0||entry.size()>MAX_XML{return Err("invalid BDU ZIP member".into())}
-    tx.execute_batch("DELETE FROM bdu_cves; DELETE FROM bdu_records;")?;
+    tx.execute_batch("DELETE FROM bdu_cves; DELETE FROM bdu_records; DELETE FROM bdu_cvss;")?;
     let mut newest=None::<String>;
     let n={
         let mut insert=tx.prepare("INSERT INTO bdu_records VALUES(?1,?2,?3,?4,?5)")?;
         let mut link=tx.prepare("INSERT OR IGNORE INTO bdu_cves VALUES(?1,?2)")?;
+        let mut put_score=tx.prepare(SCORE_PUT)?;
         parse(BufReader::new(entry.take(MAX_XML+1)),|r|{
             let date=iso_date(&r.last_upd_date);
             if let Some(d)=date.as_ref(){if newest.as_ref().is_none_or(|v|d>v){newest=Some(d.clone());}}
             insert.execute(params![r.identifier,r.name,r.description,date,serde_json::to_string(&r)?])?;
+            save_score(&mut put_score,&r,date.as_deref())?;
             for i in r.identifiers.identifier.iter().filter(|i|i.kind=="CVE"){
                 let id=i.value.trim();
                 if super::risk::cve_year(id).is_some(){link.execute(params![id,r.identifier])?;}
@@ -139,7 +217,7 @@ fn import_min(path:&FsPath,source:&FsPath,min:usize)->R<usize>{
         },min)?
     };
     if old.as_ref().is_some_and(|(count,_,date)|(n as i64)<count*8/10||date.as_ref().zip(newest.as_ref()).is_some_and(|(o,new)|new<o)){return Err("older or incomplete BDU export".into())}
-    super::risk::metadata(&tx,"bdu",newest.as_deref(),n,Some(&digest))?;index(&tx,&digest)?;tx.commit()?;Ok(n)
+    super::risk::metadata(&tx,"bdu",newest.as_deref(),n,Some(&digest))?;index(&tx,&digest)?;score_mark(&tx,&digest)?;tx.commit()?;Ok(n)
 }
 // The independent index deliberately contains only BDU records with no
 // published CVE identifier. Linked records remain exact enrichment, not
@@ -222,8 +300,7 @@ fn index(c:&Connection,digest:&str)->R<usize>{
     while let Some(row)=rows.next()?{
         let r:Record=serde_json::from_str(&row.get::<_,String>(0)?)?;
         if r.identifiers.identifier.iter().any(|v|v.kind.trim().eq_ignore_ascii_case("CVE")||v.value.trim().to_ascii_uppercase().starts_with("CVE-")){continue}
-        let status=format!("{} {}",r.vul_status,r.vul_state).to_lowercase();
-        if ["отозван","отклон","ошибоч","не подтверж","не является уязвимостью","reject","withdraw"].iter().any(|x|status.contains(*x)){continue}
+        if withdrawn(&r){continue}
         for sw in &r.vulnerable_software.soft{
             if let Some((vendor,product,part,scope,version,cpe_version))=software_rule(sw){
                 n+=put.execute(params![vendor,product,part,r.identifier,scope,version,cpe_version])?;
@@ -238,7 +315,7 @@ pub(super) fn backfill(path:&FsPath)->R<usize>{
     let mut c=risk::open(path)?;
     let tx=c.transaction()?;
     let digest=tx.query_row("SELECT digest FROM risk_meta WHERE source='bdu'",[],|r|r.get::<_,Option<String>>(0)).optional()?.flatten();
-    let n=if let Some(digest)=digest{index(&tx,&digest)?}else{0};
+    let n=if let Some(digest)=digest{let n=index(&tx,&digest)?;score_backfill(&tx,&digest)?;n}else{0};
     tx.commit()?;Ok(n)
 }
 pub(super) fn generation(c:&Connection)->Option<i64>{
