@@ -355,6 +355,8 @@ with tempfile.TemporaryDirectory() as work:
         portal('/api/v1/admin/risk-feeds',status=401)
         assert {x['id'] for x in portal('/api/v1/admin/sources',token=ADMIN)['items']}=={'canonical','debian','rhel','rpm','apple','kev','epss','exploitdb','nvd:modified','nvd:annual'}
         portal('/api/v1/admin/sources',status=401)
+        portal('/api/v1/admin/bdu',token=ADMIN,status=404)
+        portal('/api/v1/admin/bdu/BDU:2025-00001',token=ADMIN,status=404)
         portal('/api/v1/admin/policies',status=401)
         portal('/api/v1/admin/agents',status=401)
         portal('/api/v1/enroll',token=ADMIN,body={},status=404)
