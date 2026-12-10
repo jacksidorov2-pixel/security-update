@@ -20,7 +20,9 @@ from pathlib import Path
 
 ADMIN = 'a' * 64
 INGEST = 'i' * 64
-CURRENT_VERSION = subprocess.check_output(['target/debug/isec-server','--version'],text=True).strip()
+SERVER_VERSION = subprocess.check_output(['target/debug/isec-server','--version'],text=True).strip()
+CURRENT_VERSION = subprocess.check_output(['target/debug/isec-agent','--version'],text=True).strip()
+assert CURRENT_VERSION == Path('AGENT_VERSION').read_text().strip()
 major, minor, patch_version = map(int,CURRENT_VERSION.split('.'))
 NEXT_VERSION = f'{major}.{minor}.{patch_version+1}'
 BROKEN_VERSION = f'{major}.{minor}.{patch_version+2}'
@@ -163,6 +165,7 @@ def verify_managed_update(root, ca, http, https, device, tls):
     if not candidate:
         return
     assert os.environ.get('GITHUB_ACTIONS') == 'true', 'privileged integration test is CI-only'
+    assert subprocess.check_output([candidate,'--version'],text=True).strip() == NEXT_VERSION
     installed = Path('/usr/local/bin/isec-agent')
     previous = Path('/usr/local/bin/isec-agent.previous')
     good = Path('/usr/local/bin/isec-agent.known-good')
@@ -341,9 +344,9 @@ with tempfile.TemporaryDirectory() as work:
                 time.sleep(.1)
         else:
             raise AssertionError(f'TLS listener did not start: {last_error}')
-        assert CURRENT_VERSION.encode() in call(http, '/')
-        assert portal('/healthz')['version']==CURRENT_VERSION
-        assert CURRENT_VERSION.encode() in portal('/')
+        assert SERVER_VERSION.encode() in call(http, '/')
+        assert portal('/healthz') == {'status':'ok','protocol':1,'version':SERVER_VERSION}
+        assert SERVER_VERSION.encode() in portal('/')
         assert b'function' in portal('/app.js')
         assert portal('/style.css')
         portal('/api/v1/admin/devices',status=401)
