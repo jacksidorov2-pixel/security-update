@@ -41,5 +41,4 @@ input.check{width:auto;display:inline;margin-right:8px}
 .tabs{flex-wrap:wrap;overflow-x:visible}
 .tabs button{white-space:normal;flex-shrink:0}
 .risk-table .device-name small{display:block;font-weight:400;max-width:180px;white-space:normal}
-#bdu-dialog{width:min(720px,94vw);max-height:88vh;overflow:auto}
 @media(max-width:680px){.finding-signals{display:flex;margin-left:12px}.finding-id{max-width:calc(100% - 20px)}.tabs button{padding:7px}.finding-evidence .list-row{flex-wrap:wrap}.disclosure .actions{flex-wrap:wrap}}
