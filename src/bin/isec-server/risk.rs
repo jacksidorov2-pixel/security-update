@@ -257,7 +257,7 @@ impl StateHandle{
     pub(super) fn set_interval(&self,source:&str,seconds:i64){if let Ok(mut m)=self.intervals.lock(){m.insert(source.to_owned(),seconds);}self.wake.notify_waiters()}
     fn interval(&self,source:&str)->i64{self.intervals.lock().ok().and_then(|m|m.get(source).copied()).unwrap_or(DAY)}
     fn change(&self,source:&str,feed:&str,phase:&str,error:Option<String>){if let Ok(mut a)=self.activity.lock(){let previous=a.get(source).cloned().unwrap_or(Value::Null);let attempt_at=if phase=="downloading"{json!(now())}else{previous["attempt_at"].clone()};a.insert(source.to_owned(),json!({"phase":phase,"feed":feed,"error":error,"at":now(),"attempt_at":attempt_at}));}}
-    pub(super) fn request(&self)->bool{self.request_many(&SOURCES[..5])}
+    pub(super) fn request(&self)->bool{self.request_many(&SOURCES[..4])}
     pub(super) fn request_one(&self,source:&str)->bool{if !SOURCES.contains(&source){return false}self.request_many(&[source])}
     fn request_many(&self,sources:&[&str])->bool{
         if !self.enabled{return false}let Ok(mut q)=self.queued.lock()else{return false};
