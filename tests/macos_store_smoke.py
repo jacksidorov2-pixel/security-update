@@ -93,6 +93,25 @@ with tempfile.TemporaryDirectory() as work:
         job,_,_=start()
         with sqlite3.connect(env['ISEC_DB']) as db:db.execute("UPDATE patch_assignments SET lease_until=0 WHERE id=?",(job,))
         call(agent+'/inventory',token,snapshot('14.1'));assert status(job)['status']=='manual_review'
+        expanded=copy.deepcopy(inv);expanded['agent_version']='0.8.22';expanded['hostname']='MAC-STORE-EXPANDED'
+        new_key='123456:org.example.editor'
+        expanded['mac_apps'][0].update(name='Editor',relative_path='Editor.app',bundle_id='org.example.editor',store_id='123456')
+        expanded['packages'][0]['name']='Editor';expanded['available'][0]['name']=new_key
+        t,a,d=device(expanded)
+        assert call(d+'/view/updates')['app_store_updates']==[dict(u,name=new_key)]
+        # A second station makes the exact manual offer a fleet candidate.
+        other=copy.deepcopy(expanded);other['hostname']='MAC-STORE-SECOND';device(other)
+        for _ in range(60):
+            rows=call(ap+'/updates')['items']
+            item=next((x for x in rows if x['name']==new_key),None)
+            if item and item['eligible_devices']==2:break
+            time.sleep(.2)
+        else:raise AssertionError(rows)
+        k={x:item[x] for x in ('os','source','name','target')}
+        result=call(ap+'/updates/approve',body=k)
+        assert result['created']==2,result
+        invalid=copy.deepcopy(expanded);invalid['mac_apps'][0]['apple_signature_verified']=False
+        _,_,d=device(invalid);assert not call(d+'/view/updates')['app_store_updates']
         print('PASS: isolated App Store approval, local consent, revision gate, no native success, exact observed version, mismatch, cancellation, expiry')
     finally:
         p.terminate();p.wait(timeout=10)

@@ -117,6 +117,7 @@ fn latest(c:&Connection,id:&str)->Result<(Inventory,i64),ApiError>{
 }
 fn verify_plan(plan:&Plan,inv:&Inventory)->Result<(),ApiError>{
     if !patch::valid_plan(plan){return Err(bad("invalid, empty or oversized exact package update plan"))}
+    if plan.updates.iter().any(|u|!patch::compatible_update_name(inv,u.source,&u.name)){return Err(bad("installed agent does not support this exact update; upgrade the agent or use its native manual mechanism"))}
     if plan.updates.len()>100&&!release::version(&inv.agent_version).is_some_and(|v|v>=(0,4,7)){return Err(conflict("agent 0.4.7 or newer required for more than 100 packages"))}
     if !patch::matches_inventory(plan,inv){return Err(conflict("updates are not in the latest supported platform inventory"))}
     Ok(())

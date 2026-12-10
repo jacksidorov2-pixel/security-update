@@ -15,10 +15,10 @@ fn scope(plan:&Plan)->Result<Scope,Error>{
 fn matches(s:&Snapshot,u:&Update)->bool{s.cask_native_ok&&s.safe.contains(u)}
 async fn verify_local(u:&Update,require_idle:bool)->Result<(),Error>{
     let pin=u.cask_pin.as_ref().ok_or("Cask pin missing")?;
-    if !cask::writable(&u.name).await||!cask::app_evidence(&u.name,&u.installed,true).await.is_some_and(|e|cask::signer_matches(&e,pin)){
+    if !cask::writable(&u.name,&u.installed).await||!cask::app_evidence(&u.name,&u.installed,true).await.is_some_and(|e|cask::signer_matches(&e,pin)){
         return Err("Cask app location, ownership, version or signature cannot be verified".into())
     }
-    if require_idle&&!cask::idle(&u.name,pin).await{return Err("Cask app or helper is running, or process state cannot be confirmed; close the application and try again".into())}
+    if require_idle&&!cask::idle(&u.name,&u.installed,pin).await{return Err("Cask app or helper is running, or process state cannot be confirmed; close the application and try again".into())}
     Ok(())
 }
 pub(super) async fn preflight(p:&Plan)->Result<(),Error>{
@@ -87,7 +87,7 @@ pub(super) async fn apply(p:&Plan)->Result<(i32,String),Error>{
         if !preview_allowed(u,&final_preview)||final_preview!=preview{return Err("Cask native preview changed; no upgrade started".into())}
         verify_local(u,true).await?;
         if !hash_matches(scope,u).await?{return Err("Cask cached archive changed; no upgrade started".into())}
-        if !cask::idle(&u.name,pin).await{return Err("Cask app or helper is running; no upgrade started".into())}
+        if !cask::idle(&u.name,&u.installed,pin).await{return Err("Cask app or helper is running; no upgrade started".into())}
         // Native CLI cannot atomically pin a historical version; keep native
         // --ask and require the employee to cancel any changed plan.
         let mut cmd=scope.command(&args(u,false).ok_or("invalid Cask command")?);

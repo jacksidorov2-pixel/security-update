@@ -160,7 +160,7 @@ pub fn flatpak_name(s:&str)->bool{
 }
 fn runtime_name(s:&str)->bool{s.split_once(':').is_some_and(|(_,r)|r.starts_with("runtime/"))}
 fn can_add_dependency(u:&Update)->bool{matches!(u.source,PatchSource::Apt|PatchSource::Rpm)||(u.source.is_flatpak()&&runtime_name(&u.name))}
-fn source_version(s:PatchSource,name:&str,v:&str)->bool{match s{PatchSource::Apt=>version(v),PatchSource::Snap=>snap_revision(v).is_some(),PatchSource::Rpm=>rpm_evr(v),PatchSource::FlatpakSystem|PatchSource::FlatpakUser=>flatpak_commit(v),PatchSource::Apple=>crate::inventory::apple::installed_valid(name,v),PatchSource::HomebrewFormula=>crate::inventory::homebrew::approved_name(name)&&crate::inventory::homebrew::version(v),PatchSource::HomebrewCask=>crate::inventory::cask::app_name(name).is_some()&&crate::inventory::cask::version(v),PatchSource::AppStoreManual=>crate::inventory::macos_apps::manual_app(name).is_some()&&crate::inventory::macos_apps::manual_version(v),PatchSource::MicrosoftOffice=>crate::inventory::mau::app_name(name).is_some()&&crate::inventory::mau::native_version(v)}}
+fn source_version(s:PatchSource,name:&str,v:&str)->bool{match s{PatchSource::Apt=>version(v),PatchSource::Snap=>snap_revision(v).is_some(),PatchSource::Rpm=>rpm_evr(v),PatchSource::FlatpakSystem|PatchSource::FlatpakUser=>flatpak_commit(v),PatchSource::Apple=>crate::inventory::apple::installed_valid(name,v),PatchSource::HomebrewFormula=>crate::inventory::homebrew::approved_name(name)&&crate::inventory::homebrew::version(v),PatchSource::HomebrewCask=>crate::inventory::cask::valid_name(name)&&crate::inventory::cask::version(v),PatchSource::AppStoreManual=>crate::inventory::macos_apps::manual_key(name)&&crate::inventory::macos_apps::manual_version(v),PatchSource::MicrosoftOffice=>crate::inventory::mau::app_name(name).is_some()&&crate::inventory::mau::native_version(v)}}
 pub fn valid_update(u:&Update)->bool{
     u.installed!=u.target && (u.source==PatchSource::HomebrewCask)==u.cask_pin.is_some() && u.cask_pin.as_ref().is_none_or(crate::inventory::cask::valid_pin) && u.rpm_pin.as_ref().is_none_or(|pin|u.source==PatchSource::Rpm&&!u.installed.is_empty()&&crate::vendor_evidence::valid_pin(pin)) && match u.source{
         PatchSource::Apt=>package_name(&u.name)&&(u.installed.is_empty()||matches!(debian_cmp(&u.target,&u.installed),Some(Ordering::Greater)))&&version(&u.target),
@@ -260,10 +260,21 @@ fn cask_matches(i:&Inventory,u:&Update,v:&str)->bool{
     apps.next().is_some_and(|p|p.version==v&&p.cask_identity.as_ref().is_some_and(|e|crate::inventory::cask::signer_matches(e,pin)))&&apps.next().is_none()
         &&receipts.next().is_some_and(|p|p.version==v)&&receipts.next().is_none()
 }
+// Do not send expanded names to historical binaries. This is a compatibility
+// gate only; 0.8.22+ agents use the local evidence rules for any official name.
+pub fn compatible_update_name(i:&Inventory,source:PatchSource,name:&str)->bool{
+    if crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,8,22)){return true}
+    match source{
+        PatchSource::HomebrewFormula=>crate::inventory::homebrew::legacy_name(name),
+        PatchSource::HomebrewCask=>crate::inventory::cask::legacy_app_name(name).is_some(),
+        PatchSource::AppStoreManual=>crate::inventory::macos_apps::manual_app(name).is_some(),
+        _=>true,
+    }
+}
 pub fn available_plan(i:&Inventory)->Plan{
     let installed=installed_map(i);let mut offered=BTreeMap::<(PatchSource,&str),Option<(&str,Option<&crate::inventory::cask::Pin>)>>::new();
     let supported:BTreeSet<_>=[PatchSource::Apt,PatchSource::Snap,PatchSource::Rpm,PatchSource::FlatpakSystem,PatchSource::FlatpakUser,PatchSource::Apple,PatchSource::HomebrewFormula,PatchSource::HomebrewCask].into_iter().filter(|s|supported_source(i,*s)).collect();
-    for p in &i.available{let Some(source)=PatchSource::from_name(&p.source).filter(|s|supported.contains(s))else{continue};if matches!(source,PatchSource::HomebrewFormula|PatchSource::HomebrewCask)&&!p.name.split_once(':').is_some_and(|(arch,_)|arch==i.arch){continue}let target=(p.target.as_str(),p.cask_pin.as_ref());offered.entry((source,&p.name)).and_modify(|v|if *v!=Some(target){*v=None}).or_insert(Some(target));}
+    for p in &i.available{let Some(source)=PatchSource::from_name(&p.source).filter(|s|supported.contains(s))else{continue};if !compatible_update_name(i,source,&p.name)||matches!(source,PatchSource::HomebrewFormula|PatchSource::HomebrewCask)&&!p.name.split_once(':').is_some_and(|(arch,_)|arch==i.arch){continue}let target=(p.target.as_str(),p.cask_pin.as_ref());offered.entry((source,&p.name)).and_modify(|v|if *v!=Some(target){*v=None}).or_insert(Some(target));}
     Plan{updates:offered.into_iter().filter_map(|((source,name),target)|{
         let installed=installed.get(&(source.as_str(),name)).copied().flatten()?;let (target,pin)=target?;
         let u=Update{source,name:name.to_owned(),installed:installed.to_owned(),target:target.to_owned(),rpm_pin:None,cask_pin:pin.cloned()};
@@ -312,7 +323,7 @@ pub fn report_status(p:&Plan,r:&Report)->Option<&'static str>{
 /// packages are represented by an empty installed version; they are accepted
 /// only as consented and recorded required dependencies, never the catalog.
 pub fn matches_installed(p:&Plan,i:&Inventory)->bool{
-    if !valid_plan(p)||p.updates.iter().any(|u|!distro_allowed(i,u.source)){return false}
+    if !valid_plan(p)||p.updates.iter().any(|u|!distro_allowed(i,u.source)||!compatible_update_name(i,u.source,&u.name)){return false}
     if is_mau_plan(p){let u=&p.updates[0];return crate::inventory::mau::native_installed(i,&u.name).as_deref()==Some(u.installed.as_str())}
     if is_store_plan(p){let u=&p.updates[0];return crate::inventory::macos_apps::manual_installed(i,&u.name)==Some(u.installed.as_str())}
     let installed=installed_map(i);

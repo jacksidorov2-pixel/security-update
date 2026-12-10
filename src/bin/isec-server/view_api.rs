@@ -40,17 +40,24 @@ pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):P
             let major=if section=="updates"{inv.as_ref().map(isec_update_center::inventory::apple::major_candidates).unwrap_or_default()}else{vec![]};
             let mau=if section=="updates"{inv.as_ref().map(isec_update_center::inventory::mau::native_candidates).unwrap_or_default()}else{vec![]};
             let store=if section=="updates"{inv.as_ref().map(isec_update_center::inventory::macos_apps::manual_candidates).unwrap_or_default()}else{vec![]};
+            let macos_catalog:Vec<Value>=if section=="updates"{inv.as_ref().map(|i|{
+                let offered:BTreeSet<_>=i.available.iter().map(|p|p.name.as_str()).collect();
+                i.mac_apps.iter().filter(|a|!a.store_key().is_some_and(|k|offered.contains(k.as_str()))
+                    &&!a.microsoft_update.as_ref().is_some_and(|o|offered.contains(o.app_id.as_str()))
+                    &&!a.homebrew_receipt.as_ref().is_some_and(|r|offered.contains(r.key.as_str())))
+                    .map(|a|json!({"name":a.name,"bundle_id":a.bundle_id,"installed":a.observed_version(),"origin":a.origin,"store_state":a.store_catalog.as_ref().map(|o|&o.state)})).collect()
+            }).unwrap_or_default()}else{vec![]};
             if let Some(i)=inv.as_mut(){i.apt_evidence.clear();i.rpm_advisories.clear();i.rpm_candidate_evidence.clear();if section=="inventory"{i.available.clear();i.rpm_candidate_origins.clear()}else{
                 let allowed=isec_update_center::vendor_evidence::rpm_repos(i);
                 let offered:BTreeSet<_>=i.available.iter().filter(|p|p.source=="rpm").map(|p|(p.name.as_str(),p.target.as_str())).collect();
                 i.rpm_candidate_origins.retain(|e|allowed.contains(&e.repo)&&offered.contains(&(e.name.as_str(),e.target.as_str())));
-                let names: BTreeSet<_>=i.available.iter().map(|p|(&p.source,&p.name)).collect();
-                i.packages.retain(|p|names.contains(&(&p.source,&p.name)));
+                let names: BTreeSet<_>=i.available.iter().map(|p|(if p.source==isec_update_center::inventory::homebrew::REVIEW{isec_update_center::inventory::homebrew::FORMULA}else{p.source.as_str()},p.name.as_str())).collect();
+                i.packages.retain(|p|names.contains(&(p.source.as_str(),p.name.as_str())));
                 let store_keys:BTreeSet<_>=i.available.iter().filter(|p|p.source==isec_update_center::inventory::macos_apps::STORE_REVIEW).map(|p|p.name.as_str()).collect();
                 let mau_keys:BTreeSet<_>=i.available.iter().filter(|p|p.source==isec_update_center::inventory::mau::SOURCE).map(|p|p.name.as_str()).collect();
                 i.mac_apps.retain(|a|a.store_key().is_some_and(|key|store_keys.contains(key.as_str()))||a.microsoft_update.as_ref().is_some_and(|o|mau_keys.contains(o.app_id.as_str())));
             }}
-            if section=="updates"{json!({"inventory":inv,"eligible_updates":eligible,"app_store_updates":store,"microsoft_office_updates":mau,"macos_major_updates":major})}else{json!({"inventory":inv})}
+            if section=="updates"{json!({"inventory":inv,"eligible_updates":eligible,"app_store_updates":store,"microsoft_office_updates":mau,"macos_major_updates":major,"macos_catalog":macos_catalog})}else{json!({"inventory":inv})}
         }).await.map_err(|_|bad("inventory view failed"))?;
         return Ok(Json(value))
     }

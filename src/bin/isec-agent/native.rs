@@ -45,12 +45,12 @@ fn display_plan(plan:&Plan)->String{
         return format!("Microsoft AutoUpdate: {name} · {} → {}\n\nСохраните работу и полностью закройте приложение. Не открывайте его до окончания проверки. Агент запросит только указанную версию, без принудительного закрытия, sudo, смены канала MAU и перезагрузки. Подтвердите подключение к VPN или офисной сети.",u.installed,u.target)
     }
     if patch::is_store_plan(plan){
-        let u=&plan.updates[0];let name=inventory::macos_apps::manual_app(&u.name).unwrap_or("App Store");
+        let u=&plan.updates[0];let name=inventory::macos_apps::manual_app(&u.name).unwrap_or(&u.name);
         return format!("Ручное обновление App Store: {name} · {} → {}\n\nСохраните работу и закройте приложение. После согласия откроется штатный App Store. В разделе «Обновления» выберите только {name} версии {}. Не нажимайте «Обновить все». Если версия отличается, не устанавливайте её и сообщите ИБ. Агент не устанавливает приложения и не запрашивает пароль Apple ID. Целевая версия будет проверяться по инвентаризации в течение 24 часов.\nПодтвердите подключение к VPN или офисной сети.",u.installed,u.target,u.target)
     }
     if plan.updates.iter().all(|u|u.source.is_macos()){
         if plan.updates.iter().any(|u|u.source==PatchSource::Apple){text.push_str("\nПеред установкой будут повторно проверены точные версии Apple. Для macOS номер после @ — номер сборки. Обновление ОС может потребовать перезагрузку: агент не вызывает автоматический restart. Сохраните работу. Для установки может потребоваться пароль администратора и владельца тома.\n\nПодтвердите подключение к корпоративному VPN или офисной сети.");}
-        if plan.updates.iter().any(|u|u.source==PatchSource::HomebrewFormula){text.push_str("\nHomebrew: ограниченный пилот CLI Formula, без sudo, перед Apple. Проверьте точный план и, если появится, подтвердите штатный запрос Homebrew. Отмените при изменении версии, зависимостей или состава. Homebrew не гарантирует атомарную фиксацию версии; результат проверяется по установленным пакетам.");}
+        if plan.updates.iter().any(|u|u.source==PatchSource::HomebrewFormula){text.push_str("\nHomebrew: проверяемые официальные Formula, без sudo, перед Apple. Проверьте точный план и, если появится, подтвердите штатный запрос Homebrew. Отмените при изменении версии, зависимостей или состава. Homebrew не гарантирует атомарную фиксацию версии; результат проверяется по установленным пакетам.");}
         if plan.updates.iter().any(|u|u.source==PatchSource::HomebrewCask){text.push_str("\nHomebrew Cask: только проверяемые app-only приложения. Закройте приложения и не открывайте их до завершения установки. Подтвердите загрузку и точный план отдельно; агент не завершает приложения принудительно и не вызывает sudo. Если Homebrew запросит sudo или предложит другие изменения, отмените операцию.");}
         return text
     }
