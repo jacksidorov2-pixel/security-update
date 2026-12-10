@@ -1,0 +1,65 @@
+// Exercise the real renderers, not copies of UI logic. The lightweight DOM
+// distinguishes visible text from data available on explicit disclosure.
+const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const src=fs.readFileSync('web/app.js','utf8'),html=fs.readFileSync('web/index.html','utf8');
+const slice=(a,b)=>{const start=src.indexOf(a),end=src.indexOf(b,start+1);assert.ok(start>=0&&end>start,a);return src.slice(start,end)};
+function E(tag){return {tag,children:[],textContent:'',open:false,hidden:false,value:'',dataset:{},classList:{toggle(){},add(){}},append(...cs){this.children.push(...cs)},replaceChildren(...cs){this.children=cs},addEventListener(n,f){this[n]=f},setAttribute(n,v){this[n]=v}}}
+function flatten(e,visible=false){if(visible&&e.hidden)return [];return [e,...((visible&&e.tag==='details'&&!e.open)?e.children.slice(0,1):e.children).flatMap(c=>flatten(c,visible))]}
+function contents(e,visible=false){return flatten(e,visible).map(v=>v.textContent).join(' ')}
+const controls=Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],E('div')]));
+assert.equal(Object.keys(controls).length,[...html.matchAll(/\bid="([^"]+)"/g)].length,'duplicate HTML ids');
+const menu=E('details');menu.open=true;
+const ctx=vm.createContext({assert,console,E,flatten,contents,AbortController,document:{createElement:E,querySelectorAll:()=>[menu]},controls,menu});
+vm.runInContext(
+slice('function el(','async function api(')+
+slice('const disclosureState=','function appleAdvisoryUrl(')+
+slice('function title(','function renderDetail(')+
+slice('function drawAgentReleases(','const deliveryLabels=')+
+slice('const deliveryLabels=','function title(')+
+slice('function setSection(','function priorityPill(')+
+slice('const agentReasonLabels=','async function assignAgents(')+
+slice('function sourceCard(','function drawSources(')+`
+const $=id=>{assert.ok(controls[id],id);return controls[id]};
+let mainSection='ws',token='test',epoch=0,detail,selected='d',agentBusy=false;
+const labels={failed:'Ошибка',succeeded:'Готово',awaiting_user:'Ожидает согласия'};
+function stopView(){} function stopCves(){} function stopUpdates(){} function stopPolicies(){} function stopSources(){}
+function refresh(){} function error(e){throw e}
+const sourceNames={test:'Источник'},sourcePhases={error:'Ошибка',ready:'Готово'},sourceDescriptions={test:'Описание'};
+function sourceAction(){}
+for(const section of ['ws','cve','updates','agents','policies','sources']){
+  menu.open=true;setSection(section,false);
+  assert.equal(controls.metrics.hidden,section!=='ws');assert.equal(controls['registration-menu'].hidden,section!=='ws');
+  assert.equal(menu.open,false);
+  assert.ok(controls['section-heading'].textContent);
+  assert.equal(['workstations-view','vulnerabilities-view','updates-view','agents-view','policies-view','sources-view'].filter(id=>!controls[id].hidden).length,1);
+}
+const secret='LONG-TECHNICAL-TLS-ERROR';
+const sc=sourceCard({id:'test',enabled:true,queued:false,interval_hours:24,min_hours:1,max_hours:72,fresh:false,activity:{phase:'error',error:secret},metadata:{records:19}});
+assert.ok(contents(sc,true).includes('Ошибка синхронизации'));
+assert.ok(!contents(sc,true).includes(secret));assert.ok(contents(sc).includes(secret));
+const sd=flatten(sc).find(x=>x.tag==='details');sd.open=true;assert.ok(contents(sc,true).includes(secret));
+const stale=sourceCard({id:'test',enabled:true,fresh:false,activity:{phase:'ready'},metadata:{}});
+assert.ok(contents(stale,true).includes('Данные устарели'));
+const manifest={version:'0.8.15',platform:'linux',arch:'x86_64',size:1024,sha256:'SECRET-DIGEST'};
+detail={release_catalog:{status:'published',eligible:true,bootstrap_ready:true,managed_updater:{version:'0.8.13',online:true,supervisor:'configured',public_key:'SECRET-KEY'},manifest},agent_releases:[]};
+const a=E('div');drawAgentReleases(a,{id:'d',agent_version:'0.8.13',approval:'approved'},null);
+assert.ok(contents(a,true).includes('0.8.13'));assert.ok(contents(a,true).includes('0.8.15'));
+assert.ok(!contents(a).includes('SECRET-DIGEST'));assert.ok(!contents(a).includes('SECRET-KEY'));
+assert.equal(flatten(a,true).find(x=>x.textContent.includes('Назначить обновление агента')).disabled,false);
+const p=E('div');drawPatches(p,{id:'d'},[{id:'patch',plan:{updates:[{source:'apt',name:'PACKAGE-METADATA',installed:'1',target:'2'}]},status:'failed',message:'Ошибка установки',created_at:1}]);
+assert.ok(contents(p,true).includes('Ошибка установки'));assert.ok(!contents(p,true).includes('PACKAGE-METADATA'));assert.ok(contents(p).includes('PACKAGE-METADATA'));
+const devices=[{id:'d',label:'Station',platform:'linux',agent_version:'0.8.13',eligible:true,managed_updater:{version:'0.8.13',online:true,supervisor:'configured'},last_error:{kind:'agent',message:'DETAILED-ERROR'},target_manifest:manifest}];
+agentFleet={devices,manifests:[manifest],bootstrap_ready:true};controls['agents-search'].value='';controls['agents-filter'].value='';
+renderAgents();assert.equal(controls['agents-rows'].children[0].children.length,6);
+assert.ok(contents(controls['agents-rows'],true).includes('Station'));
+assert.ok(contents(controls['agents-rows'],true).includes('Последняя ошибка'));
+assert.ok(!contents(controls['agents-rows'],true).includes('DETAILED-ERROR'));
+assert.ok(contents(controls['agents-rows']).includes('DETAILED-ERROR'));
+assert.ok(!contents(controls['agent-release-info']).includes('SECRET-DIGEST'));
+console.log('PASS: contextual section chrome, compact sources and agents, retained errors and actions, collapsed patch evidence');
+`,ctx);
+// HTML retains all operational controls and all six section targets.
+for(const id of ['approve-fleet','approve-all-cves','approve-update-fleet','approve-update-os','enroll-open','enroll-keys-open','audit-open','agents-approve','policy-save','policy-member-status','cve-rows','update-rows','source-cards'])assert.ok(controls[id],id);
+assert.ok(html.includes('<summary>Массовые действия</summary>'));
+assert.ok(!html.includes('Безопасный режим пилота'));
+console.log('PASS: preserved registration, audit, approval, filtering and policy controls');
