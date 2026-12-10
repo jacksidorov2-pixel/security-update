@@ -323,6 +323,24 @@ pub(super) fn generation(c:&Connection)->Option<i64>{
 }
 #[derive(PartialEq,Eq,PartialOrd,Ord)]
 struct Observed{vendor:String,product:String,part:&'static str,name:String,version:String,observed:String}
+// Homebrew core inventory carries the full tap and architecture. Do not
+// guess identities from Cask tokens, third-party taps or arbitrary names.
+fn brew_identity(name:&str,raw:&str)->Option<(&'static str,&'static str)>{
+    let (arch,formula)=name.split_once(':')?;
+    if !matches!(arch,"aarch64"|"x86_64"){return None}
+    let formula=formula.strip_prefix("homebrew/core/")?;
+    let (base,branch)=formula.split_once('@').map(|(a,b)|(a,Some(b))).unwrap_or((formula,None));
+    if let Some(branch)=branch{
+        app_cve::numeric(branch)?;
+        if raw!=branch&&!raw.starts_with(&format!("{branch}.")){return None}
+    }
+    let alias=match base{
+        "python"=>"python3","node"=>"nodejs",
+        "openssl"|"curl"|"git"|"ffmpeg"|"nginx"|"httpd"|"vim"|"sqlite"|"libxml2"|"libarchive"|"zlib"|"libpng"|"expat"|"openvpn"|"rsync"|"bind"=>base,
+        _=>return None,
+    };
+    app_cve::rpm_identity(alias)
+}
 fn observed(i:&Inventory)->BTreeSet<Observed>{
     use app_cve::{numeric,mac_identity,rpm_identity,rpm_upstream,apple_version};
     let mut out=BTreeSet::new();
@@ -349,6 +367,14 @@ fn observed(i:&Inventory)->BTreeSet<Observed>{
             if id.eq_ignore_ascii_case("com.kaspersky.kav")&&a.name.eq_ignore_ascii_case("Kaspersky Anti-Virus For Mac")&&a.signer.as_deref().is_some_and(|s|s.starts_with("Developer ID Application: Kaspersky Lab Switzerland GmbH (")){
                 for product in ["endpoint_security_for_mac","kaspersky_endpoint_security_for_mac","endpoint_security_for_macos","kaspersky_endpoint_security_for_macos"]{add("kaspersky",product,"a",&a.name,v,v);}
             }
+        }
+        for p in &i.packages{
+            if !matches!(p.source.as_str(),"homebrew_formula"|"homebrew_keg"){continue}
+            // A Homebrew revision is not an upstream version. Keep the
+            // complete observed receipt in the finding, compare only its
+            // unambiguous numeric upstream version.
+            let v=p.version.rsplit_once('_').filter(|(_,r)|!r.is_empty()&&r.bytes().all(|b|b.is_ascii_digit())).map(|(v,_)|v).unwrap_or(&p.version);
+            if let Some((vendor,product))=brew_identity(&p.name,v){add(vendor,product,"a",&p.name,v,&p.version);}
         }
     }else{
         if i.distro_id.as_deref()==Some("debian"){
@@ -484,6 +510,13 @@ mod tests{
         assert!(software_rule(&sw("bducpe:1.0:a:mozilla:firefox:*:*:*:*:*:linux:*:*","macOS")).is_none());
         assert!(software_rule(&sw("bducpe:1.0:a:mozilla:firefox:*:*:*:*:*:windows:*:*","")).is_none());
         assert!(software_rule(&sw("bducpe:1.0:a:mozilla:firefox:*:*:*:*:*:*:x86:*","")).is_none());
+    }
+    #[test]fn homebrew_identity_is_tap_and_branch_scoped(){
+        assert_eq!(brew_identity("aarch64:homebrew/core/openssl@3","3.4.1"),Some(("openssl","openssl")));
+        assert_eq!(brew_identity("x86_64:homebrew/core/python@3.12","3.12.2"),Some(("python","python")));
+        assert_eq!(brew_identity("aarch64:homebrew/core/openssl@3","1.1.1"),None);
+        assert_eq!(brew_identity("aarch64:third-party/core/openssl","3.4.1"),None);
+        assert_eq!(brew_identity("aarch64:homebrew/cask/google-chrome","120.0"),None);
     }
     #[test]fn mac_and_rpm_identity(){
         let mut i:Inventory=serde_json::from_value(json!({"protocol":1,"agent_version":"0.8.15","platform":"macos","hostname":"fixture","os_version":"27.2.1","arch":"aarch64","packages":[],"available":[],"sources":[],"reboot_required":false,
