@@ -14,6 +14,11 @@ with tempfile.TemporaryDirectory() as work:
     independent=c.execute('SELECT count(*) FROM bdu_records WHERE id NOT IN (SELECT bdu_id FROM bdu_cves)').fetchone()[0]
     assert rows>=10000 and links>=1000 and independent>0,(rows,links,independent)
     assert c.execute("SELECT records FROM risk_meta WHERE source='bdu'").fetchone()[0]==rows
+    scores=c.execute('SELECT count(*) FROM bdu_cvss').fetchone()[0]
+    assert scores>1000,('insufficient published BDU CVSS',scores)
+    assert c.execute("SELECT count(*) FROM bdu_cvss WHERE score<0 OR score>10").fetchone()==(0,)
+    assert c.execute("SELECT count(*) FROM bdu_cvss s WHERE s.cve IS NOT NULL AND (SELECT count(*) FROM bdu_cves v WHERE v.bdu_id=s.id)!=1").fetchone()==(0,)
+    print('Official BDU CVSS index:',scores,'scores; by version:',c.execute('SELECT version,count(*) FROM bdu_cvss GROUP BY version').fetchall(),flush=True)
     rules=c.execute('SELECT count(*) FROM bdu_app_index').fetchone()[0]
     assert c.execute('SELECT revision FROM bdu_app_meta').fetchone()==(1,)
     assert c.execute('SELECT count(*) FROM bdu_app_index x JOIN bdu_cves v ON x.bdu_id=v.bdu_id').fetchone()==(0,)
