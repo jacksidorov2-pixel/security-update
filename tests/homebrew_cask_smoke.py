@@ -59,6 +59,13 @@ with tempfile.TemporaryDirectory() as work:
         report={'nonce':lease['nonce'],'exit_code':None,'message':'Cask signature failed','inventory_verified':True,'reboot_required':None,
                 'packages':[{'source':source,'name':app,'before':'3.4.4','target':'3.4.5','after':None}]}
         assert call(path+'/report',token,report)['status']=='manual_review'
+        expanded=copy.deepcopy(inv);expanded['agent_version']='0.8.22';expanded['hostname']='MAC-CASK-EXPANDED'
+        new_app='aarch64:homebrew/cask/example-new-app'
+        for record in expanded['packages']+expanded['available']:record['name']=new_app
+        _,_,d=device(expanded)
+        assert [x['name'] for x in call(d+'/view/updates')['eligible_updates']]==[new_app]
+        expanded['agent_version']='0.8.20';_,_,d=device(expanded)
+        assert not call(d+'/view/updates')['eligible_updates']
         print('PASS: Cask platform/version/scope gates, real bundle identity, receipt, immutable approval pin, ambiguity, consent and failure report')
     finally:
         p.terminate();p.wait(timeout=10)
