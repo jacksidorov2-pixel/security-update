@@ -10,7 +10,11 @@ concurrency:
   group: isec-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  # The mandatory Linux live importer checks the official ZIP/XML end-to-end.
+  # Keep the independent Python download as an explicit diagnostic, not a
+  # second concurrent transfer of the same large archive on every PR/push.
   bdu-source-probe:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -49,7 +53,7 @@ jobs:
       - run: python3 tests/smoke.py
       - run: python3 tests/policy_smoke.py
       - run: python3 tests/risk_smoke.py
-      - name: Verify live official BDU archive import (source-local TLS exception)
+      - name: Verify live official BDU download, ZIP/XML validation and full import (source-local TLS exception)
         run: python3 tests/bdu_live.py
         timeout-minutes: 7
       - name: Verify live public exploit metadata catalog
