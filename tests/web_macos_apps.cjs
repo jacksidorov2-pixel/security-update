@@ -4,7 +4,7 @@ const src=fs.readFileSync('web/app.js','utf8');
 function E(tag){return {tag,children:[],value:'',textContent:'',append(...cs){this.children.push(...cs)},replaceChildren(...cs){this.children=cs},addEventListener(name,fn){this[name]=fn},setAttribute(name,v){this[name]=v}}}
 function flatten(e){return [e,...e.children.flatMap(flatten)]}
 function contents(e){return flatten(e).map(x=>x.textContent).join(' ')}
-function visible(e){return [e,...((e.tag==='details'&&!e.open)?e.children.slice(0,1):e.children).flatMap(visible)].map(x=>x.textContent).join(' ')}
+function visible(e){return [e.textContent,...((e.tag==='details'&&!e.open)?e.children.slice(0,1):e.children).map(visible)].join(' ')}
 const ctx=vm.createContext({assert,console,E,flatten,contents,visible,document:{createElement:E}});
 vm.runInContext(src.slice(src.indexOf('function el('),src.indexOf('async function api('))+src.slice(src.indexOf('function title('),src.indexOf('function title(')+src.slice(src.indexOf('function title(')).indexOf('\n',src.slice(src.indexOf('function title(')).indexOf('\n')+1))+src.slice(src.indexOf('function majorPolicyText('),src.indexOf('function appleAdvisoryUrl(')),ctx);
 vm.runInContext(`
