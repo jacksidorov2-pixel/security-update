@@ -4,7 +4,7 @@ use super::*;
 
 const SPECS:[(&str,i64,i64,i64);11]=[
     ("canonical",24,6,48),("debian",24,6,48),("rhel",24,12,168),("rpm",24,6,48),("apple",24,6,48),("kev",24,6,72),("epss",24,6,72),
-    ("exploitdb",24,6,72),("bdu",24,6,72),("nvd:modified",6,1,24),("nvd:annual",168,24,168),
+    ("exploitdb",24,6,72),("nvd:modified",6,1,24),("nvd:annual",168,24,168),
 ];
 pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
     c.execute_batch("CREATE TABLE IF NOT EXISTS source_sync_settings(source TEXT PRIMARY KEY, hours INTEGER NOT NULL);")?;
