@@ -54,8 +54,9 @@ fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>,feed:&Option<FeedStam
     let mut updates=Vec::new();
     if let Some(i)=inv.as_ref(){
         let exact:BTreeMap<_,_>=candidates.updates.iter().map(|u|((u.source.as_str(),u.name.as_str(),u.target.as_str()),u)).collect();
-        let store=isec_update_center::inventory::macos_apps::manual_candidates(i);
-        let mau=isec_update_center::inventory::mau::native_candidates(i);
+        let expanded=isec_update_center::release::version(&i.agent_version).is_some_and(|v|v>=(0,8,22));
+        let store=if expanded{isec_update_center::inventory::macos_apps::manual_candidates(i)}else{vec![]};
+        let mau=if expanded{isec_update_center::inventory::mau::native_candidates(i)}else{vec![]};
         let separate:BTreeMap<_,_>=store.iter().map(|u|((isec_update_center::inventory::macos_apps::STORE_REVIEW,u.name.as_str(),u.target.as_str()),u))
             .chain(mau.iter().map(|u|((isec_update_center::inventory::mau::SOURCE,u.name.as_str(),u.target.as_str()),u))).collect();
         let mut installed=BTreeMap::new();for p in &i.packages{installed.entry((p.source.as_str(),p.name.as_str())).and_modify(|v|*v=None).or_insert(Some(p.version.as_str()));}
