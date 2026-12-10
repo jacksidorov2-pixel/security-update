@@ -84,6 +84,15 @@ with tempfile.TemporaryDirectory() as work:
         report={'nonce':lease['nonce'],'exit_code':None,'message':'Homebrew exact post-check failed','inventory_verified':True,'reboot_required':None,
                 'packages':[{'source':formula['source'],'name':tree,'before':'2.1.0','target':'2.2.0','after':'2.2.0'}]}
         assert call(path+'/report',token,report)['status']=='manual_review'
+        # A new official formula is not rejected by product name; old agents still cannot claim it.
+        expanded=copy.deepcopy(inv);expanded['agent_version']='0.8.22';expanded['hostname']='MAC-BREW-EXPANDED'
+        new_name='aarch64:homebrew/core/example-new-tool'
+        expanded['packages']=[inv_entry('homebrew_formula',new_name,'1.0')]
+        expanded['available']=[offer('homebrew_formula',new_name,'1.1')]
+        t,a,d=device(expanded)
+        assert [x['name'] for x in call(d+'/view/updates')['eligible_updates']]==[new_name]
+        old=copy.deepcopy(expanded);old['agent_version']='0.8.20'
+        _,_,old_dev=device(old);assert not call(old_dev+'/view/updates')['eligible_updates']
         print('PASS: Homebrew version/platform/arch/marker gates, review-only sources, consent, no expansion, mixed Apple verification, post-install manual review')
     finally:
         p.terminate();p.wait(timeout=10)
