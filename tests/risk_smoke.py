@@ -141,6 +141,7 @@ with tempfile.TemporaryDirectory() as work:
         rows={r['cve']:r for r in a['items']}
         assert a['risk_summary']=={'urgent':2,'kev':1,'cvss_scored':2,'epss_scored':2,'public_exploits':0,'exploit_epss':0},a
         assert rows[ids[0]]['risk']['bdu']['links'][0]['id']=='BDU:2025-00001'
+        assert rows[ids[0]]['risk']['cvss']['score']==3.1 and rows[ids[0]]['risk']['cvss_origin']=='nvd'
         assert rows[ids[1]]['risk']['bdu']['links']==[]
         assert call(vp+'?q=BDU%3A2025-00001')['total']==1
         assert call(vp+'?q=BDU%3A2025-00002')['total']==0
@@ -257,6 +258,9 @@ with tempfile.TemporaryDirectory() as work:
         assert d['review_devices']==1 and d['fixable_devices']==0
         assert call(vp+'/'+bid+'/approve',body={})['created']==0
         assert d['risk']['bdu']['links'][0]['id']==bid
+        assert d['risk']['cvss']['score']==9.8 and d['risk']['cvss']['bdu_id']==bid
+        assert d['risk']['cvss_origin']=='bdu' and d['risk']['cvss_status']=='fresh'
+        assert d['risk']['priority']=='p2'
         assert d['risk']['public_exploit']['status']=='unknown' and d['risk']['kev'] is None
         a=call(ap+'/'+id+'/view/vulnerabilities')['assessment']
         assert a['status']=='ok' and a['cve_count']==5 and a['bdu_count']==1 and a['vulnerability_count']==6
@@ -271,6 +275,8 @@ with tempfile.TemporaryDirectory() as work:
         with sqlite3.connect(riskpath) as c:
             c.execute("DROP TABLE bdu_app_meta")
             c.execute("DROP TABLE bdu_app_index")
+            c.execute("DROP TABLE bdu_cvss_meta")
+            c.execute("DROP TABLE bdu_cvss")
         p=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL)
         for _ in range(100):
             try:
@@ -282,6 +288,8 @@ with tempfile.TemporaryDirectory() as work:
         with sqlite3.connect(riskpath) as c:
             assert c.execute("SELECT revision FROM bdu_app_meta").fetchone()==(1,)
             assert c.execute("SELECT count(*) FROM bdu_records").fetchone()==(10000,)
+            assert c.execute("SELECT score FROM bdu_cvss WHERE id=?",(bid,)).fetchone()==(9.8,)
+        assert call(vp+'/'+bid)['risk']['cvss_origin']=='bdu'
         # Identical archive doesn't invalidate the fleet; bad archive keeps it.
         run('import-risk','bdu',bdu)
         with sqlite3.connect(riskpath) as c:
