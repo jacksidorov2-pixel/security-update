@@ -71,9 +71,12 @@ fn artifacts(v:&Value,app:&str)->bool{
 // mapping. Only a single plain .app in /Applications is accepted.
 fn artifact_app(v:&Value)->Option<String>{
     let rows=v.as_array()?;
-    let mut apps=rows.iter().filter_map(|r|r.get("app"));
-    let args=apps.next()?.as_array()?;if apps.next().is_some(){return None}
-    let app=args.first()?.as_str()?;
+    let mut apps=rows.iter().filter(|r|r.get("app").is_some());
+    let row=apps.next()?;if apps.next().is_some(){return None}
+    let args=row["app"].as_array()?;
+    let source=args.first()?.as_str()?;
+    let app=row.get("target").and_then(Value::as_str).map(|p|p.strip_prefix("/Applications/").unwrap_or(p))
+        .or_else(||args.get(1).and_then(|a|a.get("target")).and_then(Value::as_str)).unwrap_or(source);
     if app.len()>200||!crate::valid_text(app,200)||app.starts_with('.')||app.starts_with('-')||app.contains('/')||app.contains('\\')||!app.ends_with(".app")||app.len()<=4{return None}
     artifacts(v,app).then(||app.to_owned())
 }
