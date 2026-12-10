@@ -48,6 +48,14 @@ impl Agent{
     }
     pub(super) async fn collect_snapshot(&self,store_enabled:bool)->Inventory{
         let mut snapshot=inventory::collect_with_store(store_enabled).await;
+        if snapshot.platform==Platform::Macos{
+            // Old servers reject Store verification flags for non-iWork
+            // identities. Keep the public catalogue, downgrade only the flag
+            // when the authenticated server did not advertise this capability.
+            let expanded=self.call::<Value,Value>(Method::GET,"/status",None).await.ok()
+                .is_some_and(|v|v["capabilities"]["generic_macos_store"]==true);
+            if !expanded{inventory::macos_apps::restrict_legacy_signatures(&mut snapshot);}
+        }
         self.attach_major_policy(&mut snapshot);snapshot
     }
     // Called while the inventory lock is held, after the unmodified snapshot
