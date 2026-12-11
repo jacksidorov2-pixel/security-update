@@ -49,6 +49,10 @@ with tempfile.TemporaryDirectory() as work:
               'reboot_required':False}
         call(agent+'/inventory',key,snap)
         call('/api/v1/agent/'+b['device_id']+'/inventory',b['token'],snap)
+        for fixture in (a,b):
+            route=ap+'/'+fixture['device_id']
+            role=call(route)['device']['classification']
+            call(route+'/role',body={'role':'workstation','environment':'test','revision':role['revision']})
         catalog=call(pp);rules=catalog['default_rules']
         assert rules['critical']['auto_approve'] and rules['critical']['sla_hours']==24
         assert rules['high']['auto_approve'] and not rules['medium']['auto_approve']

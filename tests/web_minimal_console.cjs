@@ -26,9 +26,9 @@ function stopView(){} function stopCves(){} function stopUpdates(){} function st
 function refresh(){} function error(e){throw e}
 const sourceNames={test:'Источник'},sourcePhases={error:'Ошибка',ready:'Готово'},sourceDescriptions={test:'Описание'};
 function sourceAction(){}
-for(const section of ['ws','cve','updates','agents','policies','sources']){
+for(const section of ['ws','servers','unknown','cve','updates','agents','policies','sources']){
   menu.open=true;setSection(section,false);
-  assert.equal(controls.metrics.hidden,section!=='ws');assert.equal(controls['registration-menu'].hidden,section!=='ws');
+  assert.equal(controls.metrics.hidden,section!=='ws');assert.equal(controls['registration-menu'].hidden,!['ws','servers','unknown'].includes(section));assert.equal(controls['workstation-actions'].hidden,section!=='ws');
   assert.equal(menu.open,false);
   assert.ok(controls['section-heading'].textContent);
   assert.equal(['workstations-view','vulnerabilities-view','updates-view','agents-view','policies-view','sources-view'].filter(id=>!controls[id].hidden).length,1);
@@ -63,7 +63,7 @@ assert.equal(controls['agents-rows'].children[0].children[0].children[0].disable
 console.log('PASS: contextual section chrome, compact sources and agents, retained errors and actions, collapsed patch evidence');
 `,ctx);
 // HTML retains all operational controls and all six section targets.
-for(const id of ['approve-fleet','approve-all-cves','approve-update-fleet','approve-update-os','enroll-open','enroll-keys-open','audit-open','agents-approve','policy-save','policy-member-status','cve-rows','update-rows','source-cards'])assert.ok(controls[id],id);
+for(const id of ['servers-tab','unknown-tab','environment-filter','approve-fleet','approve-all-cves','approve-update-fleet','approve-update-os','enroll-open','enroll-keys-open','audit-open','agents-approve','policy-save','policy-member-status','cve-rows','update-rows','source-cards'])assert.ok(controls[id],id);
 assert.ok(html.includes('<summary>Массовые действия</summary>'));
 assert.ok(!html.includes('Безопасный режим пилота'));
 console.log('PASS: preserved registration, audit, approval, filtering and policy controls');

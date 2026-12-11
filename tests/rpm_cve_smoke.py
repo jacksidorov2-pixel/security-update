@@ -34,7 +34,10 @@ with tempfile.TemporaryDirectory() as work:
         reg=call(ap+'/devices',body={'label':label,'platform':'linux'})
         route='/api/v1/agent/'+reg['device_id']
         call(route+'/inventory',reg['token'],inv)
-        return reg,route,ap+'/devices/'+reg['device_id']
+        dev=ap+'/devices/'+reg['device_id']
+        role=call(dev)['device']['classification']
+        call(dev+'/role',body={'role':'workstation','environment':'test','revision':role['revision']})
+        return reg,route,dev
     def pkg(name,version):return dict(source='rpm',name=name,version=version)
     a=dict(cve='CVE-2026-1234',name='demo.x86_64',fixed='1:2-1.fc44',severity='high',repo='updates')
     raw=dict(protocol=1,agent_version='0.7.4',platform='linux',hostname='fedora',os_version='Fedora 44',arch='x86_64',

@@ -59,5 +59,8 @@ for(const [approved,revoked,app] of [['approved',false,ready],['pending',false,r
   assert.equal(flatten(root).filter(e=>e.type==='checkbox').length,0);
   if(btn){btn.click();assert.deepEqual(mauApproved.u,nu);assert.equal(mauApproved.name,'Microsoft Word')}
 }
+const serverView=E('div');drawUpdates(serverView,{id:'mac-server',platform:'macos',approval:'approved',classification:{role:'server'}},pilot);
+assert.ok(!flatten(serverView).some(e=>e.textContent==='Поручить обновление в App Store'));
+assert.ok(!flatten(serverView).some(e=>e.textContent==='Одобрить все обновления'));
 console.log('PASS: macOS inventory filtering, literal app names, regional review and no approval controls for App Store');
 `,ctx);

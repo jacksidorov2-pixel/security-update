@@ -53,7 +53,11 @@ with tempfile.TemporaryDirectory() as work:
         except urllib.error.HTTPError as e:assert e.code==status,(path,e.code,e.read());return None
     def device(label,inv):
         reg=call(ap+'/devices',body={'label':label,'platform':'linux'});route='/api/v1/agent/'+reg['device_id']
-        call(route+'/inventory',reg['token'],inv);return ap+'/devices/'+reg['device_id']
+        call(route+'/inventory',reg['token'],inv)
+        dev=ap+'/devices/'+reg['device_id']
+        role=call(dev)['device']['classification']
+        call(dev+'/role',body={'role':'workstation','environment':'test','revision':role['revision']})
+        return dev
     def assess(d):return call(d+'/view/vulnerabilities')['assessment']
     raw=dict(protocol=1,agent_version='0.7.5',platform='linux',hostname='test-rhel',os_version='Red Hat Enterprise Linux 9',arch='x86_64',distro_id='rhel',distro_version='9.6',native_rpm=True,
      packages=[dict(source='rpm',name='demo-libs.x86_64',version='0:1-1.el9',source_package='demo'),dict(source='rpm',name='third-party.x86_64',version='0:1-1.el9')],available=[dict(source='rpm',name='demo-libs.x86_64',target='0:2-1.el9')],

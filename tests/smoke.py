@@ -53,6 +53,11 @@ with tempfile.TemporaryDirectory() as work:
         a=call(ap,ADMIN,{'label':'PILOT-LINUX','platform':'linux'});b=call(ap,ADMIN,{'label':'PILOT-MAC','platform':'macos'});id=a['device_id'];key=a['token'];other=b['token'];agent=f'/api/v1/agent/{id}'
         assert key!=other;call(agent+'/poll',other,{},status=401);call(ap,key,status=401)
         snap={'protocol':1,'agent_version':'0.1.0','platform':'linux','hostname':'PILOT-LINUX','os_version':'Ubuntu','arch':'x86_64','packages':[{'source':'apt','name':'git:amd64','version':'1.0'}],'available':[{'source':'apt','name':'git','target':'2.0'}],'sources':[{'source':'apt','state':'ok','detail':'verified'}],'reboot_required':False}
+        def confirm_station(device_id):
+            route=ap+'/'+device_id
+            classification=call(route,ADMIN)['device']['classification']
+            call(route+'/role',ADMIN,{'role':'workstation','environment':'test','revision':classification['revision']})
+        confirm_station(id)
         # Automatic enrollment uses a bounded, revocable bootstrap key; agents retain unique credentials.
         kp='/api/v1/admin/enrollment-keys'
         call(kp,key,status=401)
@@ -75,6 +80,7 @@ with tempfile.TemporaryDirectory() as work:
         call(ap+'/'+eid+'/approve',ADMIN,{})
         assert call(epath+'/status',etoken)['approval']=='approved'
         call(epath+'/inventory',etoken,snap)
+        confirm_station(eid)
         call(kp+'/'+bk['id']+'/revoke',ADMIN,{})
         assert call(epath+'/status',etoken)['approval']=='approved'
         # Retry after expiry or revocation is accepted only with the original device credentials.
@@ -239,6 +245,7 @@ with tempfile.TemporaryDirectory() as work:
                 packages=large['packages'][:150]+[{'source':'apt','name':'git:'+arch,'version':before,'source_package':'git','source_version':before} for arch in ['amd64','arm64']],
                 available=[{'source':'apt','name':f'pkg{i:04d}:amd64','target':'2.0'} for i in range(150)]+[{'source':'apt','name':'git:'+arch,'target':target} for arch in ['amd64','arm64']])
             call(path+'/inventory',reg['token'],inv)
+            confirm_station(reg['device_id'])
             fixtures.append((reg,path,inv,target))
         def wait_index():
             for _ in range(100):

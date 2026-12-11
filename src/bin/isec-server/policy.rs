@@ -93,6 +93,7 @@ pub(super) async fn save(State(s):State<App>,h:HeaderMap,Json(mut input):Json<Sa
     for d in &ids{
         let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved')",[d],|r|r.get(0))?;
         if !valid{return Err(conflict("group contains an unavailable or unapproved device"))}
+        roles::require_workstation(&tx,d)?;
         let current:Option<String>=tx.query_row("SELECT group_id FROM policy_members WHERE device_id=?1",[d],|r|r.get(0)).optional()?;
         if current.as_ref().is_some_and(|v|v!=&id){return Err(conflict("device already in another group; remove it from that group first"))}
     }
@@ -148,6 +149,7 @@ fn evaluate(s:&App,d:&registry::PolicyDevice,g:&Group)->Result<Value,ApiError>{
         member_status(&tx,&d.id,status,&json!({"status":"unassessed"}))?;
         tx.commit()?;return Ok(json!({"status":"unassessed"}))
     }
+    if !roles::workstation(&tx,&d.id)?{member_status(&tx,&d.id,"role_paused",&json!({"status":"role_paused"}))?;tx.commit()?;return Ok(json!({"status":"role_paused"}))}
     persist_findings(&tx,d,g)?;
     let mut candidates=BTreeMap::<(PatchSource,String),Update>::new();
     for f in &d.findings{
@@ -226,6 +228,7 @@ pub(super) async fn list(State(s):State<App>,h:HeaderMap)->Api{
     }
     let mut q=c.prepare("SELECT d.id,d.label,d.platform,d.revoked,COALESCE((SELECT state FROM enrollments WHERE device_id=d.id),'approved'),m.group_id FROM devices d LEFT JOIN policy_members m ON m.device_id=d.id ORDER BY d.label,d.id")?;
     let devices=q.query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"label":r.get::<_,String>(1)?,"platform":r.get::<_,String>(2)?,"revoked":r.get::<_,bool>(3)?,"approval":r.get::<_,String>(4)?,"group_id":r.get::<_,Option<String>>(5)?})))?.collect::<Result<Vec<_>,_>>()?;
+    let devices=devices.into_iter().map(|mut d|->Result<Value,ApiError>{let id=d["id"].as_str().unwrap_or("").to_owned();d["classification"]=roles::read(&c,&id)?;Ok(d)}).collect::<Result<Vec<_>,_>>()?;
     Ok(Json(json!({"groups":groups,"devices":devices,"default_rules":defaults(),"protected_patterns":PROTECTED,"interval_seconds":60})))
 }
 #[derive(Deserialize)]pub(super) struct SlaFilter{#[serde(default)]offset:usize,#[serde(default)]overdue:bool}

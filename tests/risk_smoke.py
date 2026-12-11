@@ -111,6 +111,9 @@ with tempfile.TemporaryDirectory() as work:
               'sources':[{'source':'apt','state':'ok','detail':'verified'},{'source':'apt_updates','state':'ok','detail':'fresh'}],
               'reboot_required':False}
         call(agent+'/inventory',key,snap)
+        route=ap+'/'+id
+        role=call(route)['device']['classification']
+        call(route+'/role',body={'role':'workstation','environment':'test','revision':role['revision']})
         for _ in range(100):
             a=call(vp)
             if a['total']==5:break

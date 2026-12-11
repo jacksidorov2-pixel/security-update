@@ -51,6 +51,7 @@ jobs:
           /usr/bin/python3 tests/apt_origin_fixture.py
       - run: cargo build --bins
       - run: python3 tests/smoke.py
+      - run: python3 tests/roles_smoke.py
       - run: python3 tests/policy_smoke.py
       - run: python3 tests/risk_smoke.py
       - name: Verify live public exploit metadata catalog

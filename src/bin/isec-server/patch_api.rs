@@ -135,6 +135,7 @@ pub(super) fn approve_target(s:&App,id:&str,plan:Option<Plan>,expected_revision:
 pub(super) fn approve_in(tx:&Connection,id:&str,plan:Option<Plan>,expected_revision:Option<i64>,merge:bool,actor:&str)->Result<Value,ApiError>{
     expire(tx)?;
     let (inv,rev)=latest(tx,id)?;
+    roles::require_workstation(tx,id)?;
     if actor=="policy"&&!release::version(&inv.agent_version).is_some_and(|v|v>=(0,4,10)){return Err(conflict("automatic policy requires agent 0.4.10 or newer"))}
     if expected_revision.is_some_and(|expected|expected!=rev){return Err(conflict("inventory changed; refresh the vulnerability registry"))}
     let plan=plan.unwrap_or_else(||patch::available_plan(&inv));
@@ -216,6 +217,7 @@ pub(super) async fn cancel(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(
 }
 pub(super) async fn pending(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api<Option<Assignment>>{
     let (row,inventory)={let c=db(&s)?;let platform=device_auth(&c,&id,&h)?;expire(&c)?;
+        if !roles::workstation(&c,&id)?{return Ok(Json(None))}
         let row:Option<(String,String,i64,u32)>=c.query_row("SELECT id,plan,next_reminder,reminders FROM patch_assignments WHERE device_id=?1 AND status='awaiting_user' ORDER BY created_at,id LIMIT 1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
         let inventory=if row.is_some()&&platform=="macos"{c.query_row("SELECT inventory_revision,inventory_json FROM devices WHERE id=?1",[&id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?))).optional()?}else{None};
         (row,inventory)
@@ -255,6 +257,7 @@ pub(super) async fn defer(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(S
 pub(super) async fn claim(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>,Json(input):Json<Consent>)->Api<Claim>{
     if !input.network_confirmed||!input.consent{return Err(bad("local consent and network confirmation required"))}
     let mut c=db(&s)?;let tx=c.transaction()?;device_auth(&tx,&id,&h)?;expire(&tx)?;
+    roles::require_workstation(&tx,&id)?;
     let raw:Option<String>=tx.query_row("SELECT plan FROM patch_assignments WHERE id=?1 AND device_id=?2 AND status='awaiting_user'",params![job,id],|r|r.get(0)).optional()?;
     let plan=decode_plan(&raw.ok_or_else(||conflict("assignment no longer pending"))?)?;
     if patch::is_bundle_plan(&plan){return Err(conflict("Direct macOS applications are advisory-only"))}
@@ -323,6 +326,7 @@ pub(super) async fn propose(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<
     let mut c=db(&s)?;let tx=c.transaction()?;device_auth(&tx,&id,&h)?;expire(&tx)?;
     let row:Option<(String,String,Option<String>)>=tx.query_row("SELECT plan,status,nonce FROM patch_assignments WHERE id=?1 AND device_id=?2",params![job,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     let(raw,state,nonce)=row.ok_or_else(missing)?;
+    roles::require_workstation(&tx,&id)?;
     // Legacy duplicate proposal after a committed response.
     if state=="awaiting_user"&&nonce.as_deref()==Some(input.nonce.as_str())&&decode_plan(&raw)?==input.plan{return Ok(Json(json!({"status":"awaiting_user"})))}
     if state!="running"||nonce.as_deref()!=Some(input.nonce.as_str()){return Err(conflict("assignment lease mismatch"))}

@@ -33,13 +33,13 @@ pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):P
         return Ok(Json(json!({"assessment":assessment,"feed_sync":assessment_sync(&s,&assessment)})))
     }
     if matches!(section.as_str(),"inventory"|"updates"){
-        let raw={let c=db(&s)?;inventory_raw(&c,&id)?};
+        let (raw,workstation)={let c=db(&s)?;(inventory_raw(&c,&id)?,roles::workstation(&c,&id)?)};
         let value=tokio::task::spawn_blocking(move||{
             let mut inv=raw.and_then(|r|serde_json::from_str::<Inventory>(&r).ok());
-            let eligible=if section=="updates"{inv.as_ref().map(|i|isec_update_center::patch::available_plan(i).updates).unwrap_or_default()}else{vec![]};
-            let major=if section=="updates"{inv.as_ref().map(isec_update_center::inventory::apple::major_candidates).unwrap_or_default()}else{vec![]};
-            let mau=if section=="updates"{inv.as_ref().map(isec_update_center::inventory::mau::native_candidates).unwrap_or_default()}else{vec![]};
-            let store=if section=="updates"{inv.as_ref().map(isec_update_center::inventory::macos_apps::manual_candidates).unwrap_or_default()}else{vec![]};
+            let eligible=if section=="updates"&&workstation{inv.as_ref().map(|i|isec_update_center::patch::available_plan(i).updates).unwrap_or_default()}else{vec![]};
+            let major=if section=="updates"&&workstation{inv.as_ref().map(isec_update_center::inventory::apple::major_candidates).unwrap_or_default()}else{vec![]};
+            let mau=if section=="updates"&&workstation{inv.as_ref().map(isec_update_center::inventory::mau::native_candidates).unwrap_or_default()}else{vec![]};
+            let store=if section=="updates"&&workstation{inv.as_ref().map(isec_update_center::inventory::macos_apps::manual_candidates).unwrap_or_default()}else{vec![]};
             let macos_catalog:Vec<Value>=if section=="updates"{inv.as_ref().map(|i|{
                 let offered:BTreeSet<_>=eligible.iter().chain(store.iter()).chain(mau.iter()).map(|p|p.name.as_str()).collect();
                 i.mac_apps.iter().filter(|a|!a.store_key().is_some_and(|k|offered.contains(k.as_str()))
