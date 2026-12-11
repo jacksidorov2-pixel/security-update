@@ -21,13 +21,12 @@ pub(super) fn classify(platform:&str,os:&str,packages:impl Iterator<Item=String>
     let role=match (server,workstation){(true,false)=>"server",(false,true)=>"workstation",_=>"unknown"};
     json!({"role":role,"evidence":evidence,"confidence":if role=="unknown"{"undetermined"}else{"profile"},"gui":null,"active_session":null})
 }
-fn automatic(platform:&str,raw:Option<String>,meta:Option<String>)->Value{
-    let inv=raw.and_then(|v|serde_json::from_str::<Inventory>(&v).ok());
+fn automatic(platform:&str,inv:Option<&Inventory>,meta:Option<String>)->Value{
     if let Some(i)=inv{
         let complete=!i.sources.iter().any(|s|s.source=="inventory_limit");
         // Positive observations can conflict with one another; no negative
         // inference from a missing package or a failed scan.
-        let packages=i.packages.into_iter().filter(|p|matches!(p.source.as_str(),"apt"|"rpm")).map(|p|p.name);
+        let packages=i.packages.iter().filter(|p|matches!(p.source.as_str(),"apt"|"rpm")).map(|p|p.name.clone());
         let mut a=classify(platform,&i.os_version,packages);
         if !complete&&platform=="linux"{a["role"]=json!("unknown");a["confidence"]=json!("undetermined");}
         return a
@@ -38,13 +37,13 @@ pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
     c.execute_batch("CREATE TABLE IF NOT EXISTS device_roles(device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE, automatic_json TEXT NOT NULL, override_role TEXT CHECK(override_role IN ('server','workstation','unknown')), environment TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 0);")?;
     let mut q=c.prepare("SELECT id,platform,inventory_json,(SELECT metadata_json FROM enrollments WHERE device_id=devices.id) FROM devices WHERE NOT EXISTS(SELECT 1 FROM device_roles WHERE device_id=devices.id)")?;
     let mut rows=q.query([])?;
-    while let Some(row)=rows.next()?{let id:String=row.get(0)?;let platform:String=row.get(1)?;let a=automatic(&platform,row.get(2)?,row.get(3)?);
+    while let Some(row)=rows.next()?{let id:String=row.get(0)?;let platform:String=row.get(1)?;let raw:Option<String>=row.get(2)?;let inv=raw.and_then(|v|serde_json::from_str::<Inventory>(&v).ok());let a=automatic(&platform,inv.as_ref(),row.get(3)?);
         c.execute("INSERT OR IGNORE INTO device_roles(device_id,automatic_json) VALUES(?1,?2)",params![id,a.to_string()])?;
     }
     Ok(())
 }
-pub(super) fn observe(c:&Connection,id:&str,platform:&str,raw:Option<String>,meta:Option<String>)->Result<(),ApiError>{
-    let a=automatic(platform,raw,meta);let raw=a.to_string();
+pub(super) fn observe(c:&Connection,id:&str,platform:&str,inv:Option<&Inventory>,meta:Option<String>)->Result<(),ApiError>{
+    let a=automatic(platform,inv,meta);let raw=a.to_string();
     c.execute("INSERT INTO device_roles(device_id,automatic_json) VALUES(?1,?2) ON CONFLICT(device_id) DO UPDATE SET automatic_json=excluded.automatic_json,revision=device_roles.revision+1 WHERE automatic_json<>excluded.automatic_json",params![id,raw])?;
     Ok(())
 }
