@@ -74,11 +74,12 @@ pub(super) fn catalog(s:&App,c:&Connection,id:&str)->Result<Value,ApiError>{
     let managed=managed(c,id)?;
     let worker=managed.as_ref().map(|(h,t)|json!({"version":h.version,"arch":h.arch,"public_key":h.public_key,"supervisor":h.supervisor,"last_seen":t,"online":now().saturating_sub(*t)<=180}));
     let bootstrap_ready=published_key(s).is_ok();
+    let preflight=super::removal_api::summary(c,id)?;
     let (platform,arch):(String,Option<String>)=c.query_row("SELECT platform,json_extract(inventory_json,'$.arch') FROM devices WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
     let manifests=trusted_currents(s);
-    let Some(m)=target_for(&manifests,&platform,managed.as_ref().map(|(h,_)|h.arch.as_str()).or(arch.as_deref()))else{return Ok(json!({"status":"not_published","managed_updater":worker,"bootstrap_ready":bootstrap_ready}))};
+    let Some(m)=target_for(&manifests,&platform,managed.as_ref().map(|(h,_)|h.arch.as_str()).or(arch.as_deref()))else{return Ok(json!({"status":"not_published","managed_updater":worker,"bootstrap_ready":bootstrap_ready,"removal_preflight":preflight}))};
     let reason=approval_block(c,id,m)?;
-    Ok(json!({"status":"published","manifest":m,"eligible":reason.is_none(),"reason":reason,"managed_updater":worker,"bootstrap_ready":bootstrap_ready}))
+    Ok(json!({"status":"published","manifest":m,"eligible":reason.is_none(),"reason":reason,"managed_updater":worker,"bootstrap_ready":bootstrap_ready,"removal_preflight":preflight}))
 }
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct Approve{sha256:String}
 /// Shared gate for both individual and fleet assignments, inside a transaction.
@@ -163,7 +164,8 @@ pub(super) async fn fleet(State(s):State<App>,h:HeaderMap)->Api{
         let platform:String=r.get(2)?;let arch:Option<String>=r.get(9)?;
         let target=target_for(&manifests,&platform,managed.as_ref().map(|(h,_)|h.arch.as_str()).or(arch.as_deref()));
         let block=match target{Some(m)=>approval_block(&c,&id,m)?,None=>Some("not_published")};
-        devices.push(json!({"id":id,"label":r.get::<_,String>(1)?,"platform":r.get::<_,String>(2)?,"revoked":revoked,"approval":r.get::<_,String>(4)?,"inventory_at":r.get::<_,Option<i64>>(5)?,"agent_version":r.get::<_,Option<String>>(6)?,"os_version":r.get::<_,Option<String>>(7)?,"reboot_required":r.get::<_,Option<i64>>(8)?.map(|v|v!=0),"managed_updater":worker,"latest_release":last_release,"last_error":last_error,"eligible":block.is_none(),"reason":block,"target_manifest":target}));
+        let preflight=super::removal_api::summary(&c,&id)?;
+        devices.push(json!({"removal_preflight":preflight,"id":id,"label":r.get::<_,String>(1)?,"platform":r.get::<_,String>(2)?,"revoked":revoked,"approval":r.get::<_,String>(4)?,"inventory_at":r.get::<_,Option<i64>>(5)?,"agent_version":r.get::<_,Option<String>>(6)?,"os_version":r.get::<_,Option<String>>(7)?,"reboot_required":r.get::<_,Option<i64>>(8)?.map(|v|v!=0),"managed_updater":worker,"latest_release":last_release,"last_error":last_error,"eligible":block.is_none(),"reason":block,"target_manifest":target}));
     }
     Ok(Json(json!({"manifest":m,"manifests":manifests,"bootstrap_ready":published_key(&s).is_ok(),"devices":devices})))
 }
