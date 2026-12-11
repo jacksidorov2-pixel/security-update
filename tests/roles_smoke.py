@@ -94,6 +94,30 @@ with tempfile.TemporaryDirectory() as work:
         rows=call(ap+'/devices')['devices'];assert len(rows)==3
         assert {d['classification']['role'] for d in rows}=={'server','unknown'}
         assert any(e['action']=='device.role.change' for e in call(ap+'/audit')['events'])
+        # macOS observations use the same protocol; no role is inferred
+        # from a console session or network addresses, and overrides survive.
+        mac=call(ap+'/devices',body={'label':'MAC','platform':'macos'})
+        mr=ap+'/devices/'+mac['device_id'];ma='/api/v1/agent/'+mac['device_id']
+        mi=dict(protocol=1,agent_version='0.8.27',platform='macos',hostname='MAC',os_version='27.2',arch='aarch64',packages=[],available=[],sources=[],reboot_required=False)
+        call(ma+'/inventory',mac['token'],mi)
+        assert role(mr)['role']=='workstation'
+        mi['sources']=[dict(source='device_observations_v1',state='ok',detail=json.dumps(dict(ips=['10.0.0.3','2001:db8::3'],gui=True,active_session=True)))]
+        call(ma+'/inventory',mac['token'],mi)
+        obs=role(mr)['automatic']
+        assert obs['ips']==['10.0.0.3','2001:db8::3'] and obs['gui'] is True and obs['active_session'] is True
+        assert set_role(mr,'server','test')['role']=='server'
+        call(ma+'/inventory',mac['token'],mi)
+        assert role(mr)['role']=='server' and role(mr)['environment']=='test'
+        mi['sources'][0]['detail']=json.dumps(dict(profile='fedora-server',ips=['10.0.0.3']))
+        call(ma+'/inventory',mac['token'],mi)
+        assert role(mr)['automatic'].get('ips') is None and role(mr)['role']=='server'
+        mi['sources'][0]['detail']=json.dumps(dict(ips=['10.0.0.3'],gui=False,active_session=False))
+        call(ma+'/inventory',mac['token'],mi)
+        assert role(mr)['automatic'].get('active_session') is None
+        mi['sources'][0]['detail']=json.dumps(dict(ips=['10.0.0.3']))
+        call(ma+'/inventory',mac['token'],mi)
+        assert role(mr)['automatic']['ips']==['10.0.0.3'] and role(mr)['automatic'].get('gui') is None
+        assert set_role(mr,None)['role']=='workstation'
         print('PASS: role isolation, legacy agents, mixed fleet, role overrides, reclassification, cancelled unclaimed jobs, policy guard and restart')
     finally:
         p.terminate();p.wait(timeout=15)
