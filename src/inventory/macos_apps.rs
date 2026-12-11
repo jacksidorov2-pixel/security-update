@@ -258,9 +258,9 @@ fn json_file(p:&Path)->Option<Value>{
 fn bundle_stamp_for_roots(roots:&[(Scope,PathBuf)])->Option<u64>{
     use std::{hash::{Hash,Hasher},os::unix::fs::MetadataExt};
     let (paths,complete)=discover(roots);
-    if !complete{return None}
+    if !complete&&paths.is_empty(){return None}
     let mut h=std::collections::hash_map::DefaultHasher::new();
-    paths.len().hash(&mut h);
+    complete.hash(&mut h);paths.len().hash(&mut h);
     for p in paths{
         (p.scope as u8,&p.relative,&p.path).hash(&mut h);
         let plist=p.path.join("Contents/Info.plist");
@@ -271,7 +271,7 @@ fn bundle_stamp_for_roots(roots:&[(Scope,PathBuf)])->Option<u64>{
                 (m.dev(),m.ino(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec()).hash(&mut h);
             }
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>0u8.hash(&mut h),
-            _=>return None,
+            _=>2u8.hash(&mut h), // inaccessible or unsupported entry does not disable all other apps
         }
     }
     Some(h.finish())
