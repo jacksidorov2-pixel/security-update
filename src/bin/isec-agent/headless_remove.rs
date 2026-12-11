@@ -52,7 +52,7 @@ fn cmd(p:&str,args:&[&str])->Result<String,Error>{
 }
 fn system(args:&[&str])->Result<String,Error>{cmd("/usr/bin/systemctl",args)}
 fn show(unit:&str,properties:&[&str])->Result<String,Error>{
-    let mut args=vec!["show",unit];for property in properties{args.push("-p");args.push(property);}
+    let mut args=vec!["show","--all",unit];for property in properties{args.push("-p");args.push(property);}
     let out=Command::new("/usr/bin/timeout").args(["-k","5s","30s","/usr/bin/systemctl"]).args(args)
         .env_clear().env("PATH","/usr/sbin:/usr/bin:/sbin:/bin").env("LC_ALL","C").output()?;
     let text=String::from_utf8(out.stdout)?;
@@ -145,6 +145,7 @@ pub(super) async fn run()->Result<(),Error>{
     lock.try_lock()?;
     let mut state:RemovalState=if protected_optional(STATE)?{
         if exe!=Path::new(HELPER){return Err("Removal already started; run sudo /etc/isec-update/headless-removal-helper remove-headless".into())}
+        if fs::symlink_metadata(STATE)?.mode()&0o077!=0{return Err("Recovery state must be private".into())}
         serde_json::from_slice(&release::read_bounded(Path::new(STATE),4096)?)?
     }else{
         if exe==Path::new(HELPER)||protected_optional(HELPER)?{return Err("Unexpected recovery helper; manual review required".into())}
