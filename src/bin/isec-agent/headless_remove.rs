@@ -51,6 +51,21 @@ fn cmd(p:&str,args:&[&str])->Result<String,Error>{
     Ok(String::from_utf8(out.stdout)?)
 }
 fn system(args:&[&str])->Result<String,Error>{cmd("/usr/bin/systemctl",args)}
+fn show(unit:&str,properties:&[&str])->Result<String,Error>{
+    let mut args=vec!["show",unit];for property in properties{args.push("-p");args.push(property);}
+    let out=Command::new("/usr/bin/timeout").args(["-k","5s","30s","/usr/bin/systemctl"]).args(args)
+        .env_clear().env("PATH","/usr/sbin:/usr/bin:/sbin:/bin").env("LC_ALL","C").output()?;
+    let text=String::from_utf8(out.stdout)?;
+    if !out.status.success()&&!text.lines().any(|l|l=="LoadState=not-found"){return Err("systemctl show failed".into())}
+    Ok(text)
+}
+fn trusted_config()->Result<AgentConfig,Error>{
+    release::trusted_path(Path::new(CFG),true)?;
+    let config=read_config(Path::new(CFG))?;
+    if config.allow_local_http{return Err("Removal requires HTTPS".into())}
+    if let Some(ca)=&config.ca_certificate{release::trusted_path(Path::new(ca),true)?;}
+    Ok(config)
+}
 fn unit_path(name:&str)->String{format!("/etc/systemd/system/{name}")}
 fn verify_units(initial:bool)->Result<(),Error>{
     release::trusted_path(Path::new("/etc/systemd/system"),false)?;
@@ -61,7 +76,7 @@ fn verify_units(initial:bool)->Result<(),Error>{
         if present&&String::from_utf8(release::read_bounded(Path::new(&path),65536)?)?.trim_end()!=template.trim_end(){
             return Err(format!("Customized unit {unit}; manual removal required").into())
         }
-        let props=system(&["show",unit,"-p","FragmentPath","-p","DropInPaths","-p","LoadState"])?;
+        let props=show(unit,&["FragmentPath","DropInPaths","LoadState"])?;
         let fragment=props.lines().find_map(|l|l.strip_prefix("FragmentPath=")).ok_or("Missing FragmentPath")?;
         let dropins=props.lines().find_map(|l|l.strip_prefix("DropInPaths=")).ok_or("Missing DropInPaths")?;
         if !dropins.is_empty()||(!fragment.is_empty()&&fragment!=path){return Err(format!("Unexpected systemd fragment/drop-ins for {unit}").into())}
@@ -84,15 +99,15 @@ fn verify_account()->Result<(),Error>{
     Ok(())
 }
 fn stop_and_remove()->Result<(),Error>{
-    verify_units(false)?;verify_account()?;
+    system(&["daemon-reload"])?;verify_units(false)?;verify_account()?;
     // Only installed fixed units are touched. The timer is stopped before the
     // updater, then the inventory service. The installer lock prevents swaps.
     for (unit,_) in UNITS{
         if exists(&unit_path(unit))?{
             system(&["stop",unit])?;
-            system(&["disable",unit])?;
-            let props=system(&["show",unit,"-p","ActiveState","-p","MainPID","-p","ControlPID"])?;
-            if !props.lines().any(|l|l=="ActiveState=inactive")||!props.lines().any(|l|l=="MainPID=0")||!props.lines().any(|l|l=="ControlPID=0"){return Err(format!("{unit} did not stop").into())}
+            if unit!="isec-agent-updater.service"{system(&["disable",unit])?;}
+            let props=show(unit,&["ActiveState","MainPID","ControlPID"])?;
+            if !props.lines().any(|l|l=="ActiveState=inactive")||(unit.ends_with(".service")&&(!props.lines().any(|l|l=="MainPID=0")||!props.lines().any(|l|l=="ControlPID=0"))){return Err(format!("{unit} did not stop").into())}
         }
     }
     // No recursive removal or privileged traversal of a user directory.
@@ -102,7 +117,7 @@ fn stop_and_remove()->Result<(),Error>{
     for (unit,_) in UNITS{delete(&unit_path(unit))?;}
     system(&["daemon-reload"])?;
     for (unit,_) in UNITS{
-        let props=system(&["show",unit,"-p","LoadState","-p","ActiveState"])?;
+        let props=show(unit,&["LoadState","ActiveState"])?;
         if !props.lines().any(|l|l=="LoadState=not-found")||!props.lines().any(|l|l=="ActiveState=inactive"){return Err(format!("{unit} still loaded").into())}
     }
     for p in BINARIES{delete(p)?;}
@@ -136,8 +151,7 @@ pub(super) async fn run()->Result<(),Error>{
         verify_units(true)?;verify_account()?;
         for p in BINARIES{protected_optional(p)?;}
         release::trusted_path(Path::new(CFG),true)?;release::pinned_key()?;
-        let config=read_config(Path::new(CFG))?;
-        if config.allow_local_http||config.ca_certificate.is_some(){return Err("This pilot supports the standard public HTTPS installation only".into())}
+        let config=trusted_config()?;
         let a=Agent::new(config)?;
         let pending:Value=a.call::<Value,Value>(Method::GET,"/headless-removal/pending",None).await?;
         if pending["kind"]!="remove_headless_local_v1"{return Err("No valid removal permit; create it in the console first".into())}
@@ -157,8 +171,8 @@ pub(super) async fn run()->Result<(),Error>{
     if exe==Path::new(HELPER){confirm(&state.device_id)?;}
     if !state.confirmed{
         release::trusted_path(Path::new(CFG),true)?;
-        let config=read_config(Path::new(CFG))?;
-        if config.device_id!=state.device_id||config.allow_local_http||config.ca_certificate.is_some(){return Err("Unexpected recovery configuration".into())}
+        let config=trusted_config()?;
+        if config.device_id!=state.device_id{return Err("Unexpected recovery configuration".into())}
         let a=Agent::new(config)?;
         if !state.claimed{
             let response:Value=a.call(Method::POST,&format!("/headless-removal/{}/claim",state.job),Some(&json!({"receipt":state.receipt}))).await?;
