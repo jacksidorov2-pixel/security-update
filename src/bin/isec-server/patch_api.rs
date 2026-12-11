@@ -22,7 +22,7 @@ pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
     Ok(())
 }
 pub(super) fn expire(c:&Connection)->Result<(),ApiError>{
-    c.execute("UPDATE patch_assignments SET status='manual_review',message='App Store verification window expired; approved version not confirmed',updated_at=?1,lease_until=NULL WHERE status='awaiting_store' AND lease_until<?1",[now()])?;
+    c.execute("UPDATE patch_assignments SET status='manual_review',message='Manual application verification window expired; approved version not confirmed',updated_at=?1,lease_until=NULL WHERE status='awaiting_store' AND lease_until<?1",[now()])?;
     c.execute("UPDATE patch_assignments SET status='manual_review',message='Lease expired: verify device before retry',updated_at=?1 WHERE status='running' AND lease_until<?1",[now()])?;
     Ok(())
 }
@@ -60,11 +60,12 @@ pub(super) fn reconcile_store(c:&Connection,id:&str,i:&Inventory)->Result<(),Api
     for (job,raw,nonce,baseline) in rows{
         let (Some(nonce),Some(baseline))=(nonce,baseline)else{continue};
         let Ok(plan)=decode_plan(&raw)else{continue};
-        if !patch::is_store_plan(&plan)||rev<=baseline{continue}
+        if !patch::is_handoff_plan(&plan)||rev<=baseline{continue}
         let u=&plan.updates[0];
-        let Some(v)=isec_update_center::inventory::macos_apps::manual_installed(i,&u.name)else{continue};
+        let v=if patch::is_bundle_plan(&plan){isec_update_center::inventory::macos_apps::bundle_handoff_installed(i,&u.name)}else{isec_update_center::inventory::macos_apps::manual_installed(i,&u.name)};
+        let Some(v)=v else{continue};
         if v==u.installed{continue}
-        let (status,message)=if v==u.target{
+        let (status,message)=if patch::is_bundle_plan(&plan){if v==u.target{("succeeded","Approved manual bundle version observed in later inventory; no agent installation")}else{("manual_review","Bundle version differs from approved manual target")}}else if v==u.target{
             ("succeeded","Approved App Store bundle version observed after manual handoff; installation was not executed by the agent")
         }else{
             ("manual_review","App Store bundle version changed but differs from the approved exact version")
@@ -140,7 +141,7 @@ pub(super) fn approve_in(tx:&Connection,id:&str,plan:Option<Plan>,expected_revis
     verify_plan(&plan,&inv)?;
     if patch::has_major_update(&plan)&&(merge||actor!="admin"){return Err(conflict("macOS major upgrades require separate individual approval"))}
     if patch::is_mau_plan(&plan)&&(merge||actor!="admin"){return Err(conflict("Office requires separate single-device approval"))}
-    if patch::is_store_plan(&plan)&&(merge||actor!="admin"){return Err(conflict("App Store requires separate single-device approval"))}
+    if patch::is_handoff_plan(&plan)&&(merge||actor!="admin"){return Err(conflict("App Store requires separate single-device approval"))}
     if super::release_api::active(&tx,id)?{return Err(conflict("agent upgrade is active; finish or close it first"))}
     if inv.platform==Platform::Macos&&tx.query_row("SELECT count(*) FROM patch_assignments WHERE device_id=?1 AND status='reboot_required'",[id],|r|r.get::<_,i64>(0))?!=0{return Err(conflict("Apple update awaits restart/verification; finish or close the record first"))}
     let blocked:i64=tx.query_row("SELECT count(*) FROM patch_assignments WHERE device_id=?1 AND (status IN ('running','awaiting_operator','awaiting_store') OR (status='manual_review' AND (message LIKE 'Lease expired%' OR message LIKE 'MAU review required:%')))",[id],|r|r.get(0))?;
@@ -150,7 +151,7 @@ pub(super) fn approve_in(tx:&Connection,id:&str,plan:Option<Plan>,expected_revis
     if let Some((job,raw))=pending{
         if !merge{return Err(conflict("another update assignment is active or unresolved"))}
         if super::policy::is_policy_job(tx,&job)?{return Err(conflict("policy assignment pending; close it before changing scope manually"))}
-        let old=decode_plan(&raw)?;if patch::is_major_plan(&old)||patch::is_mau_plan(&old)||patch::is_store_plan(&old){return Err(conflict("separate macOS assignment cannot be merged with other updates"))}let mut combined:BTreeMap<_,_>=old.updates.iter().cloned().map(|u|((u.source,u.name.clone()),u)).collect();
+        let old=decode_plan(&raw)?;if patch::is_major_plan(&old)||patch::is_mau_plan(&old)||patch::is_handoff_plan(&old){return Err(conflict("separate macOS assignment cannot be merged with other updates"))}let mut combined:BTreeMap<_,_>=old.updates.iter().cloned().map(|u|((u.source,u.name.clone()),u)).collect();
         let count=combined.len();for mut u in plan.updates{
             let key=(u.source,u.name.clone());
             if let Some(v)=combined.get(&key){
@@ -178,6 +179,7 @@ pub(super) fn approve_in(tx:&Connection,id:&str,plan:Option<Plan>,expected_revis
 }
 pub(super) async fn approve_plan(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(plan):Json<Plan>)->Api{
     admin(&s,&h)?;
+    if plan.updates.iter().any(|u|u.source==patch::PatchSource::MacosBundleManual){return Err(bad("use separate manual bundle approval"))}
     if plan.updates.iter().any(|u|u.source==patch::PatchSource::AppStoreManual){return Err(bad("use separate App Store approval"))}
     if plan.updates.iter().any(|u|u.source==patch::PatchSource::MicrosoftOffice){return Err(bad("use separate Microsoft Office approval"))}
     if patch::has_major_update(&plan){return Err(bad("use separate macOS major upgrade approval"))}
@@ -191,6 +193,11 @@ pub(super) async fn approve_mau(State(s):State<App>,h:HeaderMap,Path(id):Path<St
 pub(super) async fn approve_store(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(plan):Json<Plan>)->Api{
     admin(&s,&h)?;
     if !patch::is_store_plan(&plan)||!patch::valid_plan(&plan){return Err(bad("one supported App Store application required"))}
+    Ok(Json(approve_target(&s,&id,Some(plan),None,false)?))
+}
+pub(super) async fn approve_bundle(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(plan):Json<Plan>)->Api{
+    admin(&s,&h)?;
+    if !patch::is_bundle_plan(&plan)||!patch::valid_plan(&plan){return Err(bad("one exact manual macOS bundle target required"))}
     Ok(Json(approve_target(&s,&id,Some(plan),None,false)?))
 }
 pub(super) async fn approve_major(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(plan):Json<Plan>)->Api{
@@ -237,7 +244,7 @@ pub(super) async fn claim(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(S
     let plan=decode_plan(&raw.ok_or_else(||conflict("assignment no longer pending"))?)?;
     if plan!=input.plan{return Err(conflict("approved plan changed"))}
     if patch::is_major_plan(&plan){let (inv,_)=latest(&tx,&id)?;verify_plan(&plan,&inv)?;}
-    let store_revision=if patch::is_store_plan(&plan)||patch::is_mau_plan(&plan){
+    let store_revision=if patch::is_handoff_plan(&plan)||patch::is_mau_plan(&plan){
         let (inv,rev)=latest(&tx,&id)?;verify_plan(&plan,&inv)?;Some(rev)
     }else{None};
     let nonce=random_token();let t=now();
@@ -254,12 +261,12 @@ pub(super) async fn store_opened(State(s):State<App>,h:HeaderMap,Path((id,job)):
     let row:Option<(String,String,Option<String>,Option<i64>,Option<String>)>=tx.query_row("SELECT plan,status,nonce,store_revision,delivery_state FROM patch_assignments WHERE device_id=?1 AND id=?2",params![id,job],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
     let (raw,state,nonce,baseline,delivery)=row.ok_or_else(missing)?;
     let plan=decode_plan(&raw)?;
-    if !patch::is_store_plan(&plan)||nonce.as_deref()!=Some(input.nonce.as_str()){return Err(conflict("App Store lease mismatch"))}
+    if !patch::is_handoff_plan(&plan)||nonce.as_deref()!=Some(input.nonce.as_str()){return Err(conflict("App Store lease mismatch"))}
     if delivery.as_deref()==Some("store_opened"){tx.commit()?;return Ok(Json(json!({"status":state,"duplicate":true})))}
     if state!="running"{return Err(conflict("App Store handoff is not running"))}
     let (inv,rev)=latest(&tx,&id)?;
     if !baseline.is_some_and(|b|rev>b)||!patch::matches_inventory(&plan,&inv){return Err(conflict("fresh post-consent App Store inventory required"))}
-    let message="App Store opened with local consent; waiting for independently observed exact bundle version";
+    let message=if patch::is_bundle_plan(&plan){"Manual vendor update accepted with local consent; waiting for independently observed exact bundle version"}else{"App Store opened with local consent; waiting for independently observed exact bundle version"};
     let report=Report{nonce:input.nonce,exit_code:None,message:message.into(),reboot_required:None,inventory_verified:true,packages:patch::results(&plan,Some(&inv))};
     let t=now();
     tx.execute("UPDATE patch_assignments SET status='awaiting_store',updated_at=?3,lease_until=?4,store_revision=?5,delivery_state='store_opened',delivery_at=?3,report=?6,message=?7 WHERE id=?1 AND device_id=?2 AND status='running'",params![job,id,t,t+RUNNING_LEASE,rev,serde_json::to_string(&report).map_err(|_|bad("invalid App Store report"))?,message])?;
