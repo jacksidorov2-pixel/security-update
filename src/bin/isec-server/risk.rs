@@ -413,8 +413,8 @@ pub(super) fn lookup(path:&FsPath,ids:&BTreeSet<String>)->BTreeMap<String,Info>{
 // as evidence of absent scores.
 const DISPLAY_TTL:Duration=Duration::from_secs(60);
 const DISPLAY_MAX:usize=100_000;
-type DisplayStamp=(std::time::SystemTime,u64,Option<(std::time::SystemTime,u64)>);
-fn display_stamp(path:&FsPath)->Option<DisplayStamp>{
+pub(super) type DisplayStamp=(std::time::SystemTime,u64,Option<(std::time::SystemTime,u64)>);
+pub(super) fn display_stamp(path:&FsPath)->Option<DisplayStamp>{
     let m=std::fs::metadata(path).ok()?;
     let mut wal=path.as_os_str().to_os_string();wal.push("-wal");
     let w=std::fs::metadata(PathBuf::from(wal)).ok().and_then(|m|Some((m.modified().ok()?,m.len())));
