@@ -537,28 +537,39 @@ async fn verify_store_signatures(i:&mut Inventory,rows:Vec<(usize,PathBuf,String
     }
     tasks.abort_all();
 }
-pub(super) async fn collect(i:&mut Inventory,brew:&[BrewPath],store_enabled:bool){
-    use super::{add,status};
+// Read the actual installed bundle versions independently of any package
+// manager or remote catalogue. Association is done after the other local
+// sources return; the observations themselves never depend on their success.
+pub(super) struct AppScan{rows:Vec<(PathBuf,Application)>,complete:bool,total:usize}
+pub(super) async fn scan()->AppScan{
     let (paths,discovery_complete)=discover(&roots());let mut complete=discovery_complete;let total=paths.len();
-    let mut iter=paths.into_iter();let mut tasks=JoinSet::new();let mut signatures=Vec::new();
+    let mut iter=paths.into_iter();let mut tasks=JoinSet::new();let mut rows=Vec::new();
     for p in iter.by_ref().take(8){tasks.spawn(inspect(p));}
     let deadline=Instant::now()+Duration::from_secs(55);
     while !tasks.is_empty(){
         match timeout_at(deadline,tasks.join_next()).await{
-            Ok(Some(Ok(Some((path,mut app)))))=>{
-                associate(&path,&mut app,brew);
-                if valid_app(&app,&i.os_version){
-                    if manual_identity(&app){if let Some(bundle)=app.bundle_id.clone(){signatures.push((i.mac_apps.len(),path,bundle,legacy_identity(&app)));}}
-                    if let Some(v)=app.observed_version(){add(i,"app_bundle",&app.name,v)}else{complete=false}
-                    i.mac_apps.push(app);
-                }else{complete=false}
-            },
+            Ok(Some(Ok(Some(row))))=>rows.push(row),
             Ok(Some(_))=>complete=false,
             _=>{complete=false;break}
         }
         if let Some(p)=iter.next(){tasks.spawn(inspect(p));}
     }
     tasks.abort_all();
+    if rows.len()!=total{complete=false}
+    AppScan{rows,complete,total}
+}
+pub(super) async fn finish(i:&mut Inventory,brew:&[BrewPath],store_enabled:bool,scan:AppScan){
+    use super::{add,status};
+    let AppScan{rows,complete:discovery_complete,total}=scan;
+    let mut complete=discovery_complete;let mut signatures=Vec::new();
+    for (path,mut app) in rows{
+        associate(&path,&mut app,brew);
+        if valid_app(&app,&i.os_version){
+            if manual_identity(&app){if let Some(bundle)=app.bundle_id.clone(){signatures.push((i.mac_apps.len(),path,bundle,legacy_identity(&app)));}}
+            if let Some(v)=app.observed_version(){add(i,"app_bundle",&app.name,v)}else{complete=false}
+            i.mac_apps.push(app);
+        }else{complete=false}
+    }
     if i.mac_apps.len()!=total{complete=false}
     verify_store_signatures(i,signatures).await;
     i.mac_apps.sort_by(|a,b|(&a.scope,&a.relative_path).cmp(&(&b.scope,&b.relative_path)));
