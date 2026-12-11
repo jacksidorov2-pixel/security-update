@@ -45,5 +45,14 @@ function filteredAgents(){return [a,b,c,m]}
  openRemovalPreflight([b]);requests[1].resolve({created:1,results:[{device_id:'a',status:'queued'}]});await late;
  assert.equal(removalSelection.size,0);
  assert.equal(controls['removal-preflight-list'].children[0].children[0].children[1].textContent,'old Linux');
+ const view=E('div'),target={...a,removal_preflight:{supported:true,execution_enabled:false,latest:{id:'p',status:'checked',result:{layout:'headless'}}},headless_removal:{eligible:true,latest:null}};
+ drawHeadlessRemoval(view,target,false);
+ const btt=view.children.find(x=>x.tag==='button');assert.ok(btt);
+ const allow=btt.click();assert.equal(requests[2].path,'/devices/a/headless-removal');
+ assert.equal(JSON.stringify(requests[2].body),JSON.stringify({preflight_id:'p',confirmation:'REMOVE_HEADLESS'}));
+ requests[2].resolve({id:'j',status:'awaiting_local'});await allow;
+ const view2=E('div');drawHeadlessRemoval(view2,{...target,headless_removal:{eligible:false,latest:{id:'j',status:'awaiting_local'}}},false);
+ assert.ok(view2.children.some(x=>x.textContent.includes('sudo /usr/local/bin/isec-agent remove-headless')));
+ const cancel=view2.children.find(x=>x.tag==='button').click();assert.equal(requests[3].path,'/devices/a/headless-removal/j/cancel');requests[3].resolve({ok:true});await cancel;
  console.log('PASS: independent bulk/individual preflight, unsupported/active/revoked devices, exact request, explicit confirmation and stale response isolation');
 })()`,ctx).catch(e=>{console.error(e);process.exitCode=1});
