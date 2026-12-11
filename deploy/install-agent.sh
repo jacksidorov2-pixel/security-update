@@ -33,13 +33,26 @@ download_agent() {
     return 1
 }
 main() {
-    local upgrade=0
-    if [[ "${1:-}" == --upgrade ]]; then upgrade=1;shift;fi
-    [[ $# -ge 2 && $# -le 3 ]] || fail 'Использование: install.sh [--upgrade] HTTPS_SERVER REGISTRATION_KEY [USER]'
+    local upgrade=0 headless=0
+    while [[ "${1:-}" == --upgrade || "${1:-}" == --headless ]]; do
+        case "$1" in
+            --upgrade) [[ "$upgrade" == 0 ]] || fail 'Повторный --upgrade.'; upgrade=1 ;;
+            --headless) [[ "$headless" == 0 ]] || fail 'Повторный --headless.'; headless=1 ;;
+        esac
+        shift
+    done
+    [[ $# -ge 2 && $# -le 3 ]] || fail 'Использование: install.sh [--upgrade] [--headless] HTTPS_SERVER REGISTRATION_KEY [USER]'
+    if [[ "$headless" == 1 ]]; then
+        [[ $# == 2 ]] || fail 'В --headless не указывайте USER; используется отдельная системная учётная запись.'
+    fi
     [[ "$(id -u)" == 0 ]] || fail 'Первоначальная установка требует root (sudo).'
     local server="${1%/}" key="$2" employee="${3:-${SUDO_USER:-}}"
     [[ "$key" =~ ^[[:xdigit:]]{64}$ ]] || fail 'Неверный формат ключа регистрации.'
-    [[ -n "$employee" && "$employee" != root ]] || fail 'При запуске от root укажите имя сотрудника третьим аргументом.'
+    if [[ "$headless" == 1 ]]; then
+        employee=isec-agent-headless
+    else
+        [[ -n "$employee" && "$employee" != root && "$employee" != isec-agent-headless ]] || fail 'При запуске от root укажите обычную учётную запись сотрудника.'
+    fi
     local c
     for c in curl python3 openssl systemctl runuser getent install flock mktemp timeout cmp stat sync; do
         command -v "$c" >/dev/null || fail "Требуется $c."
@@ -53,10 +66,7 @@ u=urllib.parse.urlsplit(s)
 if u.scheme!="https" or not u.hostname or u.username or u.password or u.path or u.query or u.fragment or any(c.isspace() for c in s):
     raise SystemExit("Требуется адрес HTTPS API без пути или учётных данных.")
 PY
-    local entry uid gid home arch
-    entry="$(getent passwd "$employee")" || fail 'Учётная запись не найдена.'
-    IFS=: read -r employee _ uid gid _ home _ <<<"$entry"
-    [[ "$uid" =~ ^[0-9]+$ && "$uid" -ge 1000 && "$home" == /* && "$home" != / ]] || fail 'Нужна обычная непривилегированная учётная запись.'
+    local entry uid gid home arch shell nologin
     arch="$(uname -m)"
     [[ "$arch" == x86_64 || "$arch" == aarch64 ]] || fail "Неподдерживаемая архитектура: $arch"
     # Refuse unsafe paths; never elevate via files writable by the employee.
@@ -79,6 +89,56 @@ if os.path.lexists(p):
 PY
     exec 9>/etc/isec-update/install.lock
     flock -n 9 || fail 'Установка уже выполняется.'
+    local marker=/etc/isec-update/headless-mode
+    python3 - "$marker" <<'PY'
+import os,stat,sys
+p=sys.argv[1]
+if os.path.lexists(p):
+    s=os.lstat(p)
+    if s.st_uid!=0 or s.st_mode&0o077 or not stat.S_ISREG(s.st_mode) or s.st_size!=3 or open(p,"rb").read()!=b"v1\n":
+        raise SystemExit("Незащищённый или неизвестный маркер headless.")
+PY
+    if [[ "$headless" == 1 ]]; then
+        for c in useradd id; do command -v "$c" >/dev/null || fail "Требуется $c."; done
+        nologin=/usr/sbin/nologin
+        [[ -x "$nologin" ]] || nologin=/sbin/nologin
+        [[ -x "$nologin" ]] || fail 'Требуется nologin.'
+        # This pilot is for fresh server installs. Never silently create a
+        # second identity or migrate an already enrolled workstation.
+        if [[ ! -e "$marker" ]]; then
+            for old in /usr/local/bin/isec-agent /usr/local/bin/isec-agent.payload /usr/local/bin/isec-agent.previous /usr/local/bin/isec-agent.known-good /usr/local/bin/isec-agent-supervisor /etc/isec-update/agent-updater.json /etc/isec-update/agent-release.pub /etc/systemd/system/isec-agent.service /etc/systemd/system/isec-agent-updater.service /etc/systemd/system/isec-agent-updater.timer /etc/systemd/system/isec-agent-headless.service /var/lib/isec-agent-headless; do
+                [[ ! -e "$old" && ! -L "$old" ]] || fail "Обнаружена существующая установка: $old. Автоматическая миграция запрещена."
+            done
+            if getent passwd "$employee" >/dev/null || getent group "$employee" >/dev/null; then fail 'Зарезервированная учётная запись/группа уже существует.'; fi
+            printf 'v1\n' > "$marker"
+        fi
+        if ! getent passwd "$employee" >/dev/null; then
+            useradd --system --user-group --home-dir /var/lib/isec-agent-headless --shell "$nologin" --no-create-home "$employee"
+        fi
+        entry="$(getent passwd "$employee")"
+        IFS=: read -r employee _ uid gid _ home shell <<<"$entry"
+        [[ "$employee" == isec-agent-headless && "$uid" =~ ^[0-9]+$ && "$uid" -gt 0 && "$uid" -lt 1000 && "$home" == /var/lib/isec-agent-headless && "$shell" == "$nologin" ]] || fail 'Неверные атрибуты служебной учётной записи.'
+        [[ "$(id -gn "$employee")" == "$employee" && "$(id -G "$employee")" == "$gid" ]] || fail 'Служебная учётная запись имеет неожиданные группы.'
+        # Parent is root-owned; never follow an existing symlink as root.
+        python3 - "$home" "$uid" "$gid" <<'PY'
+import os,stat,sys
+home,uid,gid=sys.argv[1:]
+for p in ("/var","/var/lib"):
+    s=os.lstat(p)
+    if s.st_uid!=0 or s.st_mode&0o022 or not stat.S_ISDIR(s.st_mode):
+        raise SystemExit(f"Незащищённый каталог: {p}")
+if os.path.lexists(home):
+    s=os.lstat(home)
+    if s.st_uid!=int(uid) or s.st_gid!=int(gid) or stat.S_IMODE(s.st_mode)!=0o700 or not stat.S_ISDIR(s.st_mode):
+        raise SystemExit("Незащищённый каталог headless.")
+PY
+        if [[ ! -e "$home" ]]; then install -d -o "$employee" -g "$employee" -m 700 "$home"; fi
+    else
+        [[ ! -e "$marker" ]] || fail 'Устройство установлено в headless-режиме; используйте --headless.'
+        entry="$(getent passwd "$employee")" || fail 'Учётная запись не найдена.'
+        IFS=: read -r employee _ uid gid _ home shell <<<"$entry"
+        [[ "$uid" =~ ^[0-9]+$ && "$uid" -ge 1000 && "$home" == /* && "$home" != / ]] || fail 'Нужна обычная непривилегированная учётная запись.'
+    fi
     local tmp cfg_dir cfg user_key=''
     tmp="$(mktemp -d)"
     cfg_dir="$home/.config/isec-update"
@@ -112,7 +172,7 @@ PY
     printf '[1/4] Проверка и установка агента ISEC\n'
     local agent=/usr/local/bin/isec-agent previous=/usr/local/bin/isec-agent.previous pin=/etc/isec-update/agent-release.pub version=''
     # Check trust of any existing binary and pin, including symlinks.
-    python3 - "$agent" "$agent.new" "$previous" /usr/local/bin/isec-agent.payload /usr/local/bin/isec-agent.payload.new /usr/local/bin/isec-agent-supervisor /usr/local/bin/isec-agent.known-good "$pin" /etc/isec-update/agent-updater.json /etc/systemd/system/isec-agent-updater.service /etc/systemd/system/isec-agent-updater.timer <<'PY'
+    python3 - "$agent" "$agent.new" "$previous" /usr/local/bin/isec-agent.payload /usr/local/bin/isec-agent.payload.new /usr/local/bin/isec-agent-supervisor /usr/local/bin/isec-agent.known-good "$pin" /etc/isec-update/agent-updater.json /etc/systemd/system/isec-agent-updater.service /etc/systemd/system/isec-agent-updater.timer /etc/systemd/system/isec-agent-headless.service <<'PY'
 import os,stat,sys
 for p in sys.argv[1:]:
     if not os.path.lexists(p):continue
@@ -127,22 +187,24 @@ PY
         agent=/usr/local/bin/isec-agent.payload
     fi
     if [[ -f "$agent" ]]; then version="$(as_user "$agent" --version 2>/dev/null || true)"; fi
-    if [[ "$upgrade" == 1 ]] || ! python3 - "$version" <<'PY'
+    if [[ "$upgrade" == 1 ]] || ! python3 - "$version" "$headless" <<'PY'
 import re,sys
 v=sys.argv[1]
-raise SystemExit(0 if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",v) and tuple(map(int,v.split(".")))>=(0,4,4) else 1)
+minimum=(0,8,28) if sys.argv[2]=="1" else (0,4,4)
+raise SystemExit(0 if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",v) and tuple(map(int,v.split(".")))>=minimum else 1)
 PY
     then
         printf 'Authorization: Bearer %s\n' "$key" > "$tmp/auth"
         fetch() { curl -q --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 180 --fail --silent --show-error --header @"$tmp/auth" "$1" -o "$2"; }
         fetch "$server/install/manifest/$arch" "$tmp/manifest.json" || fail 'Не удалось получить подписанную сборку; проверьте ключ и публикацию на сервере.'
-        python3 - "$tmp" "$arch" "$pin" "$version" <<'PY'
+        python3 - "$tmp" "$arch" "$pin" "$version" "$headless" <<'PY'
 import json,re,sys,pathlib
 p=pathlib.Path(sys.argv[1]); m=json.loads((p/"manifest.json").read_text())
 required={"version","platform","arch","size","sha256","public_key","signature"}
 if set(m)!=required or m["platform"]!="linux" or m["arch"]!=sys.argv[2]:raise SystemExit("Неверная платформа/архитектура.")
 v=m["version"]
 if not isinstance(v,str) or not re.fullmatch(r"[0-9]{1,10}\.[0-9]{1,10}\.[0-9]{1,10}",v) or tuple(map(int,v.split(".")))<(0,4,4):raise SystemExit("Неподдерживаемая версия агента.")
+if sys.argv[5]=="1" and tuple(map(int,v.split(".")))<(0,8,28):raise SystemExit("Headless требует Linux-агент не ниже 0.8.28.")
 current=sys.argv[4]
 if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",current) and tuple(map(int,v.split(".")))<tuple(map(int,current.split("."))):raise SystemExit("Понижение версии агента запрещено.")
 if type(m["size"]) is not int or not 0<m["size"]<=32*1024*1024:raise SystemExit("Неверный размер бинарника.")
@@ -227,12 +289,19 @@ PY
         install -o root -g root -m 600 "$tmp/root.json" /etc/isec-update/agent-updater.json
     fi
     printf '[3/4] Настройка фоновых служб\n'
-    local user_units="$home/.config/systemd/user"
-    as_user mkdir -p -- "$user_units/default.target.wants"
-    as_user tee "$user_units/isec-agent.service" >/dev/null <<'ISEC_USER_UNIT'
+    if [[ "$headless" == 1 ]]; then
+        cat > "$tmp/headless.service" <<'ISEC_HEADLESS_UNIT'
+@@HEADLESS_UNIT@@
+ISEC_HEADLESS_UNIT
+        install -o root -g root -m 644 "$tmp/headless.service" /etc/systemd/system/isec-agent-headless.service
+    else
+        local user_units="$home/.config/systemd/user"
+        as_user mkdir -p -- "$user_units/default.target.wants"
+        as_user tee "$user_units/isec-agent.service" >/dev/null <<'ISEC_USER_UNIT'
 @@USER_UNIT@@
 ISEC_USER_UNIT
-    as_user ln -sfn ../isec-agent.service "$user_units/default.target.wants/isec-agent.service"
+        as_user ln -sfn ../isec-agent.service "$user_units/default.target.wants/isec-agent.service"
+    fi
     cat > "$tmp/supervisor" <<'ISEC_SUPERVISOR'
 @@SUPERVISOR@@
 ISEC_SUPERVISOR
@@ -248,14 +317,21 @@ ISEC_UPDATER_TIMER
     systemctl daemon-reload
     systemctl enable --now isec-agent-updater.timer
     systemctl start --no-block isec-agent-updater.service || printf 'Системный модуль повторит попытку по таймеру.\n' >&2
-    if [[ -S "/run/user/$uid/bus" ]]; then
-        as_user env XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" systemctl --user daemon-reload
-        as_user env XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" systemctl --user restart isec-agent.service
+    if [[ "$headless" == 1 ]]; then
+        systemctl enable isec-agent-headless.service
+        systemctl restart isec-agent-headless.service
+        systemctl is-active --quiet isec-agent-headless.service || fail 'Headless-служба не запустилась.'
+        printf 'Headless: инвентаризация и сканирование без GUI; установка обновлений пока запрещена.\n'
     else
-        printf 'Пользовательская служба запустится при следующем входе сотрудника.\n'
-    fi
-    if ! command -v zenity >/dev/null || ! command -v pkexec >/dev/null; then
-        printf 'Для графических запросов обновлений ПО на Linux установите zenity и pkexec штатным способом.\n' >&2
+        if [[ -S "/run/user/$uid/bus" ]]; then
+            as_user env XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" systemctl --user daemon-reload
+            as_user env XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" systemctl --user restart isec-agent.service
+        else
+            printf 'Пользовательская служба запустится при следующем входе сотрудника.\n'
+        fi
+        if ! command -v zenity >/dev/null || ! command -v pkexec >/dev/null; then
+            printf 'Для графических запросов обновлений ПО на Linux установите zenity и pkexec штатным способом.\n' >&2
+        fi
     fi
     printf '[4/4] Готово: ISEC Agent %s. Проверьте устройство в портале; если регистрация ожидает одобрения, одобрите её.\n' "$(as_user "$agent" --version)"
     cleanup
