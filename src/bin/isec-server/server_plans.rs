@@ -111,6 +111,7 @@ pub(super) async fn create(State(s):State<App>,h:HeaderMap,Path(id):Path<String>
     if input.inventory_revision!=rev{return Err(conflict("Inventory changed; refresh candidates"))}
     if !exact(&input.plan,&inv){return Err(conflict("Plan does not match the current exact native offers"))}
     if active(&tx,&id)?.is_some(){return Err(conflict("A server review plan already exists; cancel it first"))}
+    if super::headless_removal::active(&tx,&id)?{return Err(conflict("Headless removal pending"))}
     if release_api::active(&tx,&id)?{return Err(conflict("Agent upgrade is active; finish it first"))}
     let blocked:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM patch_assignments WHERE device_id=?1 AND status IN ('running','awaiting_operator','awaiting_store','manual_review')) OR EXISTS(SELECT 1 FROM jobs WHERE device_id=?1 AND kind='request_update' AND status IN ('running','leased','manual_review'))",[&id],|r|r.get(0))?;
     if blocked{return Err(conflict("Unresolved earlier update transaction; review it first"))}
