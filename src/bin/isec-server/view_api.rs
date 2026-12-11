@@ -41,7 +41,7 @@ pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):P
             let mau=if section=="updates"{inv.as_ref().map(isec_update_center::inventory::mau::native_candidates).unwrap_or_default()}else{vec![]};
             let store=if section=="updates"{inv.as_ref().map(isec_update_center::inventory::macos_apps::manual_candidates).unwrap_or_default()}else{vec![]};
             let macos_catalog:Vec<Value>=if section=="updates"{inv.as_ref().map(|i|{
-                let offered:BTreeSet<_>=i.available.iter().map(|p|p.name.as_str()).collect();
+                let offered:BTreeSet<_>=eligible.iter().chain(store.iter()).chain(mau.iter()).map(|p|p.name.as_str()).collect();
                 i.mac_apps.iter().filter(|a|!a.store_key().is_some_and(|k|offered.contains(k.as_str()))
                     &&!a.microsoft_update.as_ref().is_some_and(|o|offered.contains(o.app_id.as_str()))
                     &&!a.homebrew_receipt.as_ref().is_some_and(|r|offered.contains(r.key.as_str())))
