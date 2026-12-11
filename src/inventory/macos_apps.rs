@@ -156,6 +156,41 @@ pub fn manual_candidates(i:&Inventory)->Vec<crate::patch::Update>{
             installed:old.to_owned(),target:a.target.clone(),rpm_pin:None,cask_pin:None})
     }).collect()
 }
+// Generic manual vendor handoff: a stable observed bundle identity, not an
+// executable path or an assertion that the publisher's offer is verified.
+// No application allowlist, URL, command, package download or elevation.
+pub fn bundle_handoff_key(a:&Application)->Option<String>{
+    use sha2::{Sha256,Digest};
+    if a.scope==Scope::System||!relative(&a.relative_path)||!valid_text(&a.name,240)
+        ||!a.observed_version().is_some_and(bundle_handoff_version){return None}
+    let identity=serde_json::to_vec(&(a.scope,&a.relative_path,&a.bundle_id,&a.signature,&a.team_id,&a.signer,&a.origin)).ok()?;
+    let hash=format!("{:x}",Sha256::digest(identity));
+    let name:String=a.name.chars().take_while({
+        let mut bytes=0;move |c|{bytes+=c.len_utf8();bytes<=200}
+    }).collect();
+    Some(format!("{name}#{hash}"))
+}
+pub fn bundle_handoff_version(v:&str)->bool{
+    valid_text(v,200)&&v.trim()==v&&!matches!(v.to_ascii_lowercase().as_str(),"latest"|"unknown"|"current"|"newest")
+}
+pub fn bundle_handoff_valid_key(key:&str)->bool{
+    key.rsplit_once('#').is_some_and(|(n,h)|valid_text(n,200)&&h.len()==64&&h.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')))
+}
+pub fn bundle_handoff_upgrade(key:&str,old:&str,target:&str)->bool{
+    bundle_handoff_valid_key(key)&&bundle_handoff_version(old)&&bundle_handoff_version(target)&&old!=target
+        &&compare(old,target).is_none_or(|o|o==std::cmp::Ordering::Less)
+}
+pub fn bundle_handoff_inventory(i:&Inventory)->bool{
+    i.platform==Platform::Macos&&crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,8,23))
+        &&i.sources.iter().any(|s|s.source=="app_bundle"&&s.state=="ok")
+        &&!i.sources.iter().any(|s|s.source=="inventory_limit")
+}
+pub fn bundle_handoff_installed<'a>(i:&'a Inventory,key:&str)->Option<&'a str>{
+    if !bundle_handoff_inventory(i)||!bundle_handoff_valid_key(key){return None}
+    let mut found=i.mac_apps.iter().filter(|a|bundle_handoff_key(a).as_deref()==Some(key));
+    let app=found.next()?;if found.next().is_some(){return None}
+    app.observed_version()
+}
 fn valid_app(a:&Application,os:&str)->bool{
     if !relative(&a.relative_path)||!valid_text(&a.name,240)||Path::new(&a.relative_path).file_stem().and_then(|s|s.to_str())!=Some(a.name.as_str())
         ||a.bundle_id.as_ref().is_some_and(|s|!bundle_id(s))
@@ -508,6 +543,15 @@ pub(super) async fn collect(i:&mut Inventory,brew:&[BrewPath],store_enabled:bool
 #[cfg(test)]mod tests{
     use super::*;use serde_json::json;
     fn app()->Application{Application{name:"Demo".into(),scope:Scope::Global,relative_path:"Demo.app".into(),bundle_id:Some("org.example.demo".into()),short_version:Some("1.9".into()),build_version:Some("123".into()),signature:Signature::SignedMetadata,team_id:Some("AB12345678".into()),signer:Some("Developer ID Application: Demo".into()),origin:Origin::AppStoreReceipt,store_receipt:true,store_id:Some("1234567".into()),homebrew_receipt:None,store_catalog:None,apple_signature_verified:false,microsoft_update:None,microsoft_signature_verified:false}}
+    #[test]fn generic_handoff_identity_and_version(){
+        let mut a=app();let k=bundle_handoff_key(&a).unwrap();
+        assert!(bundle_handoff_upgrade(&k,"1.9","1.10"));
+        assert!(!bundle_handoff_upgrade(&k,"1.10","1.9"));
+        assert!(!bundle_handoff_upgrade(&k,"1.9","latest"));
+        a.short_version=Some("1.10".into());assert_eq!(bundle_handoff_key(&a).as_deref(),Some(k.as_str()));
+        a.team_id=Some("XY12345678".into());assert_ne!(bundle_handoff_key(&a).as_deref(),Some(k.as_str()));
+        a.scope=Scope::System;assert!(bundle_handoff_key(&a).is_none());
+    }
     #[test]fn identities_and_catalog(){
         let mut a=app();assert!(valid_app(&a,"15.2"));assert_eq!(a.store_key().unwrap(),"1234567:org.example.demo");
         let req=BTreeMap::from([("1234567".into(),"org.example.demo".into())]);
