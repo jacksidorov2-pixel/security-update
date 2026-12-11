@@ -14,10 +14,10 @@ fn scoped(feed:&Option<FeedStamp>,vendor:&str)->Option<FeedStamp>{
     match vendor{"apple"=>{k.apple=f.apple.clone();k.nvd_app=f.nvd_app},"fedora"=>{k.rpm=f.rpm.clone();k.nvd_app=f.nvd_app},"canonical"=>k.canonical=f.canonical.clone(),"debian"=>k.debian=f.debian.clone(),"rhel"=>{k.rhel=f.rhel.clone();k.rpm=f.rpm.clone()},"rocky"|"almalinux"=>k.rpm=f.rpm.clone(),_=>return feed.clone()}
     (k!=FeedStamp::default()).then_some(k)
 }
-#[derive(Clone,PartialEq,Eq)]struct DeviceMeta{id:String,label:String,revision:i64,inventory_at:Option<i64>}
+#[derive(Clone,PartialEq,Eq)]struct DeviceMeta{id:String,label:String,revision:i64,inventory_at:Option<i64>,workstation:bool}
 fn active_devices(c:&Connection)->Result<Vec<DeviceMeta>,ApiError>{
-    let mut q=c.prepare("SELECT id,label,inventory_revision,inventory_at FROM devices WHERE revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved' ORDER BY label,id")?;
-    let rows=q.query_map([],|r|Ok(DeviceMeta{id:r.get(0)?,label:r.get(1)?,revision:r.get(2)?,inventory_at:r.get(3)?}))?.collect::<Result<Vec<_>,_>>()?;Ok(rows)
+    let mut q=c.prepare("SELECT id,label,inventory_revision,inventory_at,COALESCE((SELECT COALESCE(override_role,json_extract(automatic_json,'$.role')) FROM device_roles WHERE device_id=devices.id),'unknown')='workstation' FROM devices WHERE revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved' ORDER BY label,id")?;
+    let rows=q.query_map([],|r|Ok(DeviceMeta{id:r.get(0)?,label:r.get(1)?,revision:r.get(2)?,inventory_at:r.get(3)?,workstation:r.get(4)?}))?.collect::<Result<Vec<_>,_>>()?;Ok(rows)
 }
 #[derive(Clone)]struct CatalogItem{source:String,name:String,target:String,installed:Option<String>,candidate:Option<Update>}
 #[derive(Clone)]struct Entry{revision:i64,inventory_digest:Option<[u8;32]>,feed:Option<FeedStamp>,calculated_at:i64,assessment:Value,status:String,vendor:String,os:String,os_group:String,updates:Vec<CatalogItem>,counts:Value,findings:BTreeMap<String,Vec<Value>>,fixes:BTreeMap<String,Vec<Update>>}
@@ -257,7 +257,7 @@ fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
 
 pub(super) async fn detail(State(s):State<App>,h:HeaderMap,Path(cve):Path<String>)->Api{
     admin(&s,&h)?;let(snap,feed,devices)=current(&s)?;let mut rows=Vec::new();let mut fixable=0;let mut review_devices=0;let mut priority=String::new();
-    for m in &devices{let Some(e)=display_entry(&snap,m)else{continue};let current=matching(&snap,m,&feed).is_some();let Some(items)=e.findings.get(&cve)else{continue};if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"nvd_cna_affected_review"|"kaspersky_advisory_review"))){review_devices+=1;}let p=strongest(items);if rank(&p)>=rank(&priority){priority=p}let fixes=if current{e.fixes.get(&cve).cloned().unwrap_or_default()}else{vec![]};if !fixes.is_empty(){fixable+=1}rows.push(json!({"device_id":m.id,"label":m.label,"os":e.os,"status":if current{e.status.as_str()}else{"stale"},"refreshing":!current,"findings":items,"updates":fixes,"inventory_at":m.inventory_at}));}
+    for m in &devices{let Some(e)=display_entry(&snap,m)else{continue};let current=matching(&snap,m,&feed).is_some();let Some(items)=e.findings.get(&cve)else{continue};if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"nvd_cna_affected_review"|"kaspersky_advisory_review"))){review_devices+=1;}let p=strongest(items);if rank(&p)>=rank(&priority){priority=p}let fixes=if current&&m.workstation{e.fixes.get(&cve).cloned().unwrap_or_default()}else{vec![]};if !fixes.is_empty(){fixable+=1}rows.push(json!({"device_id":m.id,"label":m.label,"os":e.os,"status":if current{e.status.as_str()}else{"stale"},"refreshing":!current,"findings":items,"updates":fixes,"inventory_at":m.inventory_at}));}
     if rows.is_empty(){return Err(missing())}
     let path=s.risk.path.clone();let id=cve.clone();let vendor=priority.clone();let threshold=s.risk.exploit_epss_threshold;
     let r=tokio::task::spawn_blocking(move||{let infos=risk::display_lookup(&path,&BTreeSet::from([id.clone()]));risk::describe(infos.get(&id),&vendor,threshold)}).await.map_err(|_|bad("risk enrichment unavailable"))?;
@@ -309,7 +309,7 @@ pub(super) async fn updates(State(s):State<App>,h:HeaderMap,Query(f):Query<Updat
             let Some(e)=update_entry(&snap,m)else{if m.inventory_at.is_some(){indexing+=1}continue};
             let g=groups.entry(e.os_group.clone()).or_default();g.0+=1;
             for u in &e.updates{
-                let eligible=fresh(m)&&u.candidate.is_some();g.1+=1;if eligible&&u.candidate.as_ref().is_some_and(|p|!matches!(p.source,PatchSource::AppStoreManual|PatchSource::MicrosoftOffice)){g.2+=1}
+                let eligible=m.workstation&&fresh(m)&&u.candidate.is_some();g.1+=1;if eligible&&u.candidate.as_ref().is_some_and(|p|!matches!(p.source,PatchSource::AppStoreManual|PatchSource::MicrosoftOffice)){g.2+=1}
                 let row=map.entry((e.os_group.clone(),u.source.clone(),u.name.clone(),u.target.clone())).or_default();row.0+=1;if eligible{row.1+=1}
             }
         }
@@ -326,8 +326,8 @@ pub(super) async fn update_detail(State(s):State<App>,h:HeaderMap,Query(k):Query
     let devices={let c=db(&s)?;active_devices(&c)?};let snap=snapshot(&s);let mut rows=Vec::new();
     for m in &devices{let Some(e)=update_entry(&snap,m)else{continue};for u in &e.updates{if k.matches(e,u){
         let mode=u.candidate.as_ref().map(|p|if p.source==PatchSource::AppStoreManual{"manual"}else if p.source==PatchSource::MicrosoftOffice{"separate_native"}else{"native"}).unwrap_or("review");
-        let reason=if !fresh(m){"inventory stale; scan first"}else if mode=="review"{"exact native plan or verified identity unavailable; use local vendor mechanism"}else{""};
-        rows.push(json!({"device_id":m.id,"label":m.label,"installed":u.installed,"target":u.target,"inventory_at":m.inventory_at,"eligible":fresh(m)&&u.candidate.is_some(),"mode":mode,"reason":reason}));
+        let reason=if !m.workstation{"confirm workstation role; server updates require separate workflow"}else if !fresh(m){"inventory stale; scan first"}else if mode=="review"{"exact native plan or verified identity unavailable; use local vendor mechanism"}else{""};
+        rows.push(json!({"device_id":m.id,"label":m.label,"installed":u.installed,"target":u.target,"inventory_at":m.inventory_at,"eligible":m.workstation&&fresh(m)&&u.candidate.is_some(),"mode":mode,"reason":reason}));
     }}}
     if rows.is_empty(){return Err(missing())}Ok(Json(json!({"devices":rows})))
 }
