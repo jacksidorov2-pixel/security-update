@@ -252,6 +252,36 @@ fn directory(p:&Path)->bool{std::fs::symlink_metadata(p).is_ok_and(|m|m.is_dir()
 fn json_file(p:&Path)->Option<Value>{
     if !regular(p,2*1024*1024){return None}serde_json::from_slice(&std::fs::read(p).ok()?).ok()
 }
+// Fast local change detection for all discovered bundles, independent of the
+// application name, vendor, CVE database and remote update catalogues.
+#[cfg(unix)]
+fn bundle_stamp_for_roots(roots:&[(Scope,PathBuf)])->Option<u64>{
+    use std::{hash::{Hash,Hasher},os::unix::fs::MetadataExt};
+    let (paths,complete)=discover(roots);
+    if !complete{return None}
+    let mut h=std::collections::hash_map::DefaultHasher::new();
+    paths.len().hash(&mut h);
+    for p in paths{
+        (p.scope as u8,&p.relative,&p.path).hash(&mut h);
+        let plist=p.path.join("Contents/Info.plist");
+        if !directory(&p.path.join("Contents")){0u8.hash(&mut h);continue}
+        match std::fs::symlink_metadata(&plist){
+            Ok(m) if m.is_file()&&!m.file_type().is_symlink()=>{
+                1u8.hash(&mut h);
+                (m.dev(),m.ino(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec()).hash(&mut h);
+            }
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>0u8.hash(&mut h),
+            _=>return None,
+        }
+    }
+    Some(h.finish())
+}
+pub fn bundle_change_stamp()->Option<u64>{
+    #[cfg(target_os="macos")]
+    {return bundle_stamp_for_roots(&roots())}
+    #[cfg(not(target_os="macos"))]
+    {None}
+}
 fn roots()->Vec<(Scope,PathBuf)>{
     let mut roots=vec![(Scope::Global,PathBuf::from("/Applications")),(Scope::System,PathBuf::from("/System/Applications"))];
     if let Some(home)=std::env::var_os("HOME"){let home=PathBuf::from(home);if home.is_absolute(){roots.push((Scope::User,home.join("Applications")));}}
@@ -541,6 +571,25 @@ pub(super) async fn collect(i:&mut Inventory,brew:&[BrewPath],store_enabled:bool
 }
 
 #[cfg(test)]mod tests{
+#[cfg(unix)]
+#[test]
+fn detects_arbitrary_bundle_changes(){
+    let tmp=tempfile::tempdir().unwrap();
+    let roots=vec![(Scope::Global,tmp.path().to_path_buf())];
+    let path=tmp.path().join("Any Product.app/Contents");
+    std::fs::create_dir_all(&path).unwrap();
+    let plist=path.join("Info.plist");std::fs::write(&plist,b"1.0").unwrap();
+    let a=bundle_stamp_for_roots(&roots).unwrap();
+    assert_eq!(Some(a),bundle_stamp_for_roots(&roots));
+    std::fs::write(path.join("new.plist"),b"2.0").unwrap();
+    std::fs::rename(path.join("new.plist"),&plist).unwrap();
+    let b=bundle_stamp_for_roots(&roots).unwrap();assert_ne!(a,b);
+    std::fs::create_dir_all(tmp.path().join("Other Product.app/Contents")).unwrap();
+    let c=bundle_stamp_for_roots(&roots).unwrap();assert_ne!(b,c);
+    std::fs::remove_dir_all(tmp.path().join("Other Product.app")).unwrap();
+    assert_eq!(Some(b),bundle_stamp_for_roots(&roots));
+}
+
     use super::*;use serde_json::json;
     fn app()->Application{Application{name:"Demo".into(),scope:Scope::Global,relative_path:"Demo.app".into(),bundle_id:Some("org.example.demo".into()),short_version:Some("1.9".into()),build_version:Some("123".into()),signature:Signature::SignedMetadata,team_id:Some("AB12345678".into()),signer:Some("Developer ID Application: Demo".into()),origin:Origin::AppStoreReceipt,store_receipt:true,store_id:Some("1234567".into()),homebrew_receipt:None,store_catalog:None,apple_signature_verified:false,microsoft_update:None,microsoft_signature_verified:false}}
     #[test]fn generic_handoff_identity_and_version(){
