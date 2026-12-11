@@ -421,7 +421,24 @@ $('login-form').addEventListener('submit',async e=>{e.preventDefault();token=$('
 $('logout').addEventListener('click',()=>{disclosureState.clear();epoch++;stopView();stopCves();resetSources();resetUpdates();resetAgents();resetPolicies();cveSelected=null;cveOffset=0;$('cve-rows').replaceChildren();$('cve-detail').replaceChildren(el('div','empty','Выберите CVE'));setSection('ws',false);viewCache.clear();renderedView=null;token='';checkedUpdates.clear();devices=[];selected=null;detail=null;$('dashboard').hidden=true;$('login').hidden=false;$('logout').hidden=true;$('connection').className='pill';$('connection').textContent='Не подключено';$('config-output').value='';$('device-rows').replaceChildren();$('detail').replaceChildren(el('div','empty','Выберите устройство'));for(const d of document.querySelectorAll('dialog[open]'))d.close()});$('refresh').addEventListener('click',refresh);for(const id of ['filter','platform-filter','status-filter','environment-filter'])$(id).addEventListener('input',renderDevices);
 function defaultAgentOrigin(){const u=new URL(location.href);u.protocol='https:';u.port='8443';return u.origin}
 function agentOrigin(raw){const u=new URL(raw);if(u.protocol!=='https:'||u.username||u.password||u.pathname!=='/'||u.search||u.hash||!/^https:\/\/[a-zA-Z0-9.:[\]-]+$/.test(u.origin))throw Error('Введите HTTPS-адрес API без пути');return u.origin}
-function refreshInstallCommand(){const output=$('install-command');try{const url=agentOrigin($('install-server').value),key=$('key-output').value;if(!/^[a-f0-9]{64}$/.test(key))throw Error('Неверный ключ регистрации');output.value="curl -q --proto '=https' --tlsv1.2 -fsS '"+url+"/install.sh' | sudo bash -s -- '"+url+"' '"+key+"'";$('copy-install').disabled=false}catch{output.value='';$('copy-install').disabled=true}}
+function buildInstallCommand(raw,key,mode){
+  const url=agentOrigin(raw);
+  if(!/^[a-f0-9]{64}$/.test(key))throw Error('Неверный ключ регистрации');
+  if(!['workstation','headless'].includes(mode))throw Error('Неизвестный режим установки');
+  return "curl -q --proto '=https' --tlsv1.2 -fsS '"+url+"/install.sh' | sudo bash -s -- "+(mode==='headless'?'--headless ':'')+"'"+url+"' '"+key+"'";
+}
+function refreshInstallCommand(){
+  const output=$('install-command'),copy=$('copy-install'),mode=$('install-mode').value;
+  $('install-guidance').textContent=mode==='headless'?'Выполните на Linux-сервере с systemd. GUI, обычная учётная запись сотрудника и пользовательская сессия не требуются. Создаётся отдельная системная служба; существующая обычная установка не преобразуется автоматически.':'Запустите в терминале сотрудника. ОС и архитектура определяются автоматически. Нужна одна административная установка; следующие подписанные обновления агента выполняются автоматически.';
+  copy.textContent='Копировать команду установки';
+  try{output.value=buildInstallCommand($('install-server').value,$('key-output').value,mode);copy.disabled=false}
+  catch{output.value='';copy.disabled=true}
+}
+let enrollmentDialogGeneration=0;
+function resetInstallSecret(){
+  $('key-output').value='';$('install-command').value='';$('key-result').hidden=true;
+  $('copy-key').textContent='Копировать ключ';$('copy-install').textContent='Копировать команду установки';$('copy-install').disabled=true;
+}
 $('enroll-open').addEventListener('click',()=>{$('enroll-form').reset();$('manual-server').value=defaultAgentOrigin();$('enroll-form').hidden=false;$('enroll-result').hidden=true;$('config-output').value='';$('enroll-error').textContent='';$('enroll').showModal()});$('enroll-form').addEventListener('submit',async e=>{e.preventDefault();const submit=e.target.querySelector('button[type="submit"]');submit.disabled=true;const f=new FormData(e.target);try{const origin=agentOrigin(f.get('server'));const d=await api('/devices','POST',{label:f.get('label'),platform:f.get('platform')});$('config-output').value=JSON.stringify({server:origin,device_id:d.device_id,token:d.token,interval_seconds:60,inventory_interval_seconds:3600,allow_local_http:false,updater_path:null,ca_certificate:null},null,2);$('enroll-form').hidden=true;$('enroll-result').hidden=false;await refresh()}catch(err){$('enroll-error').textContent=err.message}finally{submit.disabled=false}});$('copy-config').addEventListener('click',async()=>{try{await navigator.clipboard.writeText($('config-output').value);$('copy-config').textContent='Скопировано'}catch{$('config-output').focus();$('config-output').select()}});$('enroll').addEventListener('close',()=>{$('config-output').value='';$('copy-config').textContent='Копировать JSON'});for(const x of document.querySelectorAll('[data-close]'))x.addEventListener('click',()=>$(x.dataset.close).close());$('audit-open').addEventListener('click',async()=>{$('audit').showModal();const list=$('audit-events');list.replaceChildren(el('p','muted','Загрузка…'));try{const a=await api('/audit');list.replaceChildren(...a.events.map(x=>row(x.action,`${time(x.ts)} · ${x.actor} · ${x.device_id}`,x.detail)))}catch(e){list.replaceChildren(el('p','error',e.message))}});async function loadEnrollmentKeys(){
     const list=$('key-list');list.replaceChildren(el('p','muted','Загрузка…'));
     try{const data=await api('/enrollment-keys');list.replaceChildren();
@@ -431,12 +448,23 @@ $('enroll-open').addEventListener('click',()=>{$('enroll-form').reset();$('manua
         if(!data.keys.length)list.append(el('p','muted','Ключей пока нет.'));
     }catch(e){list.replaceChildren(el('p','error',e.message))}
 }
-$('enroll-keys-open').addEventListener('click',()=>{$('enroll-keys-form').reset();$('key-result').hidden=true;$('key-output').value='';$('key-error').textContent='';$('enroll-keys').showModal();loadEnrollmentKeys()});
-$('enroll-keys-form').addEventListener('submit',async e=>{e.preventDefault();const submit=e.target.querySelector('button[type="submit"]');submit.disabled=true;$('key-error').textContent='';const f=new FormData(e.target);try{const result=await api('/enrollment-keys','POST',{label:f.get('label'),ttl_minutes:Number(f.get('ttl_minutes')),max_uses:Number(f.get('max_uses')),auto_approve:f.has('auto_approve')});if(!$('enroll-keys').open)return;$('key-output').value=result.key;$('install-server').value=defaultAgentOrigin();refreshInstallCommand();$('key-result').hidden=false;await loadEnrollmentKeys()}catch(e){$('key-error').textContent=e.message}finally{submit.disabled=false}});
+$('enroll-keys-open').addEventListener('click',()=>{enrollmentDialogGeneration++;$('enroll-keys-form').reset();resetInstallSecret();$('install-mode').value=mainSection==='servers'?'headless':'workstation';$('key-error').textContent='';$('enroll-keys').showModal();loadEnrollmentKeys()});
+$('enroll-keys-form').addEventListener('submit',async e=>{
+  e.preventDefault();const submit=e.target.querySelector('button[type="submit"]');submit.disabled=true;
+  const generation=enrollmentDialogGeneration,requestEpoch=epoch;resetInstallSecret();$('key-error').textContent='';
+  const f=new FormData(e.target);
+  try{
+    const result=await api('/enrollment-keys','POST',{label:f.get('label'),ttl_minutes:Number(f.get('ttl_minutes')),max_uses:Number(f.get('max_uses')),auto_approve:f.has('auto_approve')});
+    if(!$('enroll-keys').open||generation!==enrollmentDialogGeneration||requestEpoch!==epoch)return;
+    $('key-output').value=result.key;$('install-server').value=defaultAgentOrigin();refreshInstallCommand();$('key-result').hidden=false;await loadEnrollmentKeys()
+  }catch(e){if(generation===enrollmentDialogGeneration&&requestEpoch===epoch&&$('enroll-keys').open)$('key-error').textContent=e.message}
+  finally{submit.disabled=false}
+});
 $('copy-key').addEventListener('click',async()=>{try{await navigator.clipboard.writeText($('key-output').value);$('copy-key').textContent='Скопировано'}catch{$('key-output').focus();$('key-output').select()}});
 $('install-server').addEventListener('input',refreshInstallCommand);
-$('copy-install').addEventListener('click',async()=>{try{await navigator.clipboard.writeText($('install-command').value);$('copy-install').textContent='Скопировано'}catch{$('install-command').focus();$('install-command').select()}});
-$('enroll-keys').addEventListener('close',()=>{$('install-command').value='';$('copy-install').textContent='Копировать команду установки';$('key-output').value='';$('key-result').hidden=true;$('copy-key').textContent='Копировать ключ'});
+$('install-mode').addEventListener('change',refreshInstallCommand);
+$('copy-install').addEventListener('click',async()=>{if($('copy-install').disabled||!$('install-command').value)return;try{await navigator.clipboard.writeText($('install-command').value);$('copy-install').textContent='Скопировано'}catch{$('install-command').focus();$('install-command').select()}});
+$('enroll-keys').addEventListener('close',()=>{enrollmentDialogGeneration++;resetInstallSecret()});
 
 let mainSection='ws',cveOffset=0,cveTotal=0,cveSelected=null,cveRequest=null,cveDetailRequest=null,cveTimer=null;
 function riskLabel(r){return r?.total!=null?String(r.total):'—'}
