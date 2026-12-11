@@ -34,6 +34,9 @@ fn automatic(platform:&str,inv:Option<&Inventory>,meta:Option<String>)->Value{
         let obs=isec_update_center::inventory::device_observations::read(i);
         let mut a=classify(platform,&i.os_version,packages,obs.as_ref().and_then(|o|o.profile.as_deref()));a["arch"]=json!(i.arch);
         if let Some(o)=obs{a["gui"]=json!(o.gui);a["active_session"]=json!(o.active_session);a["ips"]=json!(o.ips);a["ips_truncated"]=json!(o.ips_truncated);}
+        if platform=="linux"&&i.sources.iter().any(|s|s.source=="agent_mode"&&s.state=="ok"&&s.detail=="headless_inventory_only"){
+            a["headless_inventory_only"]=json!(true);
+        }
         if !complete&&platform=="linux"{a["role"]=json!("unknown");a["confidence"]=json!("undetermined");}
         return a
     }
@@ -44,19 +47,29 @@ pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
     let mut q=c.prepare("SELECT id,platform,inventory_json,(SELECT metadata_json FROM enrollments WHERE device_id=devices.id),inventory_revision FROM devices WHERE NOT EXISTS(SELECT 1 FROM device_roles WHERE device_id=devices.id AND observed_revision=devices.inventory_revision)")?;
     let mut rows=q.query([])?;
     while let Some(row)=rows.next()?{let id:String=row.get(0)?;let platform:String=row.get(1)?;let raw:Option<String>=row.get(2)?;let inv=raw.and_then(|v|serde_json::from_str::<Inventory>(&v).ok());let a=automatic(&platform,inv.as_ref(),row.get(3)?);
-        let rev:i64=row.get(4)?;c.execute("INSERT INTO device_roles(device_id,automatic_json,observed_revision) VALUES(?1,?2,?3) ON CONFLICT(device_id) DO UPDATE SET automatic_json=excluded.automatic_json,observed_revision=excluded.observed_revision,revision=device_roles.revision+1",params![id,a.to_string(),rev])?;
+        let rev:i64=row.get(4)?;c.execute("INSERT INTO device_roles(device_id,automatic_json,observed_revision) VALUES(?1,?2,?3) ON CONFLICT(device_id) DO UPDATE SET automatic_json=CASE WHEN json_extract(device_roles.automatic_json,'$.headless_inventory_only')=1 THEN json_set(excluded.automatic_json,'$.headless_inventory_only',json('true')) ELSE excluded.automatic_json END,observed_revision=excluded.observed_revision,revision=device_roles.revision+1",params![id,a.to_string(),rev])?;
     }
     drop(rows);drop(q);
     // Existing unclaimed workstation plans must not survive reclassification.
-    c.execute("INSERT INTO audit(ts,actor,action,device_id,detail) SELECT ?1,'server','device.role.restrict',device_id,'Unclaimed workstation assignment closed during role migration: '||id FROM patch_assignments WHERE status IN ('awaiting_user','awaiting_operator') AND device_id IN (SELECT device_id FROM device_roles WHERE COALESCE(override_role,json_extract(automatic_json,'$.role'),'unknown')<>'workstation')",[now()])?;
-    c.execute("UPDATE patch_assignments SET status='cancelled',updated_at=?1,message='Device role is not workstation; re-approval required' WHERE status IN ('awaiting_user','awaiting_operator') AND device_id IN (SELECT device_id FROM device_roles WHERE COALESCE(override_role,json_extract(automatic_json,'$.role'),'unknown')<>'workstation')",[now()])?;
+    c.execute("INSERT INTO audit(ts,actor,action,device_id,detail) SELECT ?1,'server','device.role.restrict',device_id,'Unclaimed workstation assignment closed during role migration: '||id FROM patch_assignments WHERE status IN ('awaiting_user','awaiting_operator') AND device_id IN (SELECT device_id FROM device_roles WHERE (COALESCE(override_role,json_extract(automatic_json,'$.role'),'unknown')<>'workstation' OR json_extract(automatic_json,'$.headless_inventory_only')=1))",[now()])?;
+    c.execute("UPDATE patch_assignments SET status='cancelled',updated_at=?1,message='Device is not eligible for workstation updates; re-approval required' WHERE status IN ('awaiting_user','awaiting_operator') AND device_id IN (SELECT device_id FROM device_roles WHERE (COALESCE(override_role,json_extract(automatic_json,'$.role'),'unknown')<>'workstation' OR json_extract(automatic_json,'$.headless_inventory_only')=1))",[now()])?;
     Ok(())
 }
 pub(super) fn observe(c:&Connection,id:&str,platform:&str,inv:Option<&Inventory>,meta:Option<String>)->Result<(),ApiError>{
-    let a=automatic(platform,inv,meta);let raw=a.to_string();
+    let mut a=automatic(platform,inv,meta);
     let before=read(c,id)?;
+    // Sticky restrictive capability: a missing/legacy snapshot must not
+    // silently reopen workstation installation. Conversion needs a separate
+    // explicitly audited migration (not implemented in this release).
+    if before["automatic"]["headless_inventory_only"]==true{
+        a["headless_inventory_only"]=json!(true);
+    }
+    let raw=a.to_string();
     c.execute("INSERT INTO device_roles(device_id,automatic_json,observed_revision) VALUES(?1,?2,(SELECT inventory_revision FROM devices WHERE id=?1)) ON CONFLICT(device_id) DO UPDATE SET automatic_json=excluded.automatic_json,observed_revision=excluded.observed_revision,revision=device_roles.revision+CASE WHEN automatic_json<>excluded.automatic_json THEN 1 ELSE 0 END",params![id,raw])?;
     let after=read(c,id)?;
+    if before["automatic"]["headless_inventory_only"]!=true&&after["automatic"]["headless_inventory_only"]==true{
+        audit(c,"agent","device.mode.headless",id,"Headless inventory-only mode observed; workstation installation disabled")?;
+    }
     if before["role"]!=after["role"]{audit(c,"agent","device.role.detected",id,&json!({"before":before["role"],"after":after["role"]}).to_string())?;}
     restrict(c,id)?;Ok(())
 }
@@ -68,13 +81,18 @@ pub(super) fn read(c:&Connection,id:&str)->Result<Value,ApiError>{
     let row=c.query_row("SELECT automatic_json,override_role,environment,revision FROM device_roles WHERE device_id=?1",[id],|r|Ok(role_value(r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
     Ok(row.unwrap_or_else(||role_value(None,None,None,None)))
 }
-pub(super) fn workstation(c:&Connection,id:&str)->Result<bool,ApiError>{Ok(read(c,id)?["role"]=="workstation")}
+pub(super) fn workstation(c:&Connection,id:&str)->Result<bool,ApiError>{
+    let role=read(c,id)?;
+    Ok(role["role"]=="workstation"&&role["automatic"]["headless_inventory_only"]!=true)
+}
 pub(super) fn require_workstation(c:&Connection,id:&str)->Result<(),ApiError>{
-    if !workstation(c,id)?{return Err(conflict("Confirm workstation role before approving updates; server updates require a separate workflow"))}Ok(())
+    let role=read(c,id)?;
+    if role["automatic"]["headless_inventory_only"]==true{return Err(conflict("Headless inventory-only agent; server update workflow is not enabled"))}
+    if role["role"]!="workstation"{return Err(conflict("Confirm workstation role before approving updates; server updates require a separate workflow"))}Ok(())
 }
 fn restrict(c:&Connection,id:&str)->Result<(),ApiError>{
     if workstation(c,id)?{return Ok(())}
-    let n=c.execute("UPDATE patch_assignments SET status='cancelled',updated_at=?2,message='Device role is not workstation; re-approval required' WHERE device_id=?1 AND status IN ('awaiting_user','awaiting_operator')",params![id,now()])?;
+    let n=c.execute("UPDATE patch_assignments SET status='cancelled',updated_at=?2,message='Device is not eligible for workstation updates; re-approval required' WHERE device_id=?1 AND status IN ('awaiting_user','awaiting_operator')",params![id,now()])?;
     if n>0{audit(c,"server","device.role.restrict",id,&format!("{n} unclaimed workstation assignments closed; history retained"))?}
     Ok(())
 }
