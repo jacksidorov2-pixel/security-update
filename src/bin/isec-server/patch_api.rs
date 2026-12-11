@@ -134,8 +134,8 @@ pub(super) fn approve_target(s:&App,id:&str,plan:Option<Plan>,expected_revision:
 /// but owns the outer transaction to atomically record its provenance.
 pub(super) fn approve_in(tx:&Connection,id:&str,plan:Option<Plan>,expected_revision:Option<i64>,merge:bool,actor:&str)->Result<Value,ApiError>{
     expire(tx)?;
-    roles::require_workstation(tx,id)?;
     let (inv,rev)=latest(tx,id)?;
+    roles::require_workstation(tx,id)?;
     if actor=="policy"&&!release::version(&inv.agent_version).is_some_and(|v|v>=(0,4,10)){return Err(conflict("automatic policy requires agent 0.4.10 or newer"))}
     if expected_revision.is_some_and(|expected|expected!=rev){return Err(conflict("inventory changed; refresh the vulnerability registry"))}
     let plan=plan.unwrap_or_else(||patch::available_plan(&inv));
