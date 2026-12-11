@@ -272,6 +272,7 @@ def verify_managed_update(root, ca, http, https, device, tls):
         marker=protected/'headless-mode'
         assert not any(os.path.lexists(v) for v in (timer,headless,marker))
         def check_preflight():
+            unit_before=unit.read_bytes()
             result=call(http,preflight,ADMIN,{'device_ids':[device['device_id']]})
             assert result['created']==1 and result['execution_enabled'] is False
             sudo(installed,'managed-update')
@@ -279,7 +280,7 @@ def verify_managed_update(root, ca, http, https, device, tls):
             assert latest['id']==result['results'][0]['id']
             assert not call(http,ap,ADMIN)['device']['revoked']
             assert installed.read_bytes()==entry_bytes and payload.read_bytes()==Path(candidate).read_bytes()
-            assert unit.read_bytes()==legacy.read_bytes() and good.read_bytes()==Path(candidate).read_bytes()
+            assert unit.read_bytes()==unit_before and good.read_bytes()==Path(candidate).read_bytes()
             return latest
         blocked=check_preflight()
         assert blocked['status']=='blocked' and blocked['result']['layout']=='desktop' and blocked['result']['updater_timer_present'] is False,blocked
@@ -318,6 +319,74 @@ def verify_managed_update(root, ca, http, https, device, tls):
         assert installed.read_bytes()==entry_bytes
         assert unit.read_bytes()==legacy.read_bytes()
         print('PASS: independent supervisor restored signed-but-unlaunchable agent, reported rollback, recovered missing executable',flush=True)
+
+        # Real local removal on the disposable systemd runner. The same
+        # signed agent is used, with a dedicated account and standard units.
+        account='isec-agent-headless'
+        home=Path('/var/lib/isec-agent-headless')
+        timer=Path('/etc/systemd/system/isec-agent-updater.timer')
+        headless=Path('/etc/systemd/system/isec-agent-headless.service')
+        marker=protected/'headless-mode'
+        lockfile=protected/'install.lock'
+        recovery=protected/'headless-removal-helper'
+        removal_state=protected/'headless-removal-state.json'
+        assert not any(os.path.lexists(v) for v in (home,timer,headless,marker,recovery,removal_state))
+        assert subprocess.run(['getent','passwd',account],capture_output=True).returncode!=0
+        assert subprocess.run(['getent','group',account],capture_output=True).returncode!=0
+        created=False
+        try:
+            sudo('useradd','--system','--user-group','--home-dir',home,'--shell','/usr/sbin/nologin','--no-create-home',account)
+            created=True
+            for directory in (home,home/'.config',home/'.config/isec-update'):
+                sudo('install','-d','-o',account,'-g',account,'-m','700',directory)
+            user_cfg=home/'.config/isec-update/agent.json'
+            sudo('install','-o',account,'-g',account,'-m','600',cfg,user_cfg)
+            sentinel=root/'keep';sentinel.write_text('non-agent data')
+            sudo('install','-o',account,'-g',account,'-m','600',sentinel,home/'keep')
+            mark=root/'headless-marker';mark.write_text('v1\n')
+            sudo('install','-o','root','-g','root','-m','600',mark,marker)
+            for name,dst in [('isec-agent-headless.service',headless),('isec-agent-updater.service',unit),('isec-agent-updater.timer',timer)]:
+                sudo('install','-o','root','-g','root','-m','644',Path.cwd()/'deploy'/name,dst)
+            sudo('systemctl','daemon-reload')
+            sudo('systemctl','enable',headless.name,timer.name)
+            sudo('systemctl','start',headless.name)
+            sudo('systemctl','is-active','--quiet',headless.name)
+            agent_route='/api/v1/agent/'+device['device_id']
+            # The server mode signal is also sent by the actual running unit.
+            tls(agent_route+'/inventory',token=device['token'],body=dict(protocol=1,agent_version=NEXT_VERSION,platform='linux',hostname='headless-removal-ci',os_version='Ubuntu 24.04',arch='x86_64',distro_id='ubuntu',distro_version='24.04',native_apt=True,packages=[dict(source='apt',name='ubuntu-server',version='1')],available=[],sources=[dict(source='apt',state='ok',detail='verified'),dict(source='agent_mode',state='ok',detail='headless_inventory_only')],reboot_required=False))
+            sudo(installed,'managed-update')
+            ready=check_preflight()
+            assert ready['status']=='checked' and ready['result']['layout']=='headless',ready
+            assert call(http,ap,ADMIN)['release_catalog']['headless_removal']['eligible']
+            permit=call(http,ap+'/headless-removal',ADMIN,{'preflight_id':ready['id'],'confirmation':'REMOVE_HEADLESS'})
+            assert permit['status']=='awaiting_local'
+            # Piped input is not authorization, even with root.
+            assert sudo(installed,'remove-headless',check=False).returncode!=0
+            assert installed.exists() and unit.exists() and headless.exists()
+            # script provides a real PTY; no test-only bypass in production.
+            result=subprocess.run(['script','-q','-e','-c','sudo -n /usr/local/bin/isec-agent remove-headless','/dev/null'],
+                input='REMOVE '+device['device_id']+'\n',text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=240)
+            print(result.stdout[-5000:],flush=True)
+            assert result.returncode==0,result.stdout
+            for item in (installed,payload,previous,good,installed_supervisor,unit,timer,headless,protected/'agent-updater.json',recovery,removal_state,user_cfg):
+                assert not os.path.lexists(item),f'removal left {item}'
+            assert marker.is_file() and local_pub.is_file() and (home/'keep').is_file()
+            assert subprocess.run(['getent','passwd',account],capture_output=True).returncode==0
+            for name in (headless.name,timer.name,unit.name):
+                assert subprocess.run(['systemctl','is-active','--quiet',name]).returncode!=0
+            detail=call(http,ap,ADMIN)
+            assert detail['device']['revoked'] and detail['release_catalog']['headless_removal']['latest']['status']=='core_removed'
+            tls(agent_route+'/status',token=device['token'],status=401)
+            print('PASS: real headless systemd deinstallation with local PTY, fixed file removal, preserved non-agent data, acknowledged report and revoked token',flush=True)
+        finally:
+            sudo('systemctl','stop',timer.name,unit.name,headless.name,check=False)
+            sudo('systemctl','disable',timer.name,headless.name,check=False)
+            sudo('rm','-f',timer,headless,marker,recovery,removal_state,check=False)
+            sudo('systemctl','daemon-reload',check=False)
+            if created:
+                sudo('userdel',account,check=False)
+                sudo('rm','-rf',home,check=False)
+
 
     finally:
         sudo('rm','-f',installed,previous,good,payload,installed_supervisor,unit,check=False)
