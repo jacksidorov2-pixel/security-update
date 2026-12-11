@@ -271,6 +271,64 @@ with tempfile.TemporaryDirectory() as work:
         assert call(pr)['release_catalog']['removal_preflight']['latest']['status']=='cancelled'
         call(poll,pt,probe,status=401)
         print('PASS: capability-gated individual/bulk preflight, persistent offline queue, cancellation, lease replay protection, expiry and no uninstall path')
+        # A distinct headless removal permit is not an unattended remote job.
+        dr,da,dt,di=make('HEADLESS-REMOVE','Ubuntu 24.04','ubuntu-server')
+        did=dr.rsplit('/',1)[1]
+        di['agent_version']='0.8.31'
+        di['sources'].append(dict(source='agent_mode',state='ok',detail='headless_inventory_only'))
+        call(da+'/inventory',dt,di)
+        permit=dr+'/headless-removal';agent_remove=da+'/headless-removal'
+        req=dict(preflight_id='missing',confirmation='REMOVE_HEADLESS')
+        call(permit,body=req,status=409)
+        hb['version']='0.8.31';probe['version']='0.8.31'
+        call(da+'/releases/managed-poll',dt,hb)
+        assert call(da+'/removal-preflight/poll',dt,probe) is None
+        check=call(rp,body=dict(device_ids=[did]))['results'][0]['id']
+        lease=call(da+'/removal-preflight/poll',dt,probe)
+        call(da+'/removal-preflight/'+check+'/report',dt,dict(nonce=lease['nonce'],checks=dict(layout='headless',protected_install=True,system_service_present=True,updater_timer_present=True)))
+        req['preflight_id']=check
+        call(permit,dt,req,status=401)
+        call(permit,body=dict(req,confirmation=''),status=400)
+        assert call(dr)['release_catalog']['headless_removal']['eligible']
+        call(dr+'/jobs',body={'kind':'scan'})
+        call(permit,body=req,status=409)
+        scan=next(j for j in call(dr)['jobs'] if j['status']=='queued')
+        call(dr+'/jobs/'+scan['id']+'/cancel',body={})
+        first=call(permit,body=req)
+        assert first['status']=='awaiting_local'
+        assert call(agent_remove+'/pending',dt)['id']==first['id']
+        call(agent_remove+'/pending',ot,status=401)
+        call(dr+'/jobs',body={'kind':'scan'},status=409)
+        call(permit,body=req,status=409)
+        call(permit+'/'+first['id']+'/cancel',body={})
+        assert call(agent_remove+'/pending',dt) is None
+        second=call(permit,body=req)
+        with sqlite3.connect(dbpath,timeout=10) as conn:
+            conn.execute('UPDATE headless_removals SET expires_at=0 WHERE id=?',(second['id'],))
+        assert call(agent_remove+'/pending',dt) is None
+        third=call(permit,body=req)
+        receipt='c'*64
+        claim_path=agent_remove+'/'+third['id']+'/claim'
+        report_path=agent_remove+'/'+third['id']+'/report'
+        call(claim_path,ot,dict(receipt=receipt),status=401)
+        assert call(claim_path,dt,dict(receipt=receipt))['claimed']
+        assert call(claim_path,dt,dict(receipt=receipt))['claimed']
+        call(claim_path,dt,dict(receipt='d'*64),status=409)
+        call(permit+'/'+third['id']+'/cancel',body={},status=409)
+        p.terminate();p.wait(timeout=15);p=start()
+        assert call(dr)['release_catalog']['headless_removal']['latest']['status']=='running'
+        call(report_path,dt,dict(receipt='d'*64,core_removed=True),status=401)
+        call(report_path,dt,dict(receipt=receipt,core_removed=False),status=401)
+        with sqlite3.connect(dbpath,timeout=10) as conn:
+            conn.execute('UPDATE headless_removals SET claim_until=0 WHERE id=?',(third['id'],))
+        assert call(dr)['release_catalog']['headless_removal']['latest']['status']=='manual_review'
+        call(dr+'/jobs',body={'kind':'scan'},status=409)
+        assert call(report_path,dt,dict(receipt=receipt,core_removed=True))['status']=='core_removed'
+        assert call(dr)['device']['revoked']
+        assert call(report_path,dt,dict(receipt=receipt,core_removed=True))['status']=='core_removed'
+        call(da+'/status',dt,status=401)
+        assert len([e for e in call(ap+'/audit')['events'] if e['action']=='headless.remove.core_report' and e['device_id']==did])==1
+        print('PASS: headless permit, busy isolation, cancellation, expiry, scoped receipt, restart, manual review and idempotent revocation')
         print('PASS: role isolation, legacy agents, mixed fleet, role overrides, reclassification, cancelled unclaimed jobs, policy guard and restart')
     finally:
         p.terminate();p.wait(timeout=15)
