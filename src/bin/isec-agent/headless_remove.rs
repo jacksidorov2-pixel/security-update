@@ -94,7 +94,8 @@ fn verify_account()->Result<(),Error>{
     release::trusted_path(Path::new("/var/lib"),false)?;
     for p in [HOME,"/var/lib/isec-agent-headless/.config","/var/lib/isec-agent-headless/.config/isec-update"]{
         let m=fs::symlink_metadata(p)?;
-        if !m.is_dir()||m.uid()!=uid||m.gid()!=gid||m.mode()&0o077!=0{return Err("Unexpected dedicated agent directory; manual removal required".into())}
+        let forbidden=if p=="/var/lib/isec-agent-headless/.config"{0o022}else{0o077};
+        if !m.is_dir()||m.uid()!=uid||m.gid()!=gid||m.mode()&forbidden!=0{return Err("Unexpected dedicated agent directory; manual removal required".into())}
     }
     Ok(())
 }
