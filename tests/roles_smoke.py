@@ -118,6 +118,32 @@ with tempfile.TemporaryDirectory() as work:
         call(ma+'/inventory',mac['token'],mi)
         assert role(mr)['automatic']['ips']==['10.0.0.3'] and role(mr)['automatic'].get('gui') is None
         assert set_role(mr,None)['role']=='workstation'
+        # Explicit headless capability restricts workstation jobs without
+        # rewriting role. Loss of observations or role changes cannot reopen it.
+        h,ha,ht,hi=make('HEADLESS','Ubuntu 24.04','ubuntu-desktop')
+        assert role(h)['role']=='workstation'
+        pending=call(h+'/patches/all',body={})
+        assert pending['status']=='awaiting_user'
+        hi['agent_version']='0.8.28'
+        hi['sources'].append(dict(source='agent_mode',state='ok',detail='headless_inventory_only'))
+        call(ha+'/inventory',ht,hi)
+        assert role(h)['role']=='workstation' and role(h)['automatic']['headless_inventory_only'] is True
+        assert call(h+'/view/updates')['eligible_updates']==[]
+        assert call(ha+'/patches/pending',ht) is None
+        call(h+'/patches/all',body={},status=409)
+        call(ha+'/patches/'+pending['id']+'/claim',ht,{'plan':pending['plan'],'network_confirmed':True,'consent':True},status=409)
+        assert any(j['id']==pending['id'] and j['status']=='cancelled' for j in call(h+'/view/jobs')['patches'])
+        hi['sources'].pop()
+        call(ha+'/inventory',ht,hi)
+        assert role(h)['automatic']['headless_inventory_only'] is True
+        assert set_role(h,'server','production')['role']=='server'
+        assert set_role(h,'workstation')['automatic']['headless_inventory_only'] is True
+        call(h+'/patches/all',body={},status=409)
+        p.terminate();p.wait(timeout=15);p=start()
+        assert role(h)['automatic']['headless_inventory_only'] is True
+        call(h+'/patches/all',body={},status=409)
+        call(h+'/jobs',body={'kind':'scan'})
+        assert any(e['action']=='device.mode.headless' for e in call(ap+'/audit')['events'])
         print('PASS: role isolation, legacy agents, mixed fleet, role overrides, reclassification, cancelled unclaimed jobs, policy guard and restart')
     finally:
         p.terminate();p.wait(timeout=15)
