@@ -374,7 +374,7 @@ impl Agent{
             let snapshot=before.as_ref().ok_or("inventory unavailable")?;
             if !patch::matches_inventory(&lease.plan,snapshot){return Err("App Store identity, installed version or exact offer changed; scan and approve again".into())}
             self.post_snapshot(snapshot,false).await?;
-            if patch::is_store_plan(&lease.plan){super::macos_native::open_app_store().await?;}
+            if patch::is_store_plan(&lease.plan){super::macos_native::open_app_store().await?;}else if let Some(app)=snapshot.mac_apps.iter().find(|a|inventory::macos_apps::bundle_handoff_key(a).as_deref()==Some(lease.plan.updates[0].name.as_str())){println!("Приложение: {} · {:?} · {} · Bundle ID: {}",app.name,app.scope,app.relative_path,app.bundle_id.as_deref().unwrap_or("не определён"));}
             Ok(())
         }.await;
         if let Err(e)=prepared{
