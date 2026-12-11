@@ -261,6 +261,41 @@ def verify_managed_update(root, ca, http, https, device, tls):
         assert next(x for x in detail['agent_releases'] if x['id']==job['id'])['status']=='succeeded'
         print(f'PASS: real root-only headless {CURRENT_VERSION} -> {NEXT_VERSION} HTTPS auto-pin, immutable trust, agent replacement, backup and verified next execution',flush=True)
         assert good.read_bytes()==Path(candidate).read_bytes()
+        # Actual root updater checks fixed paths via HTTPS. Even successful
+        # readiness must not remove files, disable units or revoke credentials.
+        preflight='/api/v1/admin/agents/removal-preflight'
+        def removal_summary():
+            return call(http,ap,ADMIN)['release_catalog']['removal_preflight']
+        assert removal_summary()['supported'] is True
+        timer=Path('/etc/systemd/system/isec-agent-updater.timer')
+        headless=Path('/etc/systemd/system/isec-agent-headless.service')
+        marker=protected/'headless-mode'
+        assert not any(os.path.lexists(v) for v in (timer,headless,marker))
+        def check_preflight():
+            result=call(http,preflight,ADMIN,{'device_ids':[device['device_id']]})
+            assert result['created']==1 and result['execution_enabled'] is False
+            sudo(installed,'managed-update')
+            latest=removal_summary()['latest']
+            assert latest['id']==result['results'][0]['id']
+            assert not call(http,ap,ADMIN)['device']['revoked']
+            assert installed.read_bytes()==entry_bytes and payload.read_bytes()==Path(candidate).read_bytes()
+            assert unit.read_bytes()==legacy.read_bytes() and good.read_bytes()==Path(candidate).read_bytes()
+            return latest
+        blocked=check_preflight()
+        assert blocked['status']=='blocked' and blocked['result']['layout']=='desktop' and blocked['result']['updater_timer_present'] is False,blocked
+        try:
+            sudo('install','-o','root','-g','root','-m','644',Path.cwd()/'deploy/isec-agent-updater.timer',timer)
+            ready=check_preflight()
+            assert ready['status']=='checked' and ready['result']['layout']=='desktop',ready
+            mark=root/'headless-marker';mark.write_text('v1\n')
+            sudo('install','-o','root','-g','root','-m','600',mark,marker)
+            sudo('install','-o','root','-g','root','-m','644',Path.cwd()/'deploy/isec-agent-headless.service',headless)
+            ready=check_preflight()
+            assert ready['status']=='checked' and ready['result']['layout']=='headless' and ready['result']['system_service_present'],ready
+            assert timer.is_file() and headless.is_file() and marker.is_file()
+            print('PASS: real root-only removal readiness over HTTPS, desktop/headless layouts, missing component, unchanged binary/service/config and credentials',flush=True)
+        finally:
+            sudo('rm','-f',timer,headless,marker,check=False)
         # A valid signature and embedded version do not prove executable
         # startup. Deliberately sign an invalid ELF fixture on disposable CI.
         broken=root/'invalid-agent'
