@@ -52,6 +52,8 @@ pub struct Assignment {
     pub reminders: u32,
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub manual_apps: Vec<ManualAppNotice>,
+    #[serde(default,skip_serializing_if="std::ops::Not::not")]
+    pub manual_apps_pending: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claim {
