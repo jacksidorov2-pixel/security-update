@@ -37,6 +37,9 @@ with tempfile.TemporaryDirectory() as work:
         return call(route+'/role',body={'role':value,'environment':environment,'revision':role(route)['revision']})
     p=start()
     try:
+        installer=urllib.request.urlopen(base+'/install.sh',timeout=15).read()
+        assert b'@@HEADLESS_UNIT@@' not in installer and b'run-headless --config /var/lib/isec-agent-headless/' in installer
+        subprocess.run(['bash','-n'],input=installer,check=True)
         s,sa,st,si=make('SERVER','Ubuntu 24.04','ubuntu-server')
         w,wa,wt,wi=make('WORKSTATION','Ubuntu 24.04','ubuntu-desktop')
         u,ua,ut,ui=make('AMBIGUOUS','Ubuntu 24.04','openssh-server')
