@@ -61,13 +61,17 @@ fn direct_app_notices(i:&Inventory,assessment:&Value)->Vec<patch::ManualAppNotic
     }}
     grouped.into_iter().map(|((name,version),(ids,review))|patch::ManualAppNotice{name:name.to_owned(),version:version.to_owned(),cves:ids.into_iter().collect(),review}).collect()
 }
-pub(super) fn manual_app_notices(s:&App,id:&str,revision:i64,raw:&str)->Vec<patch::ManualAppNotice>{
-    let Ok(i)=serde_json::from_str::<Inventory>(raw)else{return vec![]};
-    if i.platform!=Platform::Macos{return vec![]}
-    // Avoid a database-wide recomputation for every agent poll. The fleet
-    // worker supplies the current revision; never attach a previous version.
-    let assessment=cached_assessment(s,id,revision,Some(digest(raw)));
-    assessment.as_ref().map(|a|direct_app_notices(&i,a)).unwrap_or_default()
+pub(super) fn manual_app_notices(s:&App,id:&str,revision:i64,raw:&str)->Option<Vec<patch::ManualAppNotice>>{
+    let i=serde_json::from_str::<Inventory>(raw).ok()?;
+    if i.platform!=Platform::Macos{return Some(vec![])}
+    // Reuse the current revision only. On a cold cache the caller may obtain
+    // a single-device assessment using the shared view cache.
+    let assessment=cached_assessment(s,id,revision,Some(digest(raw)))?;
+    manual_app_notices_from_assessment(&i,&assessment)
+}
+pub(super) fn manual_app_notices_from_assessment(i:&Inventory,a:&Value)->Option<Vec<patch::ManualAppNotice>>{
+    if !matches!(a["status"].as_str(),Some("ok"|"stale"|"partial"))||a["supplemental"]["status"]=="feed_unavailable"||a["supplemental"]["status"]=="index_pending"{return None}
+    Some(direct_app_notices(i,a))
 }
 fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>,feed:&Option<FeedStamp>,inventory_digest:Option<[u8;32]>)->Entry{
     let assessment=vendor_assessment(s,inv.as_ref(),true);
