@@ -112,6 +112,35 @@ with tempfile.TemporaryDirectory() as work:
         assert result['created']==2,result
         invalid=copy.deepcopy(expanded);invalid['mac_apps'][0]['apple_signature_verified']=False
         _,_,d=device(invalid);assert not call(d+'/view/updates')['app_store_updates']
+        # Arbitrary standalone applications, no product allowlist or installer.
+        generic=copy.deepcopy(inv);generic.update(hostname='MAC-GENERIC',agent_version='0.8.23',available=[])
+        app=dict(store,name='Arbitrary Editor',relative_path='Arbitrary Editor.app',bundle_id='org.example.arbitrary',origin='unattributed',
+            store_receipt=False,store_id=None,store_catalog=None,apple_signature_verified=False,short_version='1.0',build_version='1')
+        generic['mac_apps']=[app];generic['packages']=[{'source':'app_bundle','name':app['name'],'version':'1.0'}]
+        gt,ga,gd=device(generic)
+        entry=call(gd+'/view/updates')['macos_catalog'][0];gkey=entry['manual_key'];assert gkey.startswith('Arbitrary Editor#')
+        gu={'source':'macos_bundle_manual','name':gkey,'installed':'1.0','target':'2.0'};gp={'updates':[gu]}
+        assert not call(gd+'/view/updates')['eligible_updates']
+        call(gd+'/patches/all',body={},status=409)
+        call(gd+'/patches',body=gp,status=400)
+        call(gd+'/patches/bundle',body={'updates':[gu,gu]},status=400)
+        call(gd+'/patches/bundle',body={'updates':[dict(gu,target='0.9')]},status=400)
+        call(ga+'/inventory',gt,dict(generic,agent_version='0.8.22'))
+        call(gd+'/patches/bundle',body=gp,status=409)
+        call(ga+'/inventory',gt,generic)
+        gj=call(gd+'/patches/bundle',body=gp)['id'];ge=ga+'/patches/'+gj
+        call(ge+'/claim',gt,{'plan':gp,'consent':False,'network_confirmed':True},status=400)
+        gn=call(ge+'/claim',gt,{'plan':gp,'consent':True,'network_confirmed':True})['nonce']
+        call(ge+'/store-opened',gt,{'nonce':gn},status=409)
+        call(ga+'/inventory',gt,generic)
+        assert call(ge+'/store-opened',gt,{'nonce':gn})['status']=='awaiting_store'
+        def generic_status():return next(x for x in call(gd+'/view/jobs')['patches'] if x['id']==gj)
+        bad_identity=copy.deepcopy(generic);bad_identity['mac_apps'][0].update(short_version='2.0',team_id='XY12345678')
+        bad_identity['packages'][0]['version']='2.0'
+        call(ga+'/inventory',gt,bad_identity);assert generic_status()['status']=='awaiting_store'
+        final=copy.deepcopy(generic);final['mac_apps'][0]['short_version']='2.0';final['packages'][0]['version']='2.0'
+        call(ga+'/inventory',gt,final);assert generic_status()['status']=='succeeded' and generic_status()['report']['exit_code'] is None
+        print('PASS: arbitrary macOS manual app identity, historical agent gate, consent, no bulk, fresh independent exact version')
         print('PASS: isolated App Store approval, local consent, revision gate, no native success, exact observed version, mismatch, cancellation, expiry')
     finally:
         p.terminate();p.wait(timeout=10)
