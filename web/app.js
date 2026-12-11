@@ -104,9 +104,86 @@ function majorPolicyText(inv){
   if(!p)return 'Совместимость macOS: ответ не получен. Мажорные переходы заблокированы, минорные доступны.';
   return p.keep_current?'macOS '+p.major+': текущая версия нужна для разработки / работы. Только минорные обновления.':'macOS '+p.major+': текущая версия не требуется. Мажорный переход можно одобрить отдельно.';
 }
+// Deliberately separate from workstation checkboxes and approval handlers.
+// Only a human-requested fetch loads this panel; no auto-created plans.
+function drawServerPlans(c,d){
+  title(c,'Серверные планы');
+  const panel=el('div','detail-list'),open=button('Открыть планы обновлений',()=>load());
+  c.append(open,panel);
+  const route='/devices/'+d.id+'/server-plans';
+  const states={awaiting_review:'Ожидает проверки',cancelled:'Отменён',stale:'Данные изменились',expired:'Истёк'};
+  let loading=false;
+  async function load(){
+    if(loading)return;loading=true;open.disabled=true;panel.replaceChildren(el('p','muted','Загрузка планов…'));
+    try{
+      const data=await api(route);
+      if(selected!==d.id||!panel.isConnected)return;
+      render(data);
+    }catch(e){panel.replaceChildren(el('p','error',e.message))}
+    finally{loading=false;open.disabled=false}
+  }
+  function render(data){
+    panel.replaceChildren(el('p','muted','Точные версии для проверки администратором. План не разрешает установку и не запускает команды.'));
+    if(data.execution_enabled!==false){panel.append(el('p','error','Неожиданный режим сервера'));return}
+    const current=data.current;
+    if(current){
+      title(panel,'Действующий план');
+      panel.append(row(current.id,states[current.status], 'До '+time(current.expires_at)));
+      const items=disclosure('Пакеты ('+current.plan.updates.length+')','server-plan-'+current.id);
+      for(const u of current.plan.updates)items.append(row(u.name,u.source||'apt',u.installed+' → '+u.target));
+      panel.append(items);
+      panel.append(button('Отменить план',async()=>{
+        if(!confirm('Отменить этот план проверки?'))return;
+        try{await api(route+'/'+current.id+'/cancel','POST',{});await load()}catch(e){error(e)}
+      },'danger'));
+    }else if(!data.eligible){
+      panel.append(el('p','muted','Нужен одобренный Linux-сервер, системный агент 0.8.29 или новее и актуальная инвентаризация.'));
+    }else{
+      const candidates=data.candidates||[],checked=new Map(),field=el('input'),manager=el('select');
+      field.placeholder='Поиск по пакету';
+      for(const [v,n] of [['apt','APT'],['rpm','RPM / DNF / Zypper']]){if(!candidates.some(u=>(u.source||'apt')===v))continue;const o=el('option','',n);o.value=v;manager.append(o)}
+      if(!candidates.length)panel.append(el('p','muted','Нет точных предложений нативных пакетов для плана.'));
+      else{
+        const list=el('div','detail-list'),count=el('span','muted'),pager=el('div','actions');
+        let page=0,submitting=false;
+        const create=button('Создать план проверки',async()=>{
+          if(submitting||!checked.size||!confirm('Сохранить точные версии для проверки администратора? Установка не будет запущена.'))return;
+          submitting=true;create.disabled=true;
+          try{await api(route,'POST',{inventory_revision:data.inventory_revision,plan:{updates:[...checked.values()]}});await load()}
+          catch(e){error(e);submitting=false;updateCount()}
+        },'primary');
+        function updateCount(){count.textContent='Выбрано: '+checked.size;create.disabled=submitting||!checked.size}
+        function filtered(){const q=field.value.trim().toLowerCase();return candidates.filter(u=>(u.source||'apt')===manager.value&&u.name.toLowerCase().includes(q))}
+        function draw(){
+          list.replaceChildren();pager.replaceChildren();const found=filtered();
+          page=Math.min(page,Math.max(0,Math.ceil(found.length/100)-1));
+          for(const u of found.slice(page*100,(page+1)*100)){
+            const x=el('input','check');x.type='checkbox';x.checked=checked.has(u.name);x.setAttribute('aria-label','План: '+u.name);
+            x.addEventListener('change',()=>{
+              if(x.checked&&checked.size>=data.max_packages){x.checked=false;error(Error('Лимит плана: '+data.max_packages));return}
+              if(x.checked)checked.set(u.name,u);else checked.delete(u.name);updateCount()
+            });
+            list.append(add(el('div','list-row'),add(el('div'),x,el('b','',u.name),el('small','',u.installed)),el('div','value',u.target)));
+          }
+          if(!found.length)list.append(el('p','muted','Нет пакетов по запросу.'));
+          if(found.length>100){const prev=button('Назад',()=>{page--;draw()}),next=button('Далее',()=>{page++;draw()});prev.disabled=page===0;next.disabled=(page+1)*100>=found.length;pager.append(prev,el('span','muted',String(page*100+1)+'–'+Math.min((page+1)*100,found.length)+' из '+found.length),next)}
+          updateCount();
+        }
+        manager.addEventListener('change',()=>{checked.clear();page=0;draw()});field.addEventListener('input',()=>{page=0;draw()});
+        panel.append(manager,field,add(el('div','actions'),create,button('Снять выбор',()=>{checked.clear();draw()}),count),list,pager);draw();
+      }
+    }
+    if(data.history?.length){
+      const history=disclosure('История планов','server-plan-history-'+d.id);
+      for(const h of data.history)history.append(row(h.id, time(h.created_at)+' · '+h.packages+' пакетов',states[h.status]||h.status));
+      panel.append(history);
+    }
+  }
+}
 function drawUpdates(c,d,inv){
+  if(d.platform==='linux'&&d.classification?.role==='server')drawServerPlans(c,d);
   title(c,'Каталог доступных обновлений');
-  if(d.classification?.automatic?.headless_inventory_only===true)c.append(el('p','muted','Системный агент: инвентаризация и сканирование. Установка обновлений пока недоступна.'));
+  if(d.classification?.automatic?.headless_inventory_only===true)c.append(el('p','muted','Системный агент: установка обновлений пока недоступна. Серверные планы предназначены для проверки.'));
   else if(d.classification&&d.classification.role!=='workstation')c.append(el('p','muted','Обзор обновлений. Для сервера требуется отдельный режим обслуживания; неопределённая роль требует подтверждения.'));
   const checked=checkedUpdates.get(d.id)||new Map();checkedUpdates.set(d.id,checked);
   const key=p=>(p.source||'apt')+':'+p.name;
