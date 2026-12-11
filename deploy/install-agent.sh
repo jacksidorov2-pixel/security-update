@@ -89,6 +89,9 @@ if os.path.lexists(p):
 PY
     exec 9>/etc/isec-update/install.lock
     flock -n 9 || fail 'Установка уже выполняется.'
+    for pending in /etc/isec-update/headless-removal-state.json /etc/isec-update/headless-removal-helper; do
+        [[ ! -e "$pending" && ! -L "$pending" ]] || fail 'Незавершённое удаление агента. Завершите восстановление перед установкой.'
+    done
     local marker=/etc/isec-update/headless-mode
     python3 - "$marker" <<'PY'
 import os,stat,sys
