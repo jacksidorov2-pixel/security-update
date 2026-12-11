@@ -107,6 +107,7 @@ pub(super) async fn change(State(s):State<App>,h:HeaderMap,Path(id):Path<String>
     if tx.execute("UPDATE device_roles SET override_role=?2,environment=?3,revision=revision+1 WHERE device_id=?1",params![id,input.role,input.environment])?!=1{return Err(conflict("role not initialized"))}
     let after=read(&tx,&id)?;
     restrict(&tx,&id)?;
+    super::server_plans::reconcile(&tx,&id)?;
     audit(&tx,"admin","device.role.change",&id,&json!({"before":before,"after":after}).to_string())?;
     tx.commit()?;Ok(Json(after))
 }

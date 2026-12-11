@@ -149,6 +149,72 @@ with tempfile.TemporaryDirectory() as work:
         call(h+'/patches/all',body={},status=409)
         call(h+'/jobs',body={'kind':'scan'})
         assert any(e['action']=='device.mode.headless' for e in call(ap+'/audit')['events'])
+        # Server review is separate from the workstation queue and has
+        # no claim/execute endpoint. A fresh exact offer is mandatory.
+        sr,sa2,st2,si2=make('SERVER-PLAN','Ubuntu 24.04','ubuntu-server')
+        route=sr+'/server-plans'
+        assert not call(route)['eligible']
+        si2['agent_version']='0.8.29'
+        si2['sources'].append(dict(source='agent_mode',state='ok',detail='headless_inventory_only'))
+        call(sa2+'/inventory',st2,si2)
+        data=call(route)
+        assert data['eligible'] and data['execution_enabled'] is False
+        assert data['candidates']==[dict(name='git:amd64',installed='1.0',target='2.0')],data
+        request=dict(inventory_revision=data['inventory_revision'],plan=dict(updates=data['candidates']))
+        call(route,st2,request,status=401)
+        call(route,body=dict(request,inventory_revision=-1),status=409)
+        call(route,body=dict(request,plan=dict(updates=[dict(name='git:amd64',installed='1.0',target='9.0')])),status=409)
+        call(route,body=dict(request,plan=dict(updates=[dict(source='snap',name='git',installed='1',target='2')])),status=400)
+        call(w+'/server-plans',body=request,status=409)
+        first=call(route,body=request)
+        assert first['status']=='awaiting_review' and first['execution_enabled'] is False
+        assert call(sa2+'/server-plans/pending',st2)==first
+        call(sa2+'/server-plans/pending',wt,status=401)
+        call(route,body=request,status=409)
+        assert call(sa2+'/patches/pending',st2) is None
+        call(sr+'/patches/all',body={},status=409)
+        call(sa2+'/server-plans/'+first['id']+'/claim',st2,{},status=404)
+        # Repeated identical inventory does not destroy a valid plan.
+        call(sa2+'/inventory',st2,si2)
+        assert call(sa2+'/server-plans/pending',st2)['id']==first['id']
+        p.terminate();p.wait(timeout=15);p=start()
+        assert call(sa2+'/server-plans/pending',st2)['id']==first['id']
+        # Any exact version change invalidates the immutable original.
+        si2['available'][0]['target']='3.0'
+        call(sa2+'/inventory',st2,si2)
+        assert call(sa2+'/server-plans/pending',st2) is None
+        assert any(x['id']==first['id'] and x['status']=='stale' for x in call(route)['history'])
+        def new_review():
+            d=call(route)
+            return call(route,body=dict(inventory_revision=d['inventory_revision'],plan=dict(updates=d['candidates'])))
+        second=new_review()
+        call(route+'/'+second['id']+'/cancel',st2,{},status=401)
+        call(route+'/'+second['id']+'/cancel',body={})
+        assert call(sa2+'/server-plans/pending',st2) is None
+        third=new_review()
+        set_role(sr,'workstation')
+        assert call(sa2+'/server-plans/pending',st2) is None
+        assert any(x['id']==third['id'] and x['status']=='stale' for x in call(route)['history'])
+        set_role(sr,'server')
+        fourth=new_review()
+        # Missing mode is fail-closed even though the sticky guard remains.
+        si2['sources'].pop()
+        call(sa2+'/inventory',st2,si2)
+        assert not call(route)['eligible'] and call(sa2+'/server-plans/pending',st2) is None
+        si2['sources'].append(dict(source='agent_mode',state='ok',detail='headless_inventory_only'))
+        call(sa2+'/inventory',st2,si2)
+        fifth=new_review()
+        with sqlite3.connect(dbpath,timeout=10) as conn:
+            conn.execute('UPDATE server_review_plans SET expires_at=0 WHERE id=?',(fifth['id'],))
+        assert call(sa2+'/server-plans/pending',st2) is None
+        assert any(x['id']==fifth['id'] and x['status']=='expired' for x in call(route)['history'])
+        sixth=new_review()
+        call(sr+'/revoke',body={})
+        call(sa2+'/server-plans/pending',st2,status=401)
+        assert any(x['id']==sixth['id'] and x['status']=='cancelled' for x in call(route)['history'])
+        assert any(e['action']=='server.plan.create' for e in call(ap+'/audit')['events'])
+        assert any(e['action']=='server.plan.close' for e in call(ap+'/audit')['events'])
+        print('PASS: isolated immutable server review plans, exact offer validation, authorization, expiry, reclassification, revocation and no execution route')
         print('PASS: role isolation, legacy agents, mixed fleet, role overrides, reclassification, cancelled unclaimed jobs, policy guard and restart')
     finally:
         p.terminate();p.wait(timeout=15)

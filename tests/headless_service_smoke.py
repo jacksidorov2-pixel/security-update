@@ -32,6 +32,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.authorized(): return self.reply({},401)
         if self.path.endswith('/status'): return self.reply({'approval':'approved'})
+        if self.path.endswith('/server-plans/pending'):
+            return self.reply({'id':job,'status':'awaiting_review','execution_enabled':False,'plan':{'updates':[{'name':'git:amd64','installed':'1.0','target':'2.0'}]}})
         unexpected.append(self.path)
         return self.reply({},409)
     def do_POST(self):
@@ -96,6 +98,9 @@ try:
     assert result_seen.wait(30),'headless scan result not delivered'
     assert reports[-1]['outcome']=='scanned',reports
     assert inventory[-1]['packages'],'no installed packages collected'
+    assert not unexpected,unexpected
+    review=root('runuser','-u',account,'--',base+'/agent','server-plans','--config',cfg).stdout
+    assert 'git:amd64' in review and '"execution_enabled": false' in review,review
     assert not unexpected,unexpected
     pid=int(root('systemctl','show',unit,'-p','MainPID','--value').stdout.strip())
     assert pid>1
