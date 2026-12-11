@@ -19,6 +19,13 @@ vm.runInContext(`(async()=>{
  devices[1]={...devices[1],label:'beta-renamed'};await loadView(true);assert.equal(calls.length,3);assert.equal(renders.at(-1).label,'beta-renamed');
  switchTab('vulnerabilities');assert.equal(calls[3].path,'/devices/b/view/vulnerabilities');assert.equal(renders.at(-1).loading,true);
  calls[3].resolve({assessment:{status:'ok',items:[]}});await Promise.resolve();await Promise.resolve();assert.equal(detail.assessment.status,'ok');
+ // Inventory changes while a request is running: never render the old revision as new.
+ const race=loadView();assert.equal(calls.length,5);
+ devices[1]={...devices[1],inventory_revision:3,inventory_at:3};
+ calls[4].resolve({assessment:{status:'ok',items:[{cve:'OLD'}]}});await race;
+ assert.equal(calls.length,6);assert.ok(!detail.assessment?.items?.some(x=>x.cve==='OLD'));
+ calls[5].resolve({assessment:{status:'ok',items:[]}});await Promise.resolve();await Promise.resolve();
+ assert.equal(detail.device.inventory_revision,3);assert.equal(detail.assessment.items.length,0);
  console.log('PASS: immediate device header, scoped tab requests, stale response cancellation, cached switching');
 })()`,ctx).catch(e=>{console.error(e);process.exitCode=1});
 
