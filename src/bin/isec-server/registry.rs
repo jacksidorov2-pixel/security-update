@@ -14,15 +14,15 @@ fn scoped(feed:&Option<FeedStamp>,vendor:&str)->Option<FeedStamp>{
     match vendor{"apple"=>{k.apple=f.apple.clone();k.nvd_app=f.nvd_app},"fedora"=>{k.rpm=f.rpm.clone();k.nvd_app=f.nvd_app},"canonical"=>k.canonical=f.canonical.clone(),"debian"=>k.debian=f.debian.clone(),"rhel"=>{k.rhel=f.rhel.clone();k.rpm=f.rpm.clone()},"rocky"|"almalinux"=>k.rpm=f.rpm.clone(),_=>return feed.clone()}
     (k!=FeedStamp::default()).then_some(k)
 }
-#[derive(Clone)]struct DeviceMeta{id:String,label:String,revision:i64,inventory_at:Option<i64>}
+#[derive(Clone,PartialEq,Eq)]struct DeviceMeta{id:String,label:String,revision:i64,inventory_at:Option<i64>}
 fn active_devices(c:&Connection)->Result<Vec<DeviceMeta>,ApiError>{
     let mut q=c.prepare("SELECT id,label,inventory_revision,inventory_at FROM devices WHERE revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved' ORDER BY label,id")?;
     let rows=q.query_map([],|r|Ok(DeviceMeta{id:r.get(0)?,label:r.get(1)?,revision:r.get(2)?,inventory_at:r.get(3)?}))?.collect::<Result<Vec<_>,_>>()?;Ok(rows)
 }
 #[derive(Clone)]struct CatalogItem{source:String,name:String,target:String,installed:Option<String>,candidate:Option<Update>}
 #[derive(Clone)]struct Entry{revision:i64,inventory_digest:Option<[u8;32]>,feed:Option<FeedStamp>,calculated_at:i64,assessment:Value,status:String,vendor:String,os:String,os_group:String,updates:Vec<CatalogItem>,counts:Value,findings:BTreeMap<String,Vec<Value>>,fixes:BTreeMap<String,Vec<Update>>}
-#[derive(Clone,Default)]struct Snapshot{built_at:Option<i64>,entries:BTreeMap<String,Arc<Entry>>}
-#[derive(Default)]pub(super) struct RegistryState{cache:Mutex<Snapshot>,pub(super) wake:tokio::sync::Notify}
+#[derive(Clone,Default)]struct Snapshot{built_at:Option<i64>,generation:u64,entries:BTreeMap<String,Arc<Entry>>}
+#[derive(Default)]pub(super) struct RegistryState{cache:Mutex<Snapshot>,list_cache:Mutex<Option<Arc<ListAggregate>>>,pub(super) wake:tokio::sync::Notify}
 pub(super) type Registry=Arc<RegistryState>;
 pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
     let mut q=c.prepare("PRAGMA table_info(devices)")?;let names=q.query_map([],|r|r.get::<_,String>(1))?.collect::<Result<Vec<_>,_>>()?;drop(q);
@@ -168,9 +168,9 @@ fn rebuild(s:&App)->Result<(),ApiError>{
         // Publish each completed device, never discard an entire fleet pass
         // merely because another feed arrived. A stale input stamp is visible
         // to readers but strict matching still gates all actions.
-        if let Ok(mut cache)=s.registry.cache.lock(){cache.entries.insert(meta.id,entry);cache.built_at=Some(now());}
+        if let Ok(mut cache)=s.registry.cache.lock(){cache.entries.insert(meta.id,entry);cache.built_at=Some(now());cache.generation=cache.generation.wrapping_add(1);}
     }
-    if let Ok(mut cache)=s.registry.cache.lock(){cache.entries.retain(|id,_|active.contains(id));}
+    if let Ok(mut cache)=s.registry.cache.lock(){let before=cache.entries.len();cache.entries.retain(|id,_|active.contains(id));if before!=cache.entries.len(){cache.generation=cache.generation.wrapping_add(1);}}
     Ok(())
 }
 pub(super) async fn maintain(s:App){loop{
@@ -199,30 +199,60 @@ pub(super) async fn list(State(s):State<App>,h:HeaderMap,Query(f):Query<Filter>)
     if !matches!(f.source.as_str(),""|"cve")||!matches!(f.exploit.as_str(),""|"present"|"review"|"not_found"|"unknown")||!matches!(f.risk.as_str(),""|"p1"|"p2"|"p3"|"p4"|"unknown")||!matches!(f.sort.as_str(),""|"risk"|"devices"|"cvss"|"epss")||f.min_cvss.is_some_and(|x|!x.is_finite()||!(0.0..=10.0).contains(&x))||f.min_epss.is_some_and(|x|!x.is_finite()||!(0.0..=1.0).contains(&x)){return Err(bad("invalid risk filters"))}
     Ok(Json(tokio::task::spawn_blocking(move||list_impl(&s,f)).await.map_err(|_|bad("CVE list unavailable"))??))
 }
-fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
-    let (snap,feed,devices)=current(s)?;let mut map=BTreeMap::<String,Summary>::new();let(mut evaluated,mut affected,mut indexing,mut stale)=(0,0,0,0);
-    for m in &devices{let Some(e)=display_entry(&snap,m)else{if m.inventory_at.is_some(){indexing+=1}continue};let current=matching(&snap,m,&feed).is_some();if !current{indexing+=1}if !assessed(e){continue}evaluated+=1;if e.status=="stale"||!current{stale+=1}if !e.findings.is_empty(){affected+=1}
+// Cache the filter-independent display index, not executable update plans.
+// The current device list/revisions, feed generation, risk DB and short TTL
+// jointly invalidate it. No full fleet walk or risk JSON reconstruction on
+// repeated filtering, paging or ordinary UI refreshes.
+const LIST_CACHE_MAX:usize=50_000;
+const LIST_CACHE_TTL:std::time::Duration=std::time::Duration::from_secs(20);
+#[derive(PartialEq,Eq)]struct ListKey{generation:u64,devices:Vec<DeviceMeta>,feed:Option<FeedStamp>,risk:Option<risk::DisplayStamp>}
+struct ListAggregate{key:ListKey,at:std::time::Instant,rows:Vec<(String,Summary,Value)>,evaluated:usize,affected:usize,indexing:usize,stale:usize,indexed_at:Option<i64>,risk_summary:Value}
+fn list_key(s:&App,snap:&Snapshot,feed:Option<FeedStamp>,devices:Vec<DeviceMeta>)->ListKey{
+    ListKey{generation:snap.generation,devices,feed,risk:risk::display_stamp(&s.risk.path)}
+}
+fn list_aggregate(s:&App,snap:&Snapshot,key:ListKey)->Arc<ListAggregate>{
+    if let Ok(cache)=s.registry.list_cache.lock(){if let Some(a)=cache.as_ref().filter(|a|a.key==key&&a.at.elapsed()<LIST_CACHE_TTL){return a.clone()}}
+    let at=std::time::Instant::now();
+    let (aggregate,complete)=build_list_aggregate(s,snap,key,at);
+    let aggregate=Arc::new(aggregate);
+    if complete&&aggregate.rows.len()<=LIST_CACHE_MAX&&aggregate.key.risk==risk::display_stamp(&s.risk.path){
+        if let Ok(mut cache)=s.registry.list_cache.lock(){*cache=Some(aggregate.clone());}
+    }
+    aggregate
+}
+fn build_list_aggregate(s:&App,snap:&Snapshot,key:ListKey,at:std::time::Instant)->(ListAggregate,bool){
+    let devices=&key.devices;let feed=&key.feed;let mut map=BTreeMap::<String,Summary>::new();let(mut evaluated,mut affected,mut indexing,mut stale)=(0,0,0,0);
+    for m in devices{let Some(e)=display_entry(snap,m)else{if m.inventory_at.is_some(){indexing+=1}continue};let current=matching(snap,m,feed).is_some();if !current{indexing+=1}if !assessed(e){continue}evaluated+=1;if e.status=="stale"||!current{stale+=1}if !e.findings.is_empty(){affected+=1}
         for (cve,items) in &e.findings{let x=map.entry(cve.clone()).or_default();let p=strongest(items);if rank(&p)>=rank(&x.priority){x.priority=p}x.devices+=1;
             if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"nvd_cna_affected_review"|"kaspersky_advisory_review"))){x.review_devices+=1;}
             if let Some(v)=e.fixes.get(cve).filter(|v|current&&!v.is_empty()){x.fixable+=1;x.updates+=v.len();}
         }
     }
-    let all=map.len();let q=f.q.to_ascii_lowercase();
-    let ids=map.keys().cloned().collect();let infos=risk::display_lookup(&s.risk.path,&ids);
+    let ids:BTreeSet<_>=map.keys().cloned().collect();let infos=risk::display_lookup(&s.risk.path,&ids);
+    let complete=infos.len()==ids.len();
     let mut urgent=0;let mut kev_count=0;let mut cvss_scored=0;let mut epss_scored=0;let mut public_exploits=0;let mut exploit_epss=0;
-    let score=|r:&Value,k:&str|r[k]["score"].as_f64().unwrap_or(-1.0);
-    let mut rows:Vec<_>=map.into_iter().filter_map(|(id,x)|{
+    let rows=map.into_iter().map(|(id,x)|{
         let r=risk::describe(infos.get(&id),&x.priority,s.risk.exploit_epss_threshold);
         if r["priority"]=="p1"{urgent+=1}if r["kev"]==true{kev_count+=1}if !r["cvss"].is_null(){cvss_scored+=1}if !r["epss"].is_null(){epss_scored+=1}if r["public_exploit"]["status"]=="present"{public_exploits+=1}if r["public_exploit"]["combined"]==true{exploit_epss+=1}
-        (id.to_ascii_lowercase().contains(&q)&&(f.priority.is_empty()||x.priority==f.priority)&&(f.risk.is_empty()||r["priority"]==f.risk.as_str())&&(!f.kev||r["kev"]==true)&&(f.exploit.is_empty()||r["public_exploit"]["status"]==f.exploit.as_str())&&(!f.exploit_epss||r["public_exploit"]["combined"]==true)&&f.min_cvss.is_none_or(|v|score(&r,"cvss")>=v)&&f.min_epss.is_none_or(|v|r["epss_status"]=="fresh"&&score(&r,"epss")>=v)).then_some((id,x,r))
+        (id,x,r)
     }).collect();
+    (ListAggregate{key,at,rows,evaluated,affected,indexing,stale,indexed_at:snap.built_at,risk_summary:json!({"urgent":urgent,"kev":kev_count,"cvss_scored":cvss_scored,"epss_scored":epss_scored,"public_exploits":public_exploits,"exploit_epss":exploit_epss})},complete)
+}
+fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
+    let(snap,feed,devices)=current(s)?;
+    let aggregate=list_aggregate(s,&snap,list_key(s,&snap,feed,devices));
+    let q=f.q.to_ascii_lowercase();
+    let score=|r:&Value,k:&str|r[k]["score"].as_f64().unwrap_or(-1.0);
+    let mut rows:Vec<_>=aggregate.rows.iter().filter(|(id,x,r)|
+        id.to_ascii_lowercase().contains(&q)&&(f.priority.is_empty()||x.priority==f.priority)&&(f.risk.is_empty()||r["priority"]==f.risk.as_str())&&(!f.kev||r["kev"]==true)&&(f.exploit.is_empty()||r["public_exploit"]["status"]==f.exploit.as_str())&&(!f.exploit_epss||r["public_exploit"]["combined"]==true)&&f.min_cvss.is_none_or(|v|score(r,"cvss")>=v)&&f.min_epss.is_none_or(|v|r["epss_status"]=="fresh"&&score(r,"epss")>=v)
+    ).collect();
     rows.sort_by(|(ai,a,ar),(bi,b,br)|{
         let rr=risk::priority_rank(br["priority"].as_str().unwrap_or("")).cmp(&risk::priority_rank(ar["priority"].as_str().unwrap_or("")));
         let primary=match f.sort.as_str(){"devices"=>b.devices.cmp(&a.devices),"cvss"=>score(br,"cvss").total_cmp(&score(ar,"cvss")),"epss"=>score(br,"epss").total_cmp(&score(ar,"epss")),_=>rr};
         primary.then(rr).then(b.devices.cmp(&a.devices)).then(rank(&b.priority).cmp(&rank(&a.priority))).then(ai.cmp(bi))
     });
     let total=rows.len();let rows:Vec<_>=rows.into_iter().skip(f.offset).take(f.limit.clamp(1,200)).map(|(cve,x,r)|json!({"cve":cve,"priority":x.priority,"device_count":x.devices,"review_devices":x.review_devices,"fixable_devices":x.fixable,"update_count":x.updates,"risk":r})).collect();
-    Ok(json!({"items":rows,"total":total,"unique_cves":all,"unique_vulnerabilities":all,"devices":devices.len(),"evaluated":evaluated,"affected":affected,"indexing":indexing,"stale":stale,"indexed_at":snap.built_at,"risk_summary":{"urgent":urgent,"kev":kev_count,"cvss_scored":cvss_scored,"epss_scored":epss_scored,"public_exploits":public_exploits,"exploit_epss":exploit_epss},"scope":"Ubuntu/Debian APT, RPM local vendor advisories, RHEL VEX and Apple macOS/Safari and NVD application potential matches (partial coverage)"}))
+    Ok(json!({"items":rows,"total":total,"unique_cves":aggregate.rows.len(),"unique_vulnerabilities":aggregate.rows.len(),"devices":aggregate.key.devices.len(),"evaluated":aggregate.evaluated,"affected":aggregate.affected,"indexing":aggregate.indexing,"stale":aggregate.stale,"indexed_at":aggregate.indexed_at,"risk_summary":aggregate.risk_summary,"scope":"Ubuntu/Debian APT, RPM local vendor advisories, RHEL VEX and Apple macOS/Safari and NVD application potential matches (partial coverage)"}))
 }
 
 pub(super) async fn detail(State(s):State<App>,h:HeaderMap,Path(cve):Path<String>)->Api{
