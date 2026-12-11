@@ -125,8 +125,10 @@ with tempfile.TemporaryDirectory() as work:
         # rewriting role. Loss of observations or role changes cannot reopen it.
         h,ha,ht,hi=make('HEADLESS','Ubuntu 24.04','ubuntu-desktop')
         assert role(h)['role']=='workstation'
-        pending=call(h+'/patches/all',body={})
-        assert pending['status']=='awaiting_user'
+        approved=call(h+'/patches/all',body={})
+        assert approved['status']=='awaiting_user'
+        pending=call(ha+'/patches/pending',ht)
+        assert pending and pending['id']==approved['id']
         hi['agent_version']='0.8.28'
         hi['sources'].append(dict(source='agent_mode',state='ok',detail='headless_inventory_only'))
         call(ha+'/inventory',ht,hi)
