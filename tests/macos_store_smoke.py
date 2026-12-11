@@ -126,7 +126,7 @@ with tempfile.TemporaryDirectory() as work:
         call(gd+'/patches/bundle',body={'updates':[gu,gu]},status=400)
         call(gd+'/patches/bundle',body={'updates':[dict(gu,target='0.9')]},status=400)
         call(ga+'/inventory',gt,dict(generic,agent_version='0.8.22'))
-        call(gd+'/patches/bundle',body=gp,status=409)
+        call(gd+'/patches/bundle',body=gp,status=400)
         call(ga+'/inventory',gt,generic)
         gj=call(gd+'/patches/bundle',body=gp)['id'];ge=ga+'/patches/'+gj
         call(ge+'/claim',gt,{'plan':gp,'consent':False,'network_confirmed':True},status=400)
