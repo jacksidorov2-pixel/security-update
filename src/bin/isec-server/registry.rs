@@ -178,7 +178,7 @@ pub(super) async fn maintain(s:App){loop{
     tokio::select!{_=tokio::time::sleep(std::time::Duration::from_secs(3))=>{},_=s.registry.wake.notified()=>{}}
 }}
 fn assessed(e:&Entry)->bool{matches!(e.status.as_str(),"ok"|"stale"|"partial")}
-fn meta_from_row(r:&Value)->Option<DeviceMeta>{Some(DeviceMeta{id:r["id"].as_str()?.to_owned(),label:r["label"].as_str()?.to_owned(),revision:r["inventory_revision"].as_i64()?,inventory_at:r["inventory_at"].as_i64()})}
+fn meta_from_row(r:&Value)->Option<DeviceMeta>{Some(DeviceMeta{id:r["id"].as_str()?.to_owned(),label:r["label"].as_str()?.to_owned(),revision:r["inventory_revision"].as_i64()?,inventory_at:r["inventory_at"].as_i64(),workstation:r["classification"]["role"]=="workstation"})}
 pub(super) fn decorate(s:&App,rows:&mut[Value])->Value{
     let snap=snapshot(s);let feed=stamp(s);let mut unique=BTreeSet::new();let(mut evaluated,mut affected,mut total,mut refreshing)=(0,0,0,0);
     for r in rows{if r["revoked"]==true||r["approval"]!="approved"{r["cve"]=json!({"status":"not_applicable"});continue}total+=1;
@@ -225,7 +225,7 @@ fn build_list_aggregate(s:&App,snap:&Snapshot,key:ListKey,at:std::time::Instant)
     for m in devices{let Some(e)=display_entry(snap,m)else{if m.inventory_at.is_some(){indexing+=1}continue};let current=matching(snap,m,feed).is_some();if !current{indexing+=1}if !assessed(e){continue}evaluated+=1;if e.status=="stale"||!current{stale+=1}if !e.findings.is_empty(){affected+=1}
         for (cve,items) in &e.findings{let x=map.entry(cve.clone()).or_default();let p=strongest(items);if rank(&p)>=rank(&x.priority){x.priority=p}x.devices+=1;
             if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"nvd_cna_affected_review"|"kaspersky_advisory_review"))){x.review_devices+=1;}
-            if let Some(v)=e.fixes.get(cve).filter(|v|current&&!v.is_empty()){x.fixable+=1;x.updates+=v.len();}
+            if let Some(v)=e.fixes.get(cve).filter(|v|current&&m.workstation&&!v.is_empty()){x.fixable+=1;x.updates+=v.len();}
         }
     }
     let ids:BTreeSet<_>=map.keys().cloned().collect();let infos=risk::display_lookup(&s.risk.path,&ids);
