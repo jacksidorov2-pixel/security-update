@@ -200,7 +200,8 @@ fn config_arg(command:&str,mut args:impl Iterator<Item=String>,mac:bool)->Result
     let mut agent=Agent::new(read_config(&p)?)?;agent.headless=headless;
     if cfg!(target_os="macos")||headless{let parent=p.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or(Path::new("."));agent.mac_lock=Some(parent.join("inventory.lock"));}
     match command.as_str(){"once"|"once-headless"=>{if agent.approved().await?{agent.send_inventory(false).await?;agent.poll(false).await?}else{println!("Ожидает одобрения в портале.")}},"pending"=>println!("{}",serde_json::to_string_pretty(&agent.patch_pending().await?)?),"update"=>agent.local_patch(true,&p).await?,"refresh"=>agent.refresh_indexes().await?,"macos-policy"=>agent.change_major_policy().await?,"run"|"run-headless"=>{
-        println!("Background agent started (version {}, mode {})",env!("ISEC_AGENT_VERSION"),if headless{"headless inventory only"}else{"workstation"});
+        println!("Background agent started (version {})",env!("ISEC_AGENT_VERSION"));
+        if headless{println!("Linux headless inventory-only service");}
         let installed=self_update::installed_path();
         let identity=installed.as_deref().and_then(self_update::executable_identity);
         let worker=agent.clone();
