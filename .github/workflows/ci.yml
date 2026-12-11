@@ -15,6 +15,7 @@ on:
           - linux-aarch64
           - macos-arm64
           - macos-x86_64
+          - macos-all
 permissions:
   contents: read
 concurrency:
@@ -207,6 +208,8 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - run: rustup default stable
       - run: cargo test --all-targets
       - run: cargo build --bins
@@ -310,13 +313,29 @@ jobs:
           python3 tests/macos_linkage.py target/mac-next
           export PATH="$(brew --prefix openssl@3)/bin:$PATH"
           ISEC_MACOS_MANAGED_TEST=1 ISEC_MACOS_TEST_OLD="$PWD/dist-macos-$arch/isec-agent" ISEC_MACOS_TEST_NEW="$PWD/target/mac-next" python3 tests/macos_release_upgrade.py
+      # An explicit version request merged through review can publish both
+      # already-tested Mac bundles without dispatch credentials. Ordinary
+      # server-only pushes and PRs still do not publish agent artifacts.
+      - name: Check explicit macOS artifact publication request
+        id: macpublish
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          request=.github/macos-artifact-version
+          if [ ! -f "$request" ]; then exit 0; fi
+          requested="$(cat "$request")"
+          previous="$(git show "${BEFORE}:$request" 2>/dev/null || true)"
+          if [ "$requested" = "$previous" ]; then exit 0; fi
+          test "$requested" = "$(cat AGENT_VERSION)"
+          echo "requested=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.agent_target == 'macos-arm64'
+        if: github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && (inputs.agent_target == 'macos-arm64' || inputs.agent_target == 'macos-all')) || (github.event_name == 'push' && steps.macpublish.outputs.requested == 'true'))
         with:
           name: isec-agent-macos-arm64-${{ steps.macbundle.outputs.version }}
           path: dist-macos-arm64/
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.agent_target == 'macos-x86_64'
+        if: github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && (inputs.agent_target == 'macos-x86_64' || inputs.agent_target == 'macos-all')) || (github.event_name == 'push' && steps.macpublish.outputs.requested == 'true'))
         with:
           name: isec-agent-macos-x86_64-${{ steps.macbundle.outputs.version }}
           path: dist-macos-x86_64/
