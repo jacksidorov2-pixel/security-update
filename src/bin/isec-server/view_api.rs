@@ -45,7 +45,7 @@ pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):P
                 i.mac_apps.iter().filter(|a|!a.store_key().is_some_and(|k|offered.contains(k.as_str()))
                     &&!a.microsoft_update.as_ref().is_some_and(|o|offered.contains(o.app_id.as_str()))
                     &&!a.homebrew_receipt.as_ref().is_some_and(|r|offered.contains(r.key.as_str())))
-                    .map(|a|json!({"name":a.name,"bundle_id":a.bundle_id,"installed":a.observed_version(),"origin":a.origin,"store_state":a.store_catalog.as_ref().map(|o|&o.state),"manual_key":isec_update_center::inventory::macos_apps::bundle_handoff_key(a).filter(|k|isec_update_center::inventory::macos_apps::bundle_handoff_installed(i,k).is_some()),"scope":a.scope,"relative_path":a.relative_path})).collect()
+                    .map(|a|json!({"name":a.name,"bundle_id":a.bundle_id,"installed":a.observed_version(),"origin":a.origin,"store_state":a.store_catalog.as_ref().map(|o|&o.state),"manual_key":isec_update_center::inventory::macos_apps::bundle_handoff_key(a).filter(|_|isec_update_center::inventory::macos_apps::bundle_handoff_inventory(i)),"scope":a.scope,"relative_path":a.relative_path})).collect()
             }).unwrap_or_default()}else{vec![]};
             if let Some(i)=inv.as_mut(){i.apt_evidence.clear();i.rpm_advisories.clear();i.rpm_candidate_evidence.clear();if section=="inventory"{i.available.clear();i.rpm_candidate_origins.clear()}else{
                 let allowed=isec_update_center::vendor_evidence::rpm_repos(i);
