@@ -19,14 +19,14 @@ pub(super) fn classify(platform:&str,os:&str,packages:impl Iterator<Item=String>
     }}
     evidence.sort();evidence.dedup();
     let role=match (server,workstation){(true,false)=>"server",(false,true)=>"workstation",_=>"unknown"};
-    json!({"role":role,"evidence":evidence,"confidence":if role=="unknown"{"undetermined"}else{"profile"},"gui":null,"active_session":null})
+    json!({"role":role,"evidence":evidence,"confidence":if role=="unknown"{"undetermined"}else if platform=="macos"{"platform"}else{"profile"},"gui":null,"active_session":null})
 }
 fn automatic(platform:&str,inv:Option<&Inventory>,meta:Option<String>)->Value{
     if let Some(i)=inv{
         let complete=!i.sources.iter().any(|s|s.source=="inventory_limit");
         // Positive observations can conflict with one another; no negative
         // inference from a missing package or a failed scan.
-        let packages=i.packages.iter().filter(|p|matches!(p.source.as_str(),"apt"|"rpm")).map(|p|p.name.clone());
+        let packages=i.packages.iter().filter(|p|matches!(p.source.as_str(),"apt"|"rpm")&&i.sources.iter().any(|source|source.source==p.source&&source.state=="ok")).map(|p|p.name.clone());
         let mut a=classify(platform,&i.os_version,packages);a["arch"]=json!(i.arch);
         if !complete&&platform=="linux"{a["role"]=json!("unknown");a["confidence"]=json!("undetermined");}
         return a
@@ -42,6 +42,7 @@ pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
     }
     drop(rows);drop(q);
     // Existing unclaimed workstation plans must not survive reclassification.
+    c.execute("INSERT INTO audit(ts,actor,action,device_id,detail) SELECT ?1,'server','device.role.restrict',device_id,'Unclaimed workstation assignment closed during role migration: '||id FROM patch_assignments WHERE status IN ('awaiting_user','awaiting_operator') AND device_id IN (SELECT device_id FROM device_roles WHERE COALESCE(override_role,json_extract(automatic_json,'$.role'),'unknown')<>'workstation')",[now()])?;
     c.execute("UPDATE patch_assignments SET status='cancelled',updated_at=?1,message='Device role is not workstation; re-approval required' WHERE status IN ('awaiting_user','awaiting_operator') AND device_id IN (SELECT device_id FROM device_roles WHERE COALESCE(override_role,json_extract(automatic_json,'$.role'),'unknown')<>'workstation')",[now()])?;
     Ok(())
 }
