@@ -222,11 +222,16 @@ pub(super) async fn pending(State(s):State<App>,h:HeaderMap,Path(id):Path<String
     };
     let Some((job,raw,next_reminder,reminders))=row else{return Ok(Json(None))};
     let plan=decode_plan(&raw)?;if patch::is_bundle_plan(&plan){return Ok(Json(None))}
-    let manual_apps=if let Some((revision,Some(raw)))=inventory{
-        let copy=s.clone();let id=id.clone();
-        tokio::task::spawn_blocking(move||registry::manual_app_notices(&copy,&id,revision,&raw)).await.unwrap_or_default()
-    }else{vec![]};
-    Ok(Json(Some(Assignment{id:job,plan,next_reminder,reminders,manual_apps})))
+    let (manual_apps,manual_apps_pending)=if let Some((revision,Some(raw)))=inventory{
+        let copy=s.clone();let device=id.clone();let snapshot=raw.clone();
+        let cached=tokio::task::spawn_blocking(move||registry::manual_app_notices(&copy,&device,revision,&snapshot)).await.ok().flatten();
+        let notices=match cached{Some(v)=>Some(v),None=>{
+            let assessment=view_api::assess(&s,Some(raw.clone())).await;
+            serde_json::from_str::<Inventory>(&raw).ok().and_then(|i|registry::manual_app_notices_from_assessment(&i,&assessment))
+        }};
+        let pending=notices.is_none();(notices.unwrap_or_default(),pending)
+    }else{(vec![],false)};
+    Ok(Json(Some(Assignment{id:job,plan,next_reminder,reminders,manual_apps,manual_apps_pending})))
 }
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct Delivery{pub state:String}
 pub(super) async fn delivery(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>,Json(d):Json<Delivery>)->Api{
