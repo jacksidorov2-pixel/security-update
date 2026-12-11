@@ -74,17 +74,18 @@ pub(super) fn catalog(s:&App,c:&Connection,id:&str)->Result<Value,ApiError>{
     let managed=managed(c,id)?;
     let worker=managed.as_ref().map(|(h,t)|json!({"version":h.version,"arch":h.arch,"public_key":h.public_key,"supervisor":h.supervisor,"last_seen":t,"online":now().saturating_sub(*t)<=180}));
     let bootstrap_ready=published_key(s).is_ok();
-    let preflight=super::removal_api::summary(c,id)?;
+    let preflight=super::removal_api::summary(c,id)?;let removal=super::headless_removal::summary(c,id)?;
     let (platform,arch):(String,Option<String>)=c.query_row("SELECT platform,json_extract(inventory_json,'$.arch') FROM devices WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
     let manifests=trusted_currents(s);
-    let Some(m)=target_for(&manifests,&platform,managed.as_ref().map(|(h,_)|h.arch.as_str()).or(arch.as_deref()))else{return Ok(json!({"status":"not_published","managed_updater":worker,"bootstrap_ready":bootstrap_ready,"removal_preflight":preflight}))};
+    let Some(m)=target_for(&manifests,&platform,managed.as_ref().map(|(h,_)|h.arch.as_str()).or(arch.as_deref()))else{return Ok(json!({"status":"not_published","managed_updater":worker,"bootstrap_ready":bootstrap_ready,"removal_preflight":preflight,"headless_removal":removal}))};
     let reason=approval_block(c,id,m)?;
-    Ok(json!({"status":"published","manifest":m,"eligible":reason.is_none(),"reason":reason,"managed_updater":worker,"bootstrap_ready":bootstrap_ready,"removal_preflight":preflight}))
+    Ok(json!({"status":"published","manifest":m,"eligible":reason.is_none(),"reason":reason,"managed_updater":worker,"bootstrap_ready":bootstrap_ready,"removal_preflight":preflight,"headless_removal":removal}))
 }
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct Approve{sha256:String}
 /// Shared gate for both individual and fleet assignments, inside a transaction.
 /// A signed current manifest and binary are verified before entering the DB.
 fn approval_block(c:&Connection,id:&str,m:&Manifest)->Result<Option<&'static str>,ApiError>{
+    if super::headless_removal::active(c,id)?{return Ok(Some("removal_pending"))}
     let platform:Option<String>=c.query_row("SELECT platform FROM devices WHERE id=?1 AND revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved'",[id],|r|r.get(0)).optional()?;
     let Some(platform)=platform.as_deref().and_then(release::parse_platform)else{return Ok(Some("device_not_approved_linux"))};
     if platform!=m.platform{return Ok(Some("incompatible"))}
@@ -164,8 +165,8 @@ pub(super) async fn fleet(State(s):State<App>,h:HeaderMap)->Api{
         let platform:String=r.get(2)?;let arch:Option<String>=r.get(9)?;
         let target=target_for(&manifests,&platform,managed.as_ref().map(|(h,_)|h.arch.as_str()).or(arch.as_deref()));
         let block=match target{Some(m)=>approval_block(&c,&id,m)?,None=>Some("not_published")};
-        let preflight=super::removal_api::summary(&c,&id)?;
-        devices.push(json!({"removal_preflight":preflight,"id":id,"label":r.get::<_,String>(1)?,"platform":r.get::<_,String>(2)?,"revoked":revoked,"approval":r.get::<_,String>(4)?,"inventory_at":r.get::<_,Option<i64>>(5)?,"agent_version":r.get::<_,Option<String>>(6)?,"os_version":r.get::<_,Option<String>>(7)?,"reboot_required":r.get::<_,Option<i64>>(8)?.map(|v|v!=0),"managed_updater":worker,"latest_release":last_release,"last_error":last_error,"eligible":block.is_none(),"reason":block,"target_manifest":target}));
+        let preflight=super::removal_api::summary(&c,&id)?;let removal=super::headless_removal::summary(&c,&id)?;
+        devices.push(json!({"headless_removal":removal,"removal_preflight":preflight,"id":id,"label":r.get::<_,String>(1)?,"platform":r.get::<_,String>(2)?,"revoked":revoked,"approval":r.get::<_,String>(4)?,"inventory_at":r.get::<_,Option<i64>>(5)?,"agent_version":r.get::<_,Option<String>>(6)?,"os_version":r.get::<_,Option<String>>(7)?,"reboot_required":r.get::<_,Option<i64>>(8)?.map(|v|v!=0),"managed_updater":worker,"latest_release":last_release,"last_error":last_error,"eligible":block.is_none(),"reason":block,"target_manifest":target}));
     }
     Ok(Json(json!({"manifest":m,"manifests":manifests,"bootstrap_ready":published_key(&s).is_ok(),"devices":devices})))
 }
@@ -209,6 +210,7 @@ pub(super) async fn managed_poll(State(s):State<App>,h:HeaderMap,Path(id):Path<S
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct ClaimRelease{sha256:String}
 pub(super) async fn claim(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>,Json(r):Json<ClaimRelease>)->Api<Claim>{
     let mut c=db(&s)?;let tx=c.transaction()?;let platform=release::parse_platform(&device_auth(&tx,&id,&h)?).ok_or_else(||bad("unsupported managed platform"))?;expire(&tx)?;
+    if super::headless_removal::active(&tx,&id)?{return Err(conflict("Headless removal pending"))}
     let raw:Option<String>=tx.query_row("SELECT manifest FROM agent_releases WHERE device_id=?1 AND id=?2 AND status='queued'",params![id,job],|r|r.get(0)).optional()?;
     let m=decode(&raw.ok_or_else(||conflict("release no longer pending"))?)?;
     if m.sha256!=r.sha256||!release::identity_required(&m.version){return Err(conflict("release digest or identity incompatible"))}
