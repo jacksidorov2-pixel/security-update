@@ -253,6 +253,8 @@ with tempfile.TemporaryDirectory() as work:
             assert {u['target'] for u in item['updates']}=={target}
             d=next(x for x in call(ap,ADMIN)['devices'] if x['id']==reg['device_id'])
             assert d['cve']['total']==1 and d['cve']['high']==1
+            assert d['package_count']==len(inv['packages']) and d['available_count']==len(inv['available']),d
+            assert d['hostname']==inv['hostname'] and d['agent_version']==inv['agent_version'],d
         approved=call(vp+'/CVE-2025-1234/approve',ADMIN,{})
         assert approved['created']==2
         assert call(vp+'/approve-all',ADMIN,{})['already_approved']==2
