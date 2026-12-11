@@ -41,6 +41,21 @@ with tempfile.TemporaryDirectory() as work:
         w,wa,wt,wi=make('WORKSTATION','Ubuntu 24.04','ubuntu-desktop')
         u,ua,ut,ui=make('AMBIGUOUS','Ubuntu 24.04','openssh-server')
         assert [role(x)['role'] for x in (s,w,u)]==['server','workstation','unknown']
+        # New optional Linux observations use the existing protocol 1 source list.
+        ui['distro_id']='fedora'
+        ui['sources'].append(dict(source='device_observations_v1',state='ok',detail=json.dumps(dict(profile='fedora-server',ips=['10.0.0.2','2001:db8::1'],gui=True,active_session=True))))
+        call(ua+'/inventory',ut,ui)
+        detected=role(u)['automatic']
+        assert detected['role']=='server' and detected['ips']==['10.0.0.2','2001:db8::1'] and detected['gui'] is True and detected['active_session'] is True
+        ui['sources'][-1]['detail']=json.dumps(dict(ips=['127.0.0.1'],profile='fedora-workstation'))
+        call(ua+'/inventory',ut,ui)
+        assert role(u)['role']=='unknown' and role(u)['automatic'].get('ips') is None
+        ui['sources'][-1]['detail']=json.dumps(dict(ips=['10.0.0.2'],active_session=False))
+        call(ua+'/inventory',ut,ui)
+        assert role(u)['role']=='unknown' and role(u)['automatic']['active_session'] is False
+        ui['sources'].pop()
+        call(ua+'/inventory',ut,ui)
+        assert role(u)['automatic'].get('active_session') is None
         for route,agent,token in [(s,sa,st),(u,ua,ut)]:
             assert call(route+'/view/updates')['eligible_updates']==[]
             call(route+'/patches/all',body={},status=409)

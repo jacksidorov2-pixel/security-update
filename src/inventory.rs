@@ -8,6 +8,7 @@ pub mod homebrew;
 pub mod cask;
 pub mod macos_apps;
 pub mod mau;
+pub mod device_observations;
 
 /// Shared distribution gate for the read-only local Zypper diagnostic.
 pub fn zypper_distro(id:Option<&str>)->bool{zypper::distro(id)}
@@ -371,6 +372,7 @@ pub async fn collect_with_store(store_enabled:bool)->Inventory{
     match i.platform{Platform::Linux=>linux(&mut i).await,Platform::Macos=>macos(&mut i,store_enabled).await};
     let mut seen=BTreeSet::new();i.packages.retain(|p|seen.insert((p.source.clone(),p.name.clone(),p.version.clone(),p.cask_identity.clone())));i.packages.sort_by(|a,b|(&a.source,&a.name,&a.version).cmp(&(&b.source,&b.name,&b.version)));let mut seen=BTreeSet::new();i.available.retain(|p|seen.insert((p.source.clone(),p.name.clone(),p.target.clone(),p.cask_pin.clone())));
     if i.packages.len()>=MAX_PACKAGES||i.available.len()>=MAX_PACKAGES{status(&mut i,"inventory_limit","unavailable","Inventory reached record limit; list may be incomplete")}
+    device_observations::collect(&mut i).await;
     i
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn apt_parse(){assert_eq!(dpkg_rows("git:amd64\t2.0\tinstalled\tgit\t2.0\nfoo:amd64\t1.0\tconfig-files\tfoo\t1.0"),vec![("git:amd64","2.0","git","2.0")]);}#[test]fn alpine(){assert_eq!(apk_rows("P:foo-bar\nV:1.0-r0\nA:x86_64\n\n"),vec![("foo-bar".into(),"1.0-r0".into())]);}#[test]fn parse_release(){assert_eq!(os_release("ID=ubuntu\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"","PRETTY_NAME"),"Ubuntu 24.04 LTS");}}

@@ -42,6 +42,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - run: rustup default stable
       - run: cargo test --all-targets
       - run: python3 tests/apt_fixture.py
@@ -170,8 +172,21 @@ jobs:
         with:
           name: isec-server-linux-x86_64-${{ steps.bundle.outputs.server_version }}
           path: dist-server/
+      - name: Check explicit Linux artifact publication request
+        id: linuxpublish
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          request=.github/linux-artifact-version
+          if [ ! -f "$request" ]; then exit 0; fi
+          requested="$(cat "$request")"
+          previous="$(git show "${BEFORE}:$request" 2>/dev/null || true)"
+          if [ "$requested" = "$previous" ]; then exit 0; fi
+          test "$requested" = "$(cat AGENT_VERSION)"
+          echo "requested=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.agent_target == 'linux-x86_64'
+        if: github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.agent_target == 'linux-x86_64') || (github.event_name == 'push' && steps.linuxpublish.outputs.requested == 'true'))
         with:
           name: isec-agent-linux-x86_64-${{ steps.bundle.outputs.agent_version }}
           path: dist-agent/
@@ -183,6 +198,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - run: rustup default stable
       - name: Build and verify portable Linux ARM64 agent
         id: armbundle
@@ -199,8 +216,21 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           printf '%s\n' "$version" > dist-arm64/VERSION
           (cd dist-arm64 && sha256sum isec-agent VERSION > SHA256SUMS)
+      - name: Check explicit Linux artifact publication request
+        id: linuxpublish
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          request=.github/linux-artifact-version
+          if [ ! -f "$request" ]; then exit 0; fi
+          requested="$(cat "$request")"
+          previous="$(git show "${BEFORE}:$request" 2>/dev/null || true)"
+          if [ "$requested" = "$previous" ]; then exit 0; fi
+          test "$requested" = "$(cat AGENT_VERSION)"
+          echo "requested=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.agent_target == 'linux-aarch64'
+        if: github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.agent_target == 'linux-aarch64') || (github.event_name == 'push' && steps.linuxpublish.outputs.requested == 'true'))
         with:
           name: isec-agent-linux-aarch64-${{ steps.armbundle.outputs.version }}
           path: dist-arm64/

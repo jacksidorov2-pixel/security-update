@@ -2,11 +2,15 @@
 //! proves a server role. This release adds server-side classification using
 //! existing inventory, preserving wire protocol 1 and registered identities.
 use super::*;
-pub(super) fn classify(platform:&str,os:&str,packages:impl Iterator<Item=String>)->Value{
+pub(super) fn classify(platform:&str,os:&str,packages:impl Iterator<Item=String>,profile:Option<&str>)->Value{
     let os=os.to_ascii_lowercase();
     let mut server=platform=="linux"&&(os.contains("fedora server")||os.contains("(server edition)")||os.contains("ubuntu server"));
     let mut workstation=platform=="macos"||platform=="linux"&&(os.contains("fedora workstation")||os.contains("(workstation edition)")||os.contains("ubuntu desktop"));
     let mut evidence=Vec::new();
+    if platform=="linux"{match profile{
+        Some("fedora-server")=>{server=true;evidence.push("fedora_variant_server".to_owned())},
+        Some("fedora-workstation")=>{workstation=true;evidence.push("fedora_variant_workstation".to_owned())},_=>{}
+    }}
     if server{evidence.push("explicit_server_os".to_string())}
     if workstation{evidence.push(if platform=="macos"{"macos_platform"}else{"explicit_workstation_os"}.to_string())}
     if platform=="linux"{for p in packages{
@@ -27,11 +31,13 @@ fn automatic(platform:&str,inv:Option<&Inventory>,meta:Option<String>)->Value{
         // Positive observations can conflict with one another; no negative
         // inference from a missing package or a failed scan.
         let packages=i.packages.iter().filter(|p|matches!(p.source.as_str(),"apt"|"rpm")&&i.sources.iter().any(|source|source.source==p.source&&source.state=="ok")).map(|p|p.name.clone());
-        let mut a=classify(platform,&i.os_version,packages);a["arch"]=json!(i.arch);
+        let obs=isec_update_center::inventory::device_observations::read(i);
+        let mut a=classify(platform,&i.os_version,packages,obs.as_ref().and_then(|o|o.profile.as_deref()));a["arch"]=json!(i.arch);
+        if let Some(o)=obs{a["gui"]=json!(o.gui);a["active_session"]=json!(o.active_session);a["ips"]=json!(o.ips);a["ips_truncated"]=json!(o.ips_truncated);}
         if !complete&&platform=="linux"{a["role"]=json!("unknown");a["confidence"]=json!("undetermined");}
         return a
     }
-    let meta=parse_value(meta);let mut a=classify(platform,meta["os_version"].as_str().unwrap_or(""),std::iter::empty());a["arch"]=meta["arch"].clone();a
+    let meta=parse_value(meta);let mut a=classify(platform,meta["os_version"].as_str().unwrap_or(""),std::iter::empty(),None);a["arch"]=meta["arch"].clone();a
 }
 pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
     c.execute_batch("CREATE TABLE IF NOT EXISTS device_roles(device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE, automatic_json TEXT NOT NULL, override_role TEXT CHECK(override_role IN ('server','workstation','unknown')), environment TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 0, observed_revision INTEGER NOT NULL DEFAULT 0);")?;
@@ -87,12 +93,14 @@ pub(super) async fn change(State(s):State<App>,h:HeaderMap,Path(id):Path<String>
     tx.commit()?;Ok(Json(after))
 }
 #[cfg(test)]mod tests{use super::*;
-    #[test]fn conservative_profiles(){let c=|os:&str,p:Vec<&str>|classify("linux",os,p.into_iter().map(str::to_owned));
+    #[test]fn conservative_profiles(){let c=|os:&str,p:Vec<&str>|classify("linux",os,p.into_iter().map(str::to_owned),None);
         assert_eq!(c("Fedora Server 44",vec![])["role"],"server");
+        assert_eq!(classify("linux","Fedora 44",std::iter::empty(),Some("fedora-server"))["role"],"server");
+        assert_eq!(classify("linux","Fedora Workstation",std::iter::empty(),Some("fedora-server"))["role"],"unknown");
         assert_eq!(c("Ubuntu",vec!["ubuntu-server:amd64"])["role"],"server");
         assert_eq!(c("Ubuntu",vec!["ubuntu-desktop:amd64"])["role"],"workstation");
         assert_eq!(c("Fedora Server",vec!["fedora-release-workstation.noarch"])["role"],"unknown");
         assert_eq!(c("Ubuntu",vec!["openssh-server","nginx","qemu-guest-agent","gdm"])["role"],"unknown");
-        assert_eq!(classify("macos","27.2",std::iter::empty())["role"],"workstation");
+        assert_eq!(classify("macos","27.2",std::iter::empty(),None)["role"],"workstation");
     }
 }
