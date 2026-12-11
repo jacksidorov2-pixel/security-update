@@ -13,12 +13,12 @@ pub const MAX_INVENTORY_AGE: i64 = 86400;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all="lowercase")]
-pub enum PatchSource { #[default] Apt, Snap, Rpm, #[serde(rename="flatpak_system")] FlatpakSystem, #[serde(rename="flatpak_user")] FlatpakUser, Apple, #[serde(rename="homebrew_formula")] HomebrewFormula, #[serde(rename="homebrew_cask_app")] HomebrewCask, #[serde(rename="app_store_manual")] AppStoreManual, #[serde(rename="microsoft_office")] MicrosoftOffice }
+pub enum PatchSource { #[default] Apt, Snap, Rpm, #[serde(rename="flatpak_system")] FlatpakSystem, #[serde(rename="flatpak_user")] FlatpakUser, Apple, #[serde(rename="homebrew_formula")] HomebrewFormula, #[serde(rename="homebrew_cask_app")] HomebrewCask, #[serde(rename="app_store_manual")] AppStoreManual, #[serde(rename="microsoft_office")] MicrosoftOffice, #[serde(rename="macos_bundle_manual")] MacosBundleManual }
 impl PatchSource {
-    pub fn as_str(self)->&'static str{match self{Self::Apt=>"apt",Self::Snap=>"snap",Self::Rpm=>"rpm",Self::FlatpakSystem=>"flatpak_system",Self::FlatpakUser=>"flatpak_user",Self::Apple=>"apple",Self::HomebrewFormula=>"homebrew_formula",Self::HomebrewCask=>"homebrew_cask_app",Self::AppStoreManual=>"app_store_manual",Self::MicrosoftOffice=>"microsoft_office"}}
-    pub fn from_name(name:&str)->Option<Self>{match name{"apt"=>Some(Self::Apt),"snap"=>Some(Self::Snap),"rpm"=>Some(Self::Rpm),"flatpak_system"=>Some(Self::FlatpakSystem),"flatpak_user"=>Some(Self::FlatpakUser),"apple"=>Some(Self::Apple),"homebrew_formula"=>Some(Self::HomebrewFormula),"homebrew_cask_app"=>Some(Self::HomebrewCask),"app_store_manual"=>Some(Self::AppStoreManual),"microsoft_office"=>Some(Self::MicrosoftOffice),_=>None}}
+    pub fn as_str(self)->&'static str{match self{Self::Apt=>"apt",Self::Snap=>"snap",Self::Rpm=>"rpm",Self::FlatpakSystem=>"flatpak_system",Self::FlatpakUser=>"flatpak_user",Self::Apple=>"apple",Self::HomebrewFormula=>"homebrew_formula",Self::HomebrewCask=>"homebrew_cask_app",Self::AppStoreManual=>"app_store_manual",Self::MicrosoftOffice=>"microsoft_office",Self::MacosBundleManual=>"macos_bundle_manual"}}
+    pub fn from_name(name:&str)->Option<Self>{match name{"apt"=>Some(Self::Apt),"snap"=>Some(Self::Snap),"rpm"=>Some(Self::Rpm),"flatpak_system"=>Some(Self::FlatpakSystem),"flatpak_user"=>Some(Self::FlatpakUser),"apple"=>Some(Self::Apple),"homebrew_formula"=>Some(Self::HomebrewFormula),"homebrew_cask_app"=>Some(Self::HomebrewCask),"app_store_manual"=>Some(Self::AppStoreManual),"microsoft_office"=>Some(Self::MicrosoftOffice),"macos_bundle_manual"=>Some(Self::MacosBundleManual),_=>None}}
     pub fn is_flatpak(self)->bool{matches!(self,Self::FlatpakSystem|Self::FlatpakUser)}
-    pub fn is_macos(self)->bool{matches!(self,Self::Apple|Self::HomebrewFormula|Self::HomebrewCask|Self::AppStoreManual|Self::MicrosoftOffice)}
+    pub fn is_macos(self)->bool{matches!(self,Self::Apple|Self::HomebrewFormula|Self::HomebrewCask|Self::AppStoreManual|Self::MicrosoftOffice|Self::MacosBundleManual)}
     fn is_apt(&self)->bool{*self==Self::Apt}
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -160,7 +160,7 @@ pub fn flatpak_name(s:&str)->bool{
 }
 fn runtime_name(s:&str)->bool{s.split_once(':').is_some_and(|(_,r)|r.starts_with("runtime/"))}
 fn can_add_dependency(u:&Update)->bool{matches!(u.source,PatchSource::Apt|PatchSource::Rpm)||(u.source.is_flatpak()&&runtime_name(&u.name))}
-fn source_version(s:PatchSource,name:&str,v:&str)->bool{match s{PatchSource::Apt=>version(v),PatchSource::Snap=>snap_revision(v).is_some(),PatchSource::Rpm=>rpm_evr(v),PatchSource::FlatpakSystem|PatchSource::FlatpakUser=>flatpak_commit(v),PatchSource::Apple=>crate::inventory::apple::installed_valid(name,v),PatchSource::HomebrewFormula=>crate::inventory::homebrew::approved_name(name)&&crate::inventory::homebrew::version(v),PatchSource::HomebrewCask=>crate::inventory::cask::valid_name(name)&&crate::inventory::cask::version(v),PatchSource::AppStoreManual=>crate::inventory::macos_apps::manual_key(name)&&crate::inventory::macos_apps::manual_version(v),PatchSource::MicrosoftOffice=>crate::inventory::mau::app_name(name).is_some()&&crate::inventory::mau::native_version(v)}}
+fn source_version(s:PatchSource,name:&str,v:&str)->bool{match s{PatchSource::Apt=>version(v),PatchSource::Snap=>snap_revision(v).is_some(),PatchSource::Rpm=>rpm_evr(v),PatchSource::FlatpakSystem|PatchSource::FlatpakUser=>flatpak_commit(v),PatchSource::Apple=>crate::inventory::apple::installed_valid(name,v),PatchSource::HomebrewFormula=>crate::inventory::homebrew::approved_name(name)&&crate::inventory::homebrew::version(v),PatchSource::HomebrewCask=>crate::inventory::cask::valid_name(name)&&crate::inventory::cask::version(v),PatchSource::AppStoreManual=>crate::inventory::macos_apps::manual_key(name)&&crate::inventory::macos_apps::manual_version(v),PatchSource::MicrosoftOffice=>crate::inventory::mau::app_name(name).is_some()&&crate::inventory::mau::native_version(v),PatchSource::MacosBundleManual=>crate::inventory::macos_apps::bundle_handoff_valid_key(name)&&crate::inventory::macos_apps::bundle_handoff_version(v)}}
 pub fn valid_update(u:&Update)->bool{
     u.installed!=u.target && (u.source==PatchSource::HomebrewCask)==u.cask_pin.is_some() && u.cask_pin.as_ref().is_none_or(crate::inventory::cask::valid_pin) && u.rpm_pin.as_ref().is_none_or(|pin|u.source==PatchSource::Rpm&&!u.installed.is_empty()&&crate::vendor_evidence::valid_pin(pin)) && match u.source{
         PatchSource::Apt=>package_name(&u.name)&&(u.installed.is_empty()||matches!(debian_cmp(&u.target,&u.installed),Some(Ordering::Greater)))&&version(&u.target),
@@ -172,12 +172,15 @@ pub fn valid_update(u:&Update)->bool{
         PatchSource::HomebrewFormula=>crate::inventory::homebrew::approved_name(&u.name)&&crate::inventory::homebrew::version(&u.installed)&&crate::inventory::homebrew::version(&u.target),
         PatchSource::HomebrewCask=>crate::inventory::cask::upgrade(&u.name,&u.installed,&u.target),
         PatchSource::AppStoreManual=>crate::inventory::macos_apps::manual_upgrade(&u.name,&u.installed,&u.target),
-        PatchSource::MicrosoftOffice=>crate::inventory::mau::native_upgrade(&u.name,&u.installed,&u.target)
+        PatchSource::MicrosoftOffice=>crate::inventory::mau::native_upgrade(&u.name,&u.installed,&u.target),
+        PatchSource::MacosBundleManual=>crate::inventory::macos_apps::bundle_handoff_upgrade(&u.name,&u.installed,&u.target)
     }
 }
 pub fn is_store_plan(p:&Plan)->bool{
     p.updates.len()==1&&p.updates[0].source==PatchSource::AppStoreManual
 }
+pub fn is_bundle_plan(p:&Plan)->bool{p.updates.len()==1&&p.updates[0].source==PatchSource::MacosBundleManual}
+pub fn is_handoff_plan(p:&Plan)->bool{is_store_plan(p)||is_bundle_plan(p)}
 pub fn is_mau_plan(p:&Plan)->bool{p.updates.len()==1&&p.updates[0].source==PatchSource::MicrosoftOffice}
 pub fn has_major_update(p:&Plan)->bool{
     p.updates.iter().any(|u|u.source==PatchSource::Apple&&crate::inventory::apple::major_upgrade(&u.name,&u.installed,&u.target))
@@ -188,11 +191,13 @@ pub fn valid_plan(p: &Plan) -> bool {
     !p.updates.is_empty() && p.updates.len()<=MAX_PLAN
         && (!p.updates.iter().any(|u|u.source==PatchSource::AppStoreManual)||is_store_plan(p))
         && (!p.updates.iter().any(|u|u.source==PatchSource::MicrosoftOffice)||is_mau_plan(p))
+        && (!p.updates.iter().any(|u|u.source==PatchSource::MacosBundleManual)||is_bundle_plan(p))
         && (!has_major_update(p)||is_major_plan(p))
         && (!p.updates.iter().any(|u|u.source.is_macos())||p.updates.iter().all(|u|u.source.is_macos())) && p.updates.iter().all(|u|valid_update(u)&&names.insert((u.source,if u.source.is_flatpak(){u.name.split_once(':').unwrap().1}else{u.name.as_str()})))
         && p.updates.iter().filter(|u|matches!(u.source,PatchSource::Apt|PatchSource::Rpm)).map(|u|u.name.len()+u.target.len()+16).sum::<usize>()<=MAX_APT_ARG_BYTES
 }
 pub fn source_verified(i:&Inventory,source:PatchSource)->bool{
+    if source==PatchSource::MacosBundleManual{return crate::inventory::macos_apps::bundle_handoff_inventory(i)}
     if source==PatchSource::MicrosoftOffice{return crate::inventory::mau::installed_verified(i)}
     if source==PatchSource::AppStoreManual{return crate::inventory::macos_apps::manual_inventory_verified(i)}
     i.platform==(if source.is_macos(){Platform::Macos}else{Platform::Linux}) && i.sources.iter().any(|s|s.source==source.as_str()&&s.state=="ok")
@@ -213,7 +218,8 @@ fn distro_allowed(i:&Inventory,source:PatchSource)->bool{
         PatchSource::HomebrewFormula=>i.platform==Platform::Macos&&crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,8,5)),
         PatchSource::HomebrewCask=>i.platform==Platform::Macos&&crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,8,6)),
         PatchSource::AppStoreManual=>crate::inventory::macos_apps::manual_inventory_verified(i),
-        PatchSource::MicrosoftOffice=>crate::inventory::mau::installed_verified(i)
+        PatchSource::MicrosoftOffice=>crate::inventory::mau::installed_verified(i),
+        PatchSource::MacosBundleManual=>crate::inventory::macos_apps::bundle_handoff_inventory(i)
     }
 }
 pub fn supported_source(i:&Inventory,source:PatchSource)->bool{
@@ -225,7 +231,7 @@ pub fn supported_source(i:&Inventory,source:PatchSource)->bool{
         PatchSource::Apple=>["apple_updates","apple_native"].iter().all(|name|i.sources.iter().any(|s|s.source==*name&&s.state=="ok")),
         PatchSource::HomebrewFormula=>["homebrew_formula_updates","homebrew_native"].iter().all(|name|i.sources.iter().any(|s|s.source==*name&&s.state=="ok")),
         PatchSource::HomebrewCask=>["homebrew_cask_app_updates","homebrew_cask_native"].iter().all(|name|i.sources.iter().any(|s|s.source==*name&&s.state=="ok")),
-        PatchSource::AppStoreManual|PatchSource::MicrosoftOffice=>false // deliberately absent from all bulk/policy/native paths
+        PatchSource::AppStoreManual|PatchSource::MicrosoftOffice|PatchSource::MacosBundleManual=>false // deliberately absent from all bulk/policy/native paths
     }
 }
 // Debian version ordering: epoch, upstream, revision; tilde precedes every
@@ -263,6 +269,7 @@ fn cask_matches(i:&Inventory,u:&Update,v:&str)->bool{
 // Do not send expanded names to historical binaries. This is a compatibility
 // gate only; 0.8.22+ agents use the local evidence rules for any official name.
 pub fn compatible_update_name(i:&Inventory,source:PatchSource,name:&str)->bool{
+    if source==PatchSource::MacosBundleManual{return crate::inventory::macos_apps::bundle_handoff_inventory(i)}
     if crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,8,22)){return true}
     match source{
         PatchSource::HomebrewFormula=>crate::inventory::homebrew::legacy_name(name),
@@ -284,6 +291,7 @@ pub fn available_plan(i:&Inventory)->Plan{
 pub fn matches_inventory(p: &Plan, i: &Inventory) -> bool {
     if !valid_plan(p){return false}
     if is_mau_plan(p){return crate::inventory::mau::native_candidates(i).contains(&p.updates[0])}
+    if is_bundle_plan(p){let u=&p.updates[0];return crate::inventory::macos_apps::bundle_handoff_installed(i,&u.name)==Some(u.installed.as_str())}
     if is_store_plan(p){return crate::inventory::macos_apps::manual_candidates(i).contains(&p.updates[0])}
     if is_major_plan(p){return crate::inventory::apple::major_candidates(i).contains(&p.updates[0])}
     let candidates=available_plan(i);let exact:BTreeMap<_,_>=candidates.updates.iter().map(|u|((u.source,u.name.as_str()),u)).collect();
@@ -292,7 +300,7 @@ pub fn matches_inventory(p: &Plan, i: &Inventory) -> bool {
 pub fn results(p:&Plan, i:Option<&Inventory>)->Vec<PackageResult>{
     let installed=i.map(installed_map).unwrap_or_default();
     p.updates.iter().map(|u|PackageResult{source:u.source,name:u.name.clone(),before:u.installed.clone(),target:u.target.clone(),
-        after:if u.source==PatchSource::MicrosoftOffice{i.and_then(|i|crate::inventory::mau::native_installed(i,&u.name))}else if u.source==PatchSource::AppStoreManual{i.and_then(|i|crate::inventory::macos_apps::manual_installed(i,&u.name)).map(str::to_owned)}else if i.is_some_and(|i|source_verified(i,u.source)){installed.get(&(u.source.as_str(),u.name.as_str())).copied().flatten().filter(|v|source_version(u.source,&u.name,v)&&i.is_some_and(|i|cask_matches(i,u,v))).map(str::to_owned)}else{None}}).collect()
+        after:if u.source==PatchSource::MacosBundleManual{i.and_then(|i|crate::inventory::macos_apps::bundle_handoff_installed(i,&u.name)).map(str::to_owned)}else if u.source==PatchSource::MicrosoftOffice{i.and_then(|i|crate::inventory::mau::native_installed(i,&u.name))}else if u.source==PatchSource::AppStoreManual{i.and_then(|i|crate::inventory::macos_apps::manual_installed(i,&u.name)).map(str::to_owned)}else if i.is_some_and(|i|source_verified(i,u.source)){installed.get(&(u.source.as_str(),u.name.as_str())).copied().flatten().filter(|v|source_version(u.source,&u.name,v)&&i.is_some_and(|i|cask_matches(i,u,v))).map(str::to_owned)}else{None}}).collect()
 }
 pub fn inventory_verified(i:&Inventory)->bool{source_verified(i,PatchSource::Apt)}
 pub fn plan_verified(p:&Plan,i:&Inventory)->bool{p.updates.iter().all(|u|source_verified(i,u.source))}
@@ -305,7 +313,7 @@ pub fn report_status(p:&Plan,r:&Report)->Option<&'static str>{
         if !seen.insert((x.source,&x.name))||x.after.as_ref().is_some_and(|v|!source_version(x.source,&x.name,v))||!exact.get(&(x.source,x.name.as_str())).is_some_and(|u|u.installed==x.before&&u.target==x.target){return None}
     }
     // Manual App Store success is derived only from later authenticated inventory.
-    if is_store_plan(p){return (r.exit_code.is_none()&&r.reboot_required!=Some(true)).then_some("manual_review")}
+    if is_handoff_plan(p){return (r.exit_code.is_none()&&r.reboot_required!=Some(true)).then_some("manual_review")}
     let all=r.inventory_verified&&r.packages.iter().all(|x|x.after.as_ref()==Some(&x.target));
     if is_mau_plan(p){
         if r.reboot_required==Some(true){return None}
@@ -325,6 +333,7 @@ pub fn report_status(p:&Plan,r:&Report)->Option<&'static str>{
 pub fn matches_installed(p:&Plan,i:&Inventory)->bool{
     if !valid_plan(p)||p.updates.iter().any(|u|!distro_allowed(i,u.source)||!compatible_update_name(i,u.source,&u.name)){return false}
     if is_mau_plan(p){let u=&p.updates[0];return crate::inventory::mau::native_installed(i,&u.name).as_deref()==Some(u.installed.as_str())}
+    if is_bundle_plan(p){let u=&p.updates[0];return crate::inventory::macos_apps::bundle_handoff_installed(i,&u.name)==Some(u.installed.as_str())}
     if is_store_plan(p){let u=&p.updates[0];return crate::inventory::macos_apps::manual_installed(i,&u.name)==Some(u.installed.as_str())}
     let installed=installed_map(i);
     p.updates.iter().all(|u|source_verified(i,u.source)&&(!matches!(u.source,PatchSource::HomebrewFormula|PatchSource::HomebrewCask)||u.name.split_once(':').is_some_and(|(arch,_)|arch==i.arch))&&{
