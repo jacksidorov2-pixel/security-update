@@ -20,6 +20,7 @@ fn published_digest(s:&App,sha:&str)->Result<Manifest,ApiError>{
 pub(super) async fn script()->impl IntoResponse{
     let linux=include_str!("../../../deploy/install-agent.sh")
         .replace("@@USER_UNIT@@",include_str!("../../../deploy/isec-agent.service").trim_end())
+        .replace("@@HEADLESS_UNIT@@",include_str!("../../../deploy/isec-agent-headless.service").trim_end())
         .replace("@@SUPERVISOR@@",include_str!("../../../deploy/isec-agent-supervisor.sh").trim_end())
         .replace("@@UPDATER_UNIT@@",include_str!("../../../deploy/isec-agent-updater.service").trim_end())
         .replace("@@UPDATER_TIMER@@",include_str!("../../../deploy/isec-agent-updater.timer").trim_end());

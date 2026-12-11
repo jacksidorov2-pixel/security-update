@@ -19,7 +19,7 @@ type Error=Box<dyn std::error::Error+Send+Sync>;
 #[path="isec-agent/flatpak_native.rs"] mod flatpak_native;
 #[path="isec-agent/self_update.rs"] mod self_update;
 #[derive(Clone)]
-struct Agent{config:AgentConfig,client:Client,base:String,inventory_gate:std::sync::Arc<tokio::sync::Mutex<()>>,mac_lock:Option<PathBuf>}
+struct Agent{config:AgentConfig,client:Client,base:String,inventory_gate:std::sync::Arc<tokio::sync::Mutex<()>>,mac_lock:Option<PathBuf>,headless:bool}
 impl Agent {
     fn new(config:AgentConfig)->Result<Self,Error>{
         let u=Url::parse(&config.server)?;let loopback=matches!(u.host_str(),Some("localhost"|"127.0.0.1"|"[::1]"));
@@ -28,7 +28,7 @@ impl Agent {
         if !(15..=300).contains(&config.interval_seconds)||!(60..=86400).contains(&config.inventory_interval_seconds){return Err("poll interval 15–300s; inventory 60–86400s".into())}
         let mut builder=Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(90)).redirect(reqwest::redirect::Policy::none());
         if let Some(path)=&config.ca_certificate{let pem=std::fs::read(path)?;builder=builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?)}
-        let base=format!("{}/api/v1/agent/{}",config.server.trim_end_matches('/'),config.device_id);Ok(Self{config,client:builder.build()?,base,inventory_gate:Default::default(),mac_lock:None})
+        let base=format!("{}/api/v1/agent/{}",config.server.trim_end_matches('/'),config.device_id);Ok(Self{config,client:builder.build()?,base,inventory_gate:Default::default(),mac_lock:None,headless:false})
     }
     async fn call<T:DeserializeOwned,B:Serialize+?Sized>(&self,method:Method,path:&str,body:Option<&B>)->Result<T,Error>{
         let mut r=self.client.request(method,format!("{}{}",self.base,path)).bearer_auth(&self.config.token);if let Some(b)=body{r=r.json(b)};let resp=r.send().await?;let status=resp.status();if !status.is_success(){return Err(format!("server returned HTTP {status}").into())}Ok(resp.json().await?)
@@ -70,8 +70,15 @@ impl Agent {
                 eprintln!("macOS inventory source {}: {} ({})",source.source,source.state,source.detail);
             }}
         }
+        if self.headless{
+            // The marker is a mode/capability, not an inferred device role.
+            // Never omit it or downgrade the local service to workstation mode.
+            snapshot.sources.retain(|s|s.source!="agent_mode");
+            if snapshot.sources.len()>=40{return Err("No room for mandatory headless mode observation".into())}
+            snapshot.sources.push(isec_update_center::SourceStatus{source:"agent_mode".into(),state:"ok".into(),detail:"headless_inventory_only".into()});
+        }
         self.post_snapshot(&snapshot,false).await?;
-        if ask {match self.ask_major_if_needed(&mut snapshot).await{Ok(true)=>self.post_snapshot(&snapshot,false).await?,Ok(false)=>{},Err(e)=>eprintln!("macOS compatibility question unavailable: {e}")}}
+        if ask&&!self.headless {match self.ask_major_if_needed(&mut snapshot).await{Ok(true)=>self.post_snapshot(&snapshot,false).await?,Ok(false)=>{},Err(e)=>eprintln!("macOS compatibility question unavailable: {e}")}}
         Ok(())
     }
     async fn finish(&self,lease:&Lease,outcome:Outcome,code:Option<i32>,message:&str)->Result<(),Error>{let r=JobResult{nonce:lease.nonce.clone(),outcome,exit_code:code,message:message.into()};let path=format!("/jobs/{}/result",lease.id);let mut last=None;for delay in [0,2,5,10]{if delay>0{sleep(Duration::from_secs(delay)).await}let response:Result<Value,Error>=self.call(Method::POST,&path,Some(&r)).await;match response{Ok(_)=>return Ok(()),Err(e)=>last=Some(e)}}Err(last.unwrap_or_else(||"result delivery failed".into()))}
@@ -181,10 +188,20 @@ fn config_arg(command:&str,mut args:impl Iterator<Item=String>,mac:bool)->Result
         let identity=std::hint::black_box(concat!("\0ISEC-AGENT-IDENTITY-V1:",env!("ISEC_AGENT_VERSION"),"\0"));
         let v=identity.strip_prefix(isec_update_center::release::IDENTITY_PREFIX).and_then(|v|v.strip_suffix('\0')).ok_or("invalid embedded agent identity")?;
         println!("{v}");return Ok(())
-    }if command=="inventory-json"{unprivileged()?;let store=match args.next().as_deref(){None=>true,Some("--no-store-catalog") if args.next().is_none()=>false,_=>return Err("unexpected arguments".into())};println!("{}",serde_json::to_string(&inventory::collect_with_store(store).await)?);return Ok(())}if command=="managed-health"{if args.next().is_some(){return Err("managed-health accepts no arguments".into())}return self_update::health()}if command=="managed-migrate"{if args.next().is_some(){return Err("managed-migrate accepts no arguments".into())}return self_update::migrate_legacy()}if command=="managed-update"{if args.next().is_some(){return Err("managed-update accepts no arguments".into())}return self_update::managed().await}if command=="help"||command=="--help"{println!("isec-agent enroll --server https://updates.example.internal --config /path/to/agent.json\nisec-agent run|once|pending|update|refresh|macos-policy --config /path/to/agent.json\ninventory-json [--no-store-catalog]\nmanaged-update (root system service only)\nplan-native-zypper --stdin-plan (local root, dry-run only)\nAPT/Snap/RPM/Flatpak/Apple softwareupdate installation requires explicit local consent and native authentication.");return Ok(())}if command=="apply-native-apple"{return macos_native::apply(args).await}if command=="apply-native-apt"{return native::apply_native(args).await}if command=="plan-native-rpm"{return native::plan_rpm(args).await}if command=="plan-native-zypper"{return native::plan_zypper(args).await}if command=="plan-native-flatpak"{return native::plan_flatpak(args).await}if command=="enroll"{unprivileged()?;return enroll(args).await}if !matches!(command.as_str(),"run"|"once"|"pending"|"update"|"refresh"|"macos-policy"){return Err("unknown command".into())}let p=config_arg(&command,args,cfg!(target_os="macos"))?;unprivileged()?;let mut agent=Agent::new(read_config(&p)?)?;
-    if cfg!(target_os="macos"){let parent=p.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or(Path::new("."));agent.mac_lock=Some(parent.join("inventory.lock"));}
-    match command.as_str(){"once"=>{if agent.approved().await?{agent.send_inventory(false).await?;agent.poll(false).await?}else{println!("Ожидает одобрения в портале.")}},"pending"=>println!("{}",serde_json::to_string_pretty(&agent.patch_pending().await?)?),"update"=>agent.local_patch(true,&p).await?,"refresh"=>agent.refresh_indexes().await?,"macos-policy"=>agent.change_major_policy().await?,"run"=>{
+    }if command=="inventory-json"{unprivileged()?;let store=match args.next().as_deref(){None=>true,Some("--no-store-catalog") if args.next().is_none()=>false,_=>return Err("unexpected arguments".into())};println!("{}",serde_json::to_string(&inventory::collect_with_store(store).await)?);return Ok(())}if command=="managed-health"{if args.next().is_some(){return Err("managed-health accepts no arguments".into())}return self_update::health()}if command=="managed-migrate"{if args.next().is_some(){return Err("managed-migrate accepts no arguments".into())}return self_update::migrate_legacy()}if command=="managed-update"{if args.next().is_some(){return Err("managed-update accepts no arguments".into())}return self_update::managed().await}if command=="help"||command=="--help"{println!("isec-agent enroll --server https://updates.example.internal --config /path/to/agent.json\nisec-agent run|once|pending|update|refresh|macos-policy --config /path/to/agent.json\nisec-agent run-headless|once-headless --config /path/to/agent.json (Linux inventory and scan only)\ninventory-json [--no-store-catalog]\nmanaged-update (root system service only)\nplan-native-zypper --stdin-plan (local root, dry-run only)\nAPT/Snap/RPM/Flatpak/Apple softwareupdate installation requires explicit local consent and native authentication.");return Ok(())}if command=="apply-native-apple"{return macos_native::apply(args).await}if command=="apply-native-apt"{return native::apply_native(args).await}if command=="plan-native-rpm"{return native::plan_rpm(args).await}if command=="plan-native-zypper"{return native::plan_zypper(args).await}if command=="plan-native-flatpak"{return native::plan_flatpak(args).await}if command=="enroll"{unprivileged()?;return enroll(args).await}if !matches!(command.as_str(),"run"|"once"|"pending"|"update"|"refresh"|"macos-policy"|"run-headless"|"once-headless"){return Err("unknown command".into())}
+    let headless=matches!(command.as_str(),"run-headless"|"once-headless");
+    if headless&&!cfg!(target_os="linux"){return Err("headless service is Linux only".into())}
+    let p=config_arg(&command,args,cfg!(target_os="macos"))?;unprivileged()?;
+    // The dedicated installation never runs the workstation flow, even if an
+    // administrator accidentally invokes the ordinary command with its config.
+    if !headless&&p.canonicalize().is_ok_and(|v|v==Path::new("/var/lib/isec-agent-headless/.config/isec-update/agent.json")){
+        return Err("use run-headless or once-headless for the dedicated service".into())
+    }
+    let mut agent=Agent::new(read_config(&p)?)?;agent.headless=headless;
+    if cfg!(target_os="macos")||headless{let parent=p.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or(Path::new("."));agent.mac_lock=Some(parent.join("inventory.lock"));}
+    match command.as_str(){"once"|"once-headless"=>{if agent.approved().await?{agent.send_inventory(false).await?;agent.poll(false).await?}else{println!("Ожидает одобрения в портале.")}},"pending"=>println!("{}",serde_json::to_string_pretty(&agent.patch_pending().await?)?),"update"=>agent.local_patch(true,&p).await?,"refresh"=>agent.refresh_indexes().await?,"macos-policy"=>agent.change_major_policy().await?,"run"|"run-headless"=>{
         println!("Background agent started (version {})",env!("ISEC_AGENT_VERSION"));
+        if headless{println!("Linux headless inventory-only service");}
         let installed=self_update::installed_path();
         let identity=installed.as_deref().and_then(self_update::executable_identity);
         let worker=agent.clone();
@@ -196,12 +213,12 @@ fn config_arg(command:&str,mut args:impl Iterator<Item=String>,mac:bool)->Result
             loop{
                 match worker.approved().await{
                     Ok(true)=>{
-                        if let Err(e)=worker.poll(true).await{eprintln!("Polling failed: {e}")}
+                        if let Err(e)=worker.poll(!worker.headless).await{eprintln!("Polling failed: {e}")}
                         let t=now();
                         let stamp=if cfg!(target_os="macos"){tokio::task::spawn_blocking(inventory::macos_apps::bundle_change_stamp).await.ok().flatten()}else{None};
                         let changed=stamp.is_some()&&stamp!=last_bundle_stamp;
                         if changed||t.saturating_sub(last)>=worker.config.inventory_interval_seconds as i64{
-                            match worker.send_inventory(true).await{
+                            match worker.send_inventory(!worker.headless).await{
                                 Ok(())=>{last=t;last_bundle_stamp=stamp;},
                                 Err(e)=>eprintln!("Inventory failed: {e}")
                             }
@@ -214,10 +231,12 @@ fn config_arg(command:&str,mut args:impl Iterator<Item=String>,mac:bool)->Result
             }
         });
         loop{
-            if installed.as_deref().is_some_and(|p|self_update::replaced(p,identity)){println!("Agent binary replaced; restarting user service");std::process::exit(75)}
-            match agent.approved().await{
-                Ok(true)=>{if let Err(e)=agent.local_patch(false,&p).await{eprintln!("Native patch interaction failed: {e}")}},
-                Ok(false)=>println!("Ожидает одобрения в портале."),Err(e)=>eprintln!("Connection failed: {e}")
+            if installed.as_deref().is_some_and(|p|self_update::replaced(p,identity)){println!("Agent binary replaced; restarting {}",if headless{"system service"}else{"user service"});std::process::exit(75)}
+            if !headless{
+                match agent.approved().await{
+                    Ok(true)=>{if let Err(e)=agent.local_patch(false,&p).await{eprintln!("Native patch interaction failed: {e}")}},
+                    Ok(false)=>println!("Ожидает одобрения в портале."),Err(e)=>eprintln!("Connection failed: {e}")
+                }
             }
             sleep(Duration::from_secs(agent.config.interval_seconds)).await;
         }

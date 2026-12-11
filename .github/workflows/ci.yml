@@ -54,6 +54,9 @@ jobs:
       - run: cargo build --bins
       - run: python3 tests/smoke.py
       - run: python3 tests/roles_smoke.py
+      - name: Verify actual unprivileged Linux headless systemd service
+        run: python3 tests/headless_service_smoke.py
+        timeout-minutes: 6
       - run: python3 tests/policy_smoke.py
       - run: python3 tests/risk_smoke.py
       - name: Verify live public exploit metadata catalog

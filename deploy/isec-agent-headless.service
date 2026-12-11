@@ -1,0 +1,30 @@
+[Unit]
+Description=ISEC headless server inventory and scan agent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=isec-agent-headless
+Group=isec-agent-headless
+WorkingDirectory=/var/lib/isec-agent-headless
+Environment=HOME=/var/lib/isec-agent-headless
+ExecStart=/usr/local/bin/isec-agent run-headless --config /var/lib/isec-agent-headless/.config/isec-update/agent.json
+Restart=on-failure
+RestartSec=15
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/isec-agent-headless
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
