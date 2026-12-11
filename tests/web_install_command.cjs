@@ -6,10 +6,11 @@ const slice=(a,b)=>{const start=src.indexOf(a),end=src.indexOf(b,start+1);assert
 const controls=Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],{value:'',textContent:'',disabled:false,hidden:false,open:false,addEventListener(n,f){this[n]=f},reset(){},showModal(){this.open=true},focus(){},select(){}}]));
 const submit={disabled:false},form=controls['enroll-keys-form'];form.querySelector=()=>submit;
 const requests=[],clipboard=[];
+const shellStub="set -euo pipefail\ncurl(){ printf '%s' fixture; }\nsudo(){ local data; data=$(cat); [[ $data == fixture ]] || return 1; printf '%s\\n' \"$@\"; }\n";
 const context=vm.createContext({assert,URL,console,controls,form,submit,requests,clipboard,location:{href:'https://updates.example:9443/'},
   navigator:{clipboard:{writeText:async v=>clipboard.push(v)}},
   FormData:class{get(k){return {label:'pilot',ttl_minutes:'60',max_uses:'1'}[k]}has(){return false}},
-  cp});
+  cp,shellStub});
 const code=slice('function defaultAgentOrigin()',"$('enroll-open')")+slice("$('enroll-keys-open').addEventListener",'let mainSection=');
 vm.runInContext(`
 const $=id=>{assert.ok(controls[id],id);return controls[id]};
@@ -29,11 +30,8 @@ function loadEnrollmentKeys(){}
  assert.ok(buildInstallCommand('https://[2001:db8::1]:8443',key,'headless').includes("'https://[2001:db8::1]:8443/install.sh'"));
  // Execute the generated shell pipeline with harmless local function stubs:
  // confirm exact argv and stdin, never call curl, sudo, or the real installer.
- const shell=String.raw\`curl(){ printf '%s' fixture; }
-sudo(){ local data; data=$(cat); [[ $data == fixture ]] || return 1; printf '%s\\\\n' "$@"; }
-\`;
  for(const [command,mode] of [[ordinary,false],[headless,true]]){
-   const got=cp.execFileSync('bash',['-c','set -euo pipefail\\n'+shell+command],{encoding:'utf8'}).trim().split('\\n');
+   const got=cp.execFileSync('bash',['-c',shellStub+command],{encoding:'utf8'}).trim().split('\\n');
    assert.deepEqual(got,['bash','-s','--',...(mode?['--headless']:[]),url,key]);
  }
  controls['enroll-keys-open'].click();
