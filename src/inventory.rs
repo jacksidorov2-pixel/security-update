@@ -328,14 +328,22 @@ async fn macos(i:&mut Inventory,store_enabled:bool){
     apple::collect_installed(i).await;
     // Preserve the first minimal snapshot flow. The full scan obtains the
     // old Homebrew receipt targets before classifying actual app bundles.
-    // Apple can spend up to three minutes querying its own catalogue.
-    // Run independently of Homebrew so the full scan stays inside 600 s.
+    // Read bundle metadata, both Brew prefixes and Apple concurrently.
+    // Bounded optional verification leaves room inside the 600 s scan.
     let mut apple_inventory=i.clone();apple_inventory.sources.clear();
-    let (brew,())=tokio::join!(homebrew::collect(i),apple::collect_updates(&mut apple_inventory));
+    let (brew,(),apps)=tokio::join!(homebrew::collect(i),apple::collect_updates(&mut apple_inventory),macos_apps::scan());
     i.sources.extend(apple_inventory.sources);
     for a in apple_inventory.available{if i.available.len()<MAX_PACKAGES{i.available.push(a)}}
-    macos_apps::collect(i,&brew,store_enabled).await;
-    mau::collect(i).await;
+    macos_apps::finish(i,&brew,store_enabled,apps).await;
+    // MAU is an optional catalogue, not a prerequisite for sending fresh
+    // bundle versions. Commit its evidence only as a consistent whole.
+    let mut office=i.clone();
+    if timeout(Duration::from_secs(150),mau::collect(&mut office)).await.is_ok(){
+        *i=office;
+    }else{
+        status(i,mau::INSTALLED,"unavailable","Microsoft AutoUpdate verification exceeded its time budget");
+        status(i,mau::CATALOG,"unavailable","Microsoft AutoUpdate catalogue exceeded its time budget");
+    }
 }
 pub async fn identity()->Inventory{
     let platform=if cfg!(target_os="macos"){Platform::Macos}else{Platform::Linux};

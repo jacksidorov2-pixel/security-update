@@ -195,7 +195,7 @@ impl Scope{
         }).await.map_err(|_|"Homebrew command timed out")?;
         result.map_err(str::to_owned)
     }
-    pub async fn snapshot(self)->Result<Snapshot,String>{
+    async fn base_snapshot(self)->Result<(Snapshot,Value),String>{
         let raw:Value=serde_json::from_str(&self.read(&["info","--json=v2","--installed"],55).await?).map_err(|_|"Invalid Homebrew inventory JSON")?;
         let native=self.arch==std::env::consts::ARCH;
         // Query the documented native leaves list, including Cask users.
@@ -210,38 +210,75 @@ impl Scope{
             }
         }
         snapshot.native_ok=native&&snapshot.updates_ok&&leaves.is_some();
-        if native{super::cask::enrich(self,&raw,&mut snapshot).await;}
+        Ok((snapshot,raw))
+    }
+    // Local transaction verification retains the original strict full snapshot.
+    pub async fn snapshot(self)->Result<Snapshot,String>{
+        let (mut snapshot,raw)=self.base_snapshot().await?;
+        if self.arch==std::env::consts::ARCH{super::cask::enrich(self,&raw,&mut snapshot).await;}
         Ok(snapshot)
     }
+    // Inventory must not lose installed receipts just because optional Cask
+    // bundle verification exceeds its budget. Never promote unfinished evidence.
+    async fn inventory_snapshot(self)->Result<(Snapshot,bool),String>{
+        let (snapshot,raw)=self.base_snapshot().await?;
+        if self.arch!=std::env::consts::ARCH{return Ok((snapshot,true))}
+        let (snapshot,complete)=bounded_enrichment(snapshot,Duration::from_secs(45),|mut enriched|async move{
+            super::cask::enrich(self,&raw,&mut enriched).await;
+            enriched
+        }).await;
+        Ok((snapshot,complete))
+    }
+}
+async fn bounded_enrichment<F,Fut>(base:Snapshot,budget:Duration,enrich:F)->(Snapshot,bool)
+where F:FnOnce(Snapshot)->Fut,Fut:std::future::Future<Output=Snapshot>{
+    match timeout(budget,enrich(base.clone())).await{
+        Ok(enriched)=>(enriched,true),
+        Err(_)=>(base,false),
+    }
+}
+async fn scan_scope(scope:Scope)->Option<Result<(Snapshot,bool),String>>{
+    if !Path::new(scope.brew).is_file(){return None}
+    Some(match timeout(Duration::from_secs(190),scope.inventory_snapshot()).await{
+        Ok(result)=>result,
+        Err(_)=>Err("Homebrew inventory exceeded its time budget".into()),
+    })
 }
 pub(super) async fn collect(i:&mut Inventory)->Vec<super::macos_apps::BrewPath>{
     use super::status;
     let mut native_seen=false;let mut native_ok=false;let mut native_updates=false;let mut native_ready=false;
-    let mut paths=vec![];let mut cask_native=false;let mut all_ok=true;let mut any=false;let mut casks_ok=true;
-    for scope in SCOPES{
-        if !Path::new(scope.brew).is_file(){continue}
+    let mut paths=vec![];let mut cask_native=false;let mut cask_evidence=false;let mut all_ok=true;let mut any=false;let mut casks_ok=true;
+    // The two read-only prefixes are independent; do not make a working
+    // native prefix wait for a missing/broken Rosetta prefix.
+    let (arm,intel)=tokio::join!(scan_scope(SCOPES[0]),scan_scope(SCOPES[1]));
+    for (scope,result) in SCOPES.into_iter().zip([arm,intel]){
+        let Some(result)=result else{continue};
         any=true;let native=scope.arch==std::env::consts::ARCH;
         if native{native_seen=true}
         let tag=if scope.arch=="aarch64"{"homebrew_arm64"}else{"homebrew_intel"};
-        match timeout(Duration::from_secs(190),scope.snapshot()).await{
-            Ok(Ok(s))=>{
-                if native{native_ok=true;native_updates=s.updates_ok;native_ready=s.native_ok;cask_native=s.cask_native_ok}
+        match result{
+            Ok((s,enriched))=>{
+                if native{native_ok=true;native_updates=s.updates_ok;native_ready=s.native_ok;cask_native=s.cask_native_ok;cask_evidence=enriched}
                 if !s.updates_ok{casks_ok=false}
                 for p in &s.packages{if i.packages.len()<MAX_PACKAGES{i.packages.push(p.clone())}}
                 for a in &s.available{if i.available.len()<MAX_PACKAGES{i.available.push(a.clone())}}
                 for p in s.packages.iter().filter(|p|p.source==CASK).take(super::macos_apps::MAX_APPS){
                     paths.extend(super::macos_apps::brew_paths(Path::new(scope.prefix),&p.name,&p.version));
                 }
-                status(i,tag,if s.updates_ok{"ok"}else{"unavailable"},"Installed Formula/Cask receipts and local offered versions; prefix-scoped");
+                status(i,tag,if s.updates_ok{"ok"}else{"unavailable"},if s.updates_ok{"Installed Formula/Cask receipts and local offered versions; prefix-scoped"}else{"Installed receipts collected; Homebrew outdated query unavailable or unrecognized"});
             },
-            _=>{all_ok=false;casks_ok=false;status(i,tag,"unavailable","Homebrew inventory failed or timed out")}
+            Err(e)=>{all_ok=false;casks_ok=false;
+                // Only internally authored, non-secret error categories from the adapter.
+                let detail=if valid_text(&e,300){e.as_str()}else{"Homebrew inventory failed"};
+                status(i,tag,"unavailable",detail)
+            }
         }
     }
     status(i,FORMULA,if native_ok{"ok"}else if any{"unavailable"}else{"not_supported"},"Native active formula versions; retained kegs separately; other prefix review-only");
     status(i,"homebrew_formula_updates",if native_updates{"ok"}else if native_seen{"unavailable"}else{"not_supported"},"Homebrew outdated JSON; no forced update or greedy Cask scan");
     status(i,"homebrew_native",if native_ready{"ok"}else if native_seen{"unavailable"}else{"not_supported"},"Pilot: core CLI formula, explicit local consent, no dependency changes; Formula only");
     status(i,CASK,if !any{"not_supported"}else if all_ok{"ok"}else{"unavailable"},"Homebrew Cask receipts, may differ from self-updated app bundle");
-    status(i,super::cask::APP,if native_ok{"ok"}else if native_seen{"unavailable"}else{"not_supported"},"Native Cask receipt and matching bundle metadata/signing identity; full signature checked during installation");
+    status(i,super::cask::APP,if native_ok&&cask_evidence{"ok"}else if native_seen{"unavailable"}else{"not_supported"},if native_ok&&!cask_evidence{"Installed Cask receipts retained; optional bundle evidence exceeded its budget"}else{"Native Cask receipt and matching bundle metadata/signing identity; full signature checked during installation"});
     for tag in ["homebrew_cask_app_updates","homebrew_cask_native"]{status(i,tag,if cask_native{"ok"}else if native_seen{"unavailable"}else{"not_supported"},"App-only Cask pilot, exact signed bundle and archive evidence; no privileged installers");}
     status(i,"homebrew_cask_updates",if !any{"not_supported"}else if casks_ok{"ok"}else{"unavailable"},"Cask catalogue including review-only receipts; no greedy/latest");
     paths.retain(|r|i.packages.iter().any(|p|p.source==CASK&&p.name==r.receipt.key&&p.version==r.receipt.version));
@@ -297,6 +334,17 @@ mod tests{
         r["formulae"][0]["dependencies"]=json!(["dep"]);
         let (_,f,c)=parse_installed("aarch64",&r,&leaves).unwrap();
         assert!(parse_updates("aarch64",&r,&offer,&f,&c,true).unwrap().1.is_empty());
+    }
+    #[tokio::test]async fn slow_cask_enrichment_preserves_receipts_and_review_offers(){
+        let (raw,o)=fixture();let s=parse(&raw,&o,true);
+        let before=s.packages.clone();let offers=s.available.clone();
+        let (out,complete)=bounded_enrichment(s,Duration::from_millis(5),|mut x|async move{
+            x.packages.clear();x.available.clear();x.cask_native_ok=true;
+            std::future::pending::<()>().await;x
+        }).await;
+        assert!(!complete);assert!(!out.cask_native_ok);assert_eq!(out.packages,before);assert_eq!(out.available,offers);
+        assert!(out.packages.iter().any(|p|p.source==CASK));
+        let (_,complete)=bounded_enrichment(out,Duration::from_secs(1),|x|async{x}).await;assert!(complete);
     }
     #[test]fn exact_post_inventory_detects_extra_changes(){
         let (raw,o)=fixture();let s=parse(&raw,&o,true);let u=&s.safe[0];let mut after=s.clone();
