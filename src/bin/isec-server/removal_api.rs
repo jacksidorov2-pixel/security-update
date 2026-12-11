@@ -50,6 +50,7 @@ pub(super) async fn create(State(s):State<App>,h:HeaderMap,Json(input):Json<Requ
     let mut c=db(&s)?;let tx=c.transaction()?;expire(&tx)?;
     let mut results=Vec::new();let mut created=0;
     for id in ids{
+        if super::headless_removal::active(&tx,&id)?{results.push(json!({"device_id":id,"status":"already_pending"}));continue}
         if !capability(&tx,&id)?{results.push(json!({"device_id":id,"status":"unsupported"}));continue}
         let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM removal_preflights WHERE device_id=?1 AND status IN ('queued','running'))",[&id],|r|r.get(0))?;
         if active{results.push(json!({"device_id":id,"status":"already_pending"}));continue}
