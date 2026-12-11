@@ -368,9 +368,11 @@ def verify_managed_update(root, ca, http, https, device, tls):
                 input='REMOVE '+device['device_id']+'\n',text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=240)
             print(result.stdout[-5000:],flush=True)
             assert result.returncode==0,result.stdout
-            for item in (installed,payload,previous,good,installed_supervisor,unit,timer,headless,protected/'agent-updater.json',recovery,removal_state,user_cfg):
+            for item in (installed,payload,previous,good,installed_supervisor,unit,timer,headless,protected/'agent-updater.json',recovery,removal_state):
                 assert not os.path.lexists(item),f'removal left {item}'
-            assert marker.is_file() and local_pub.is_file() and (home/'keep').is_file()
+            assert marker.is_file() and local_pub.is_file()
+            sudo('test','!','-e',user_cfg)
+            sudo('test','-f',home/'keep')
             assert subprocess.run(['getent','passwd',account],capture_output=True).returncode==0
             for name in (headless.name,timer.name,unit.name):
                 assert subprocess.run(['systemctl','is-active','--quiet',name]).returncode!=0
