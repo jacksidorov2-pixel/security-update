@@ -41,6 +41,34 @@ pub(super) fn cached_assessment(s:&App,id:&str,revision:i64,inventory_digest:Opt
     if (entry.revision!=revision&&(inventory_digest.is_none()||entry.inventory_digest!=inventory_digest))||entry.feed!=scoped(&stamp(s),&entry.vendor)||now().saturating_sub(entry.calculated_at)>=300||entry.status=="feed_unavailable"{return None}
     Some(entry.assessment.clone())
 }
+// Notices are informational, independent of the approved installation plan.
+fn direct_app_notices(i:&Inventory,assessment:&Value)->Vec<patch::ManualAppNotice>{
+    use isec_update_center::inventory::macos_apps::{Origin,Scope};
+    if i.platform!=Platform::Macos{return vec![]}
+    let mut identities=BTreeMap::<(&str,&str),usize>::new();
+    for a in &i.mac_apps{if let Some(v)=a.observed_version(){*identities.entry((&a.name,v)).or_default()+=1;}}
+    let direct:BTreeSet<_>=i.mac_apps.iter().filter(|a|a.scope!=Scope::System&&matches!(a.origin,Origin::Unattributed|Origin::ConflictingEvidence)
+        &&a.homebrew_receipt.is_none()&&!a.store_receipt
+        &&!a.microsoft_update.as_ref().is_some_and(|o|o.native_ready&&a.microsoft_signature_verified))
+        .filter_map(|a|a.observed_version().map(|v|(a.name.as_str(),v)))
+        .filter(|key|identities.get(key)==Some(&1)).collect();
+    let mut grouped=BTreeMap::<(&str,&str),(BTreeSet<String>,bool)>::new();
+    if let Some(items)=assessment["items"].as_array(){for f in items{
+        if !app_cve::is_review(f){continue}
+        let (Some(name),Some(version),Some(cve))=(f["source_package"].as_str(),f["source_version"].as_str(),f["cve"].as_str())else{continue};
+        if !direct.contains(&(name,version))||!cve.starts_with("CVE-")||cve.len()>32||!cve.bytes().all(|c|c.is_ascii_uppercase()||c.is_ascii_digit()||c==b'-'){continue}
+        let row=grouped.entry((name,version)).or_default();row.0.insert(cve.to_owned());row.1|=app_cve::is_review(f);
+    }}
+    grouped.into_iter().map(|((name,version),(ids,review))|patch::ManualAppNotice{name:name.to_owned(),version:version.to_owned(),cves:ids.into_iter().collect(),review}).collect()
+}
+pub(super) fn manual_app_notices(s:&App,id:&str,revision:i64,raw:&str)->Vec<patch::ManualAppNotice>{
+    let Ok(i)=serde_json::from_str::<Inventory>(raw)else{return vec![]};
+    if i.platform!=Platform::Macos{return vec![]}
+    // Avoid a database-wide recomputation for every agent poll. The fleet
+    // worker supplies the current revision; never attach a previous version.
+    let assessment=cached_assessment(s,id,revision,Some(digest(raw)));
+    assessment.as_ref().map(|a|direct_app_notices(&i,a)).unwrap_or_default()
+}
 fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>,feed:&Option<FeedStamp>,inventory_digest:Option<[u8;32]>)->Entry{
     let assessment=vendor_assessment(s,inv.as_ref(),true);
     let vendor=assessment["vendor"].as_str().unwrap_or("").to_owned();
