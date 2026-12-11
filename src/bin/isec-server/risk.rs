@@ -406,6 +406,47 @@ pub(super) fn lookup(path:&FsPath,ids:&BTreeSet<String>)->BTreeMap<String,Info>{
         if let Ok(v)=row{result.insert(id.clone(),v);}
     }result
 }
+// UI-only cache. Approval/policy code continues to use the uncached lookup.
+// WAL metadata is included because feed imports commit without changing the
+// main database file immediately. A short TTL also bounds freshness changes
+// caused by the passage of time, and failed/partial lookups are never cached
+// as evidence of absent scores.
+const DISPLAY_TTL:Duration=Duration::from_secs(60);
+const DISPLAY_MAX:usize=100_000;
+type DisplayStamp=(std::time::SystemTime,u64,Option<(std::time::SystemTime,u64)>);
+fn display_stamp(path:&FsPath)->Option<DisplayStamp>{
+    let m=std::fs::metadata(path).ok()?;
+    let mut wal=path.as_os_str().to_os_string();wal.push("-wal");
+    let w=std::fs::metadata(PathBuf::from(wal)).ok().and_then(|m|Some((m.modified().ok()?,m.len())));
+    Some((m.modified().ok()?,m.len(),w))
+}
+struct DisplayCache{path:PathBuf,stamp:DisplayStamp,at:std::time::Instant,rows:BTreeMap<String,Info>}
+static DISPLAY_CACHE:std::sync::OnceLock<Mutex<Option<DisplayCache>>>=std::sync::OnceLock::new();
+pub(super) fn display_lookup(path:&FsPath,ids:&BTreeSet<String>)->BTreeMap<String,Info>{
+    if ids.is_empty(){return BTreeMap::new()}
+    if ids.len()>DISPLAY_MAX{return lookup(path,ids)}
+    let Some(stamp)=display_stamp(path)else{return lookup(path,ids)};
+    let cache=DISPLAY_CACHE.get_or_init(||Mutex::new(None));
+    let mut result=BTreeMap::new();
+    if let Ok(mut guard)=cache.lock(){
+        if !guard.as_ref().is_some_and(|c|c.path==path&&c.stamp==stamp&&c.at.elapsed()<DISPLAY_TTL){
+            *guard=Some(DisplayCache{path:path.to_path_buf(),stamp,at:std::time::Instant::now(),rows:BTreeMap::new()});
+        }
+        if let Some(c)=guard.as_ref(){for id in ids{if let Some(row)=c.rows.get(id){result.insert(id.clone(),row.clone());}}}
+    }
+    let missing:BTreeSet<_>=ids.iter().filter(|id|!result.contains_key(*id)).cloned().collect();
+    if missing.is_empty(){return result}
+    let fetched=lookup(path,&missing);
+    // Do not mix generations when an import commits during the lookup.
+    if display_stamp(path)!=Some(stamp){return lookup(path,ids)}
+    if fetched.len()==missing.len(){if let Ok(mut guard)=cache.lock(){
+        if let Some(c)=guard.as_mut().filter(|c|c.path==path&&c.stamp==stamp&&c.at.elapsed()<DISPLAY_TTL){
+            if c.rows.len().saturating_add(fetched.len())>DISPLAY_MAX{c.rows.clear();}
+            c.rows.extend(fetched.iter().map(|(id,row)|(id.clone(),row.clone())));
+        }
+    }}
+    result.extend(fetched);result
+}
 pub(super) fn app_generation(path:&FsPath)->Option<i64>{
     let c=read(path).ok()?;
     c.query_row("SELECT revision FROM nvd_app_generation WHERE id=1",[],|r|r.get(0)).ok()
@@ -436,11 +477,26 @@ pub(super) fn describe(info:Option<&Info>,vendor:&str,threshold:f64)->Value{
 pub(super) fn enrich_assessment(path:&FsPath,assessment:&mut Value,threshold:f64){
     let Some(items)=assessment["items"].as_array_mut()else{return};
     let ids=items.iter().filter_map(|x|x["cve"].as_str().map(str::to_owned)).collect();
-    let info=lookup(path,&ids);
+    let info=display_lookup(path,&ids);
     for v in items{let risk=describe(v["cve"].as_str().and_then(|id|info.get(id)),v["priority"].as_str().unwrap_or("unknown"),threshold);v["risk"]=risk;}
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn display_cache_matches_lookup_and_respects_subsets(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("risk.sqlite");
+        let c=open(&path).unwrap();
+        let a="CVE-2026-1234".to_owned();let b="CVE-2026-2345".to_owned();
+        c.execute("INSERT INTO epss(cve,score,percentile) VALUES (?1,0.2,0.8)",[&a]).unwrap();
+        let ids=BTreeSet::from([a.clone(),b]);
+        let direct=lookup(&path,&ids);let cached=display_lookup(&path,&ids);
+        assert_eq!(direct.len(),2);assert_eq!(cached.len(),2);
+        for id in &ids{assert_eq!(describe(direct.get(id),"high",0.2),describe(cached.get(id),"high",0.2));}
+        let subset=display_lookup(&path,&BTreeSet::from([a.clone()]));
+        assert_eq!(subset.len(),1);assert!(subset.contains_key(&a));
+        c.execute("UPDATE epss SET score=0.4 WHERE cve=?1",[&a]).unwrap();
+        let fresh=display_lookup(&path,&BTreeSet::from([a.clone()]));
+        assert_eq!(fresh[&a].epss.as_ref().unwrap().score,0.4);
+    }
     #[test]fn epss_timestamp(){assert_eq!(epss_date("2026-12-02T12:00:21Z"),Some("2026-12-02"));assert_eq!(epss_date("2026-12-02"),Some("2026-12-02"));assert_eq!(epss_date("2026-12-02T12:00:21.123Z"),Some("2026-12-02"));assert!(epss_date("2026-12-02T99:00:00Z").is_none());assert!(epss_date("2026-02-30T12:00:00Z").is_none());}
     #[test]fn exploit_priority_and_old_cache(){
         let mut i=Info{exploit:ExploitInfo{verified_id:Some(42),..Default::default()},..Default::default()};

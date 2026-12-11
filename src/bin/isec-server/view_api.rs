@@ -27,7 +27,7 @@ pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):P
     admin(&s,&h)?;
     if section=="vulnerabilities"{
         let (revision,raw)={let c=db(&s)?;c.query_row("SELECT inventory_revision,inventory_json FROM devices WHERE id=?1",[&id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?))).optional()?.ok_or_else(missing)?};
-        let copy=s.clone();let cached=tokio::task::spawn_blocking(move||registry::cached_assessment(&copy,&id,revision)).await.ok().flatten();
+        let copy=s.clone();let inventory_digest=raw.as_deref().map(digest);let cached=tokio::task::spawn_blocking(move||registry::cached_assessment(&copy,&id,revision,inventory_digest)).await.ok().flatten();
         let mut assessment=match cached{Some(a)=>a,None=>assess(&s,raw).await};let path=s.risk.path.clone();let threshold=s.risk.exploit_epss_threshold;
         let assessment=tokio::task::spawn_blocking(move||{risk::enrich_assessment(&path,&mut assessment,threshold);assessment}).await.map_err(|_|bad("risk enrichment unavailable"))?;
         return Ok(Json(json!({"assessment":assessment,"feed_sync":assessment_sync(&s,&assessment)})))
