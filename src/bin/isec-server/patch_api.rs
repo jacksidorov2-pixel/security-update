@@ -19,6 +19,7 @@ pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
     // A previous 0.4.8/0.4.9 proposal has not started installation. Requeue
     // the original scope so the employee consents again under the new policy.
     c.execute("UPDATE patch_assignments SET status='awaiting_user',proposal=NULL,nonce=NULL,lease_until=NULL,next_reminder=?1,updated_at=?1,received_at=NULL,delivery_at=NULL,delivery_state=NULL,message='Dependency approval retired; waiting for employee consent' WHERE status='awaiting_operator'",[now()])?;
+    c.execute("UPDATE patch_assignments SET status='cancelled',updated_at=?1,message='Direct macOS app assignments retired; advisory notices only' WHERE status IN ('awaiting_user','awaiting_operator','awaiting_store') AND json_valid(plan) AND EXISTS (SELECT 1 FROM json_each(plan,'$.updates') WHERE json_extract(value,'$.source')='macos_bundle_manual')",[now()])?;
     Ok(())
 }
 pub(super) fn expire(c:&Connection)->Result<(),ApiError>{
@@ -138,6 +139,7 @@ pub(super) fn approve_in(tx:&Connection,id:&str,plan:Option<Plan>,expected_revis
     if expected_revision.is_some_and(|expected|expected!=rev){return Err(conflict("inventory changed; refresh the vulnerability registry"))}
     let plan=plan.unwrap_or_else(||patch::available_plan(&inv));
     if plan.updates.is_empty(){return Err(conflict("no eligible exact update candidates"))}
+    if patch::is_bundle_plan(&plan){return Err(bad("Direct macOS applications are advisory-only"))}
     verify_plan(&plan,&inv)?;
     if patch::has_major_update(&plan)&&(merge||actor!="admin"){return Err(conflict("macOS major upgrades require separate individual approval"))}
     if patch::is_mau_plan(&plan)&&(merge||actor!="admin"){return Err(conflict("Office requires separate single-device approval"))}
@@ -197,8 +199,7 @@ pub(super) async fn approve_store(State(s):State<App>,h:HeaderMap,Path(id):Path<
 }
 pub(super) async fn approve_bundle(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(plan):Json<Plan>)->Api{
     admin(&s,&h)?;
-    if !patch::is_bundle_plan(&plan)||!patch::valid_plan(&plan){return Err(bad("one exact manual macOS bundle target required"))}
-    Ok(Json(approve_target(&s,&id,Some(plan),None,false)?))
+    let _=(id,plan);Err(bad("Direct macOS applications are advisory-only"))
 }
 pub(super) async fn approve_major(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(plan):Json<Plan>)->Api{
     admin(&s,&h)?;
@@ -214,9 +215,18 @@ pub(super) async fn cancel(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(
     audit(&tx,"admin","patch.cancel",&id,&job)?;tx.commit()?;Ok(Json(json!({"ok":true})))
 }
 pub(super) async fn pending(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api<Option<Assignment>>{
-    let c=db(&s)?;device_auth(&c,&id,&h)?;expire(&c)?;
-    let row:Option<(String,String,i64,u32)>=c.query_row("SELECT id,plan,next_reminder,reminders FROM patch_assignments WHERE device_id=?1 AND status='awaiting_user' ORDER BY created_at,id LIMIT 1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-    Ok(Json(match row{Some((id,raw,next_reminder,reminders))=>Some(Assignment{id,plan:decode_plan(&raw)?,next_reminder,reminders}),None=>None}))
+    let (row,inventory)={let c=db(&s)?;let platform=device_auth(&c,&id,&h)?;expire(&c)?;
+        let row:Option<(String,String,i64,u32)>=c.query_row("SELECT id,plan,next_reminder,reminders FROM patch_assignments WHERE device_id=?1 AND status='awaiting_user' ORDER BY created_at,id LIMIT 1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        let inventory=if row.is_some()&&platform=="macos"{c.query_row("SELECT inventory_revision,inventory_json FROM devices WHERE id=?1",[&id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?))).optional()?}else{None};
+        (row,inventory)
+    };
+    let Some((job,raw,next_reminder,reminders))=row else{return Ok(Json(None))};
+    let plan=decode_plan(&raw)?;if patch::is_bundle_plan(&plan){return Ok(Json(None))}
+    let manual_apps=if let Some((revision,Some(raw)))=inventory{
+        let copy=s.clone();let id=id.clone();
+        tokio::task::spawn_blocking(move||registry::manual_app_notices(&copy,&id,revision,&raw)).await.unwrap_or_default()
+    }else{vec![]};
+    Ok(Json(Some(Assignment{id:job,plan,next_reminder,reminders,manual_apps})))
 }
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct Delivery{pub state:String}
 pub(super) async fn delivery(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>,Json(d):Json<Delivery>)->Api{
@@ -242,6 +252,7 @@ pub(super) async fn claim(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(S
     let mut c=db(&s)?;let tx=c.transaction()?;device_auth(&tx,&id,&h)?;expire(&tx)?;
     let raw:Option<String>=tx.query_row("SELECT plan FROM patch_assignments WHERE id=?1 AND device_id=?2 AND status='awaiting_user'",params![job,id],|r|r.get(0)).optional()?;
     let plan=decode_plan(&raw.ok_or_else(||conflict("assignment no longer pending"))?)?;
+    if patch::is_bundle_plan(&plan){return Err(conflict("Direct macOS applications are advisory-only"))}
     if plan!=input.plan{return Err(conflict("approved plan changed"))}
     if patch::is_major_plan(&plan){let (inv,_)=latest(&tx,&id)?;verify_plan(&plan,&inv)?;}
     let store_revision=if patch::is_handoff_plan(&plan)||patch::is_mau_plan(&plan){
