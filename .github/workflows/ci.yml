@@ -102,6 +102,7 @@ jobs:
       - run: node tests/web_vulnerability_layout.cjs
       - run: node tests/web_minimal_console.cjs
       - run: node tests/web_install_command.cjs
+      - run: node tests/web_removal_preflight.cjs
       - run: node tests/web_macos_apps.cjs
       - name: Verify real headless signed agent upgrade
         run: |

@@ -215,6 +215,62 @@ with tempfile.TemporaryDirectory() as work:
         assert any(e['action']=='server.plan.create' for e in call(ap+'/audit')['events'])
         assert any(e['action']=='server.plan.close' for e in call(ap+'/audit')['events'])
         print('PASS: isolated immutable server review plans, exact offer validation, authorization, expiry, reclassification, revocation and no execution route')
+        # Removal readiness is a typed read-only queue, never a deletion lease.
+        pr,pa,pt,pi=make('REMOVAL-PREFLIGHT','Ubuntu 24.04','ubuntu-server')
+        other,oa,ot,oi=make('REMOVAL-OTHER','Ubuntu 24.04','ubuntu-desktop')
+        pid=pr.rsplit('/',1)[1];oid=other.rsplit('/',1)[1]
+        rp=ap+'/agents/removal-preflight';poll=pa+'/removal-preflight/poll'
+        hb=dict(version='0.8.30',arch='x86_64',public_key='a'*64,supervisor='configured')
+        probe=dict(version='0.8.30')
+        call(rp,pt,dict(device_ids=[pid]),status=401)
+        call(rp,body=dict(device_ids=[pid],command='rm'),status=422)
+        assert call(rp,body=dict(device_ids=[pid]))['results'][0]['status']=='unsupported'
+        call(poll,pt,probe,status=409)
+        call(pa+'/releases/managed-poll',pt,hb)
+        assert call(poll,pt,probe) is None
+        call(poll,ot,probe,status=401)
+        batch=call(rp,body=dict(device_ids=[pid,pid,oid]))
+        assert batch['created']==1 and batch['execution_enabled'] is False
+        j=next(x for x in batch['results'] if x['device_id']==pid)
+        assert next(x for x in batch['results'] if x['device_id']==oid)['status']=='unsupported'
+        assert call(rp,body=dict(device_ids=[pid]))['results'][0]['status']=='already_pending'
+        assert call(pr)['release_catalog']['removal_preflight']['latest']['id']==j['id']
+        # Queue persists without connectivity, including server restart.
+        p.terminate();p.wait(timeout=15);p=start()
+        assert call(pr)['release_catalog']['removal_preflight']['latest']['status']=='queued'
+        call(pr+'/removal-preflight/'+j['id']+'/cancel',pt,{},status=401)
+        call(pr+'/removal-preflight/'+j['id']+'/cancel',body={})
+        assert call(poll,pt,probe) is None
+        def queue_preflight():
+            return call(rp,body=dict(device_ids=[pid]))['results'][0]['id']
+        job=queue_preflight();lease=call(poll,pt,probe)
+        assert lease['id']==job and lease['kind']=='removal_preflight_v1'
+        assert call(poll,pt,probe) is None
+        call(pr+'/removal-preflight/'+job+'/cancel',body={},status=409)
+        report=dict(nonce=lease['nonce'],checks=dict(layout='headless',protected_install=True,system_service_present=True,updater_timer_present=True))
+        target=pa+'/removal-preflight/'+job+'/report'
+        call(target,ot,report,status=401)
+        call(target,pt,dict(report,nonce='0'*64),status=409)
+        call(target,pt,dict(report,checks=dict(report['checks'],shell='no')),status=422)
+        # A lost response can be re-leased; old nonces cannot report.
+        with sqlite3.connect(dbpath,timeout=10) as conn:
+            conn.execute('UPDATE removal_preflights SET lease_until=0 WHERE id=?',(job,))
+        new=call(poll,pt,probe)
+        assert new['id']==job and new['nonce']!=lease['nonce']
+        call(target,pt,report,status=409)
+        report['nonce']=new['nonce'];assert call(target,pt,report)['execution_enabled'] is False
+        assert call(pr)['release_catalog']['removal_preflight']['latest']['status']=='checked'
+        assert not call(pr)['device']['revoked']
+        call(pa+'/removal-preflight/'+job+'/execute',pt,{},status=404)
+        job=queue_preflight()
+        with sqlite3.connect(dbpath,timeout=10) as conn:
+            conn.execute('UPDATE removal_preflights SET expires_at=0 WHERE id=?',(job,))
+        assert call(poll,pt,probe) is None
+        assert call(pr)['release_catalog']['removal_preflight']['latest']['status']=='expired'
+        job=queue_preflight();call(pr+'/revoke',body={})
+        assert call(pr)['release_catalog']['removal_preflight']['latest']['status']=='cancelled'
+        call(poll,pt,probe,status=401)
+        print('PASS: capability-gated individual/bulk preflight, persistent offline queue, cancellation, lease replay protection, expiry and no uninstall path')
         print('PASS: role isolation, legacy agents, mixed fleet, role overrides, reclassification, cancelled unclaimed jobs, policy guard and restart')
     finally:
         p.terminate();p.wait(timeout=15)

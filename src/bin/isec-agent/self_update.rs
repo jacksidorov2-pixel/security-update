@@ -104,7 +104,14 @@ pub(super) async fn managed()->Result<(),Error>{
             return Err(std::process::Command::new(SUPERVISOR).exec().into())}
         #[cfg(not(target_os="linux"))]{return Err("Linux required".into())}
     }
-    if agent.approved().await?{agent.managed_release(&path).await?;}
+    if agent.approved().await?{
+        agent.managed_release(&path).await?;
+        // Never fail a signed upgrade because the optional preflight endpoint
+        // is missing on an older server or temporarily unavailable.
+        if cfg!(target_os="linux"){
+            if let Err(e)=agent.removal_preflight(&path).await{eprintln!("Removal readiness check failed: {e}");}
+        }
+    }
     Ok(())
 }
 
@@ -164,7 +171,41 @@ fn supervisor_status(path:&Path)->&'static str{
     if legacy&&path==Path::new(release::AGENT_PATH){return "legacy"}
     "unknown"
 }
+// Only inspect the fixed, root-owned installation layout. No shell, path
+// or command is supplied by the server; no filesystem mutation is performed.
+fn removal_checks(path:&Path)->Value{
+    let marker=Path::new("/etc/isec-update/headless-mode");
+    let service=Path::new("/etc/systemd/system/isec-agent-headless.service");
+    let system_service_present=release::trusted_path(service,true).is_ok();
+    let layout=match std::fs::symlink_metadata(marker){
+        Ok(_) if release::trusted_path(marker,true).is_ok()&&release::read_bounded(marker,16).is_ok_and(|v|v==b"v1\n")&&system_service_present=>"headless",
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound&&matches!(std::fs::symlink_metadata(service),Err(x) if x.kind()==std::io::ErrorKind::NotFound)=>"desktop",
+        _=>"unknown"
+    };
+    let protected_install=[path,Path::new(release::AGENT_PATH),Path::new(CONFIG),Path::new(release::TRUST_PATH),Path::new(SUPERVISOR),Path::new(LEGACY_UNIT)].iter().all(|p|release::trusted_path(p,true).is_ok())&&supervisor_status(path)=="configured";
+    let updater_timer_present=release::trusted_path(Path::new("/etc/systemd/system/isec-agent-updater.timer"),true).is_ok();
+    json!({"layout":layout,"protected_install":protected_install,"system_service_present":system_service_present,"updater_timer_present":updater_timer_present})
+}
 impl Agent{
+    async fn removal_preflight(&self,path:&Path)->Result<(),Error>{
+        let response=self.client.post(format!("{}/removal-preflight/poll",self.base)).bearer_auth(&self.config.token)
+            .json(&json!({"version":isec_update_center::AGENT_VERSION})).send().await?;
+        if response.status()==reqwest::StatusCode::NOT_FOUND{return Ok(())}
+        let mut response=response.error_for_status()?;
+        let mut data=Vec::new();
+        while let Some(chunk)=response.chunk().await?{
+            if data.len()+chunk.len()>4096{return Err("Preflight response too large".into())}
+            data.extend_from_slice(&chunk);
+        }
+        let job:Value=serde_json::from_slice(&data)?;
+        if job.is_null(){return Ok(())}
+        let id=job["id"].as_str().ok_or("Missing preflight ID")?;Uuid::parse_str(id)?;
+        let nonce=job["nonce"].as_str().filter(|v|v.len()==64&&v.bytes().all(|c|c.is_ascii_hexdigit())).ok_or("Invalid preflight nonce")?;
+        if job["kind"]!="removal_preflight_v1"{return Err("Unknown preflight type".into())}
+        let checks=removal_checks(path);
+        let _:Value=self.call(Method::POST,&format!("/removal-preflight/{id}/report"),Some(&json!({"nonce":nonce,"checks":checks}))).await?;
+        Ok(())
+    }
     async fn download_release(&self,claim:&Claim,pin:&str)->Result<Vec<u8>,Error>{
         let m=&claim.manifest;m.verify(pin)?;
         let mut r=self.client.get(format!("{}/releases/{}/binary",self.base,claim.id)).bearer_auth(&self.config.token).send().await?.error_for_status()?;

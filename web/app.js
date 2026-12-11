@@ -361,6 +361,7 @@ function drawAgentReleases(c,d,inv){
     c.append(b);if(!cat.eligible)c.append(el('p','muted',agentReasonLabels[cat.reason]||'Системный модуль не готов к обновлению.'));
   }else c.append(el('p','muted','Нет опубликованной версии агента.'));
   c.append(tech);
+  if(cat?.removal_preflight)drawRemovalStatus(c,{...d,removal_preflight:cat.removal_preflight},false);
   title(c,'История назначений агента');
   for(const r of detail.agent_releases||[]){
     const body=add(el('div'),el('b','','Версия '+r.manifest.version),el('small','',time(r.created_at)),el('small','',r.message||'Ожидает системного модуля'));
@@ -653,6 +654,7 @@ function renderAgents(){
     const target=fleetTarget(a,d);if(target)diag.append(el('small','device-sub','Цель: '+target.version+' · '+target.platform+' / '+target.arch));
     if(w&&d.agent_version&&w.version!==d.agent_version)diag.append(el('small','warning','Версии различаются; проверьте следующий снимок'));
     if(d.reboot_required===true)diag.append(el('small','warning','Требуется перезагрузка'));
+    if(d.removal_preflight)drawRemovalStatus(diag,d,true);
     if(e){const history=disclosure('Последняя ошибка','agent-error-'+d.id);history.append(el('small','device-sub',time(e.updated_at)),el('small','device-sub',e.message||labels[e.status]),button('Детали',()=>openAgentDevice(d,e.kind==='agent'?'agent':'jobs')));diag.append(history)}
     add(tr,add(el('td'),check),name,user,system,history,diag);rows.append(tr);
   }
@@ -700,6 +702,61 @@ async function assignSelectedTargets(){
   }finally{agentBusy=false;updateAgentSelection()}
 }
 $('agents-approve').addEventListener('click',assignSelectedTargets);
+const removalStates={queued:'Ожидает проверки',running:'Проверка выполняется',checked:'Системные компоненты проверены',blocked:'Есть ограничения',cancelled:'Проверка отменена',expired:'Срок проверки истёк',unsupported:'Агент не поддерживает проверку',already_pending:'Проверка уже назначена'};
+const removalChecks={protected_install:'Защищённые системные файлы',system_service_present:'Системная headless-служба',updater_timer_present:'Таймер самообновления'};
+function removalActive(d){return ['queued','running'].includes(d.removal_preflight?.latest?.status)}
+function removalEligible(d){return !d.revoked&&d.approval==='approved'&&d.removal_preflight?.supported===true&&d.removal_preflight.execution_enabled===false&&!removalActive(d)}
+function drawRemovalStatus(c,d,compact){
+  const info=d.removal_preflight,j=info.latest;
+  if(!compact)title(c,'Проверка перед удалением');
+  if(j){
+    c.append(el('small','device-sub',removalStates[j.status]||'Неизвестный результат'));
+    if(!compact&&j.result){
+      c.append(row('Режим установки','',({desktop:'Обычный Linux',headless:'Linux headless',unknown:'Не определён'})[j.result.layout]||'—'));
+      for(const [key,name] of Object.entries(removalChecks))c.append(row(name,'',j.result[key]===true?'Да':'Нет'));
+    }
+    if(j.status==='queued'&&!d.revoked)c.append(button('Отменить проверку',async()=>{
+      if(!confirm('Отменить диагностику '+d.label+'?'))return;
+      try{await api('/devices/'+d.id+'/removal-preflight/'+j.id+'/cancel','POST',{});await refresh();await refreshAgents()}catch(e){error(e)}
+    }));
+  }
+  if(removalEligible(d))c.append(button('Проверить перед удалением',()=>openRemovalPreflight([d])));
+  else if(!info.supported&&!compact)c.append(el('p','muted','Проверка пока не поддерживается этим агентом.'));
+  if(!compact)c.append(el('p','muted','Это диагностика, а не деинсталляция. Даже успешная проверка не разрешает удаление.'));
+}
+let removalDialogGeneration=0,removalTargets=[],removalSelection=new Set(),removalBusy=false;
+function openRemovalPreflight(list){
+  removalDialogGeneration++;removalBusy=false;removalTargets=list.slice();removalSelection.clear();
+  const panel=$('removal-preflight-list');panel.replaceChildren();$('removal-preflight-error').textContent='';
+  const update=()=>{$('removal-preflight-submit').disabled=removalBusy||!removalSelection.size};
+  for(const d of removalTargets){
+    const cb=el('input');cb.type='checkbox';cb.disabled=!removalEligible(d);cb.setAttribute('aria-label','Проверить '+d.label);
+    // Individual action selects only that explicit device; bulk defaults empty.
+    cb.checked=!cb.disabled&&removalTargets.length===1;
+    if(cb.checked)removalSelection.add(d.id);
+    cb.addEventListener('change',()=>{if(cb.checked){if(removalSelection.size>=500){cb.checked=false;return}removalSelection.add(d.id)}else removalSelection.delete(d.id);update()});
+    const note=removalEligible(d)?'Доступна проверка':removalActive(d)?'Проверка уже назначена':'Недоступно';
+    panel.append(add(el('div','list-row'),add(el('div'),cb,el('b','',d.label),el('small','',d.platform+' · '+note))));
+  }
+  if(!removalTargets.length)panel.append(el('p','muted','Нет устройств в текущем списке.'));
+  update();$('removal-preflight-dialog').showModal();
+}
+$('removal-preflight-open').addEventListener('click',()=>openRemovalPreflight(filteredAgents()));
+$('removal-preflight-dialog').addEventListener('close',()=>{removalDialogGeneration++;removalTargets=[];removalSelection.clear();removalBusy=false;$('removal-preflight-list').replaceChildren();$('removal-preflight-submit').disabled=true});
+$('removal-preflight-submit').addEventListener('click',async()=>{
+  if(removalBusy||!removalSelection.size)return;
+  const ids=[...removalSelection],targets=removalTargets.slice(),g=removalDialogGeneration,e=epoch;
+  if(!confirm('Назначить только диагностику системных компонентов для '+ids.length+' устройств? Удаление не выполняется.'))return;
+  removalBusy=true;$('removal-preflight-submit').disabled=true;
+  try{
+    const a=await api('/agents/removal-preflight','POST',{device_ids:ids});
+    if(g!==removalDialogGeneration||e!==epoch)return;
+    const panel=$('removal-preflight-list');panel.replaceChildren(el('p','muted','Назначено проверок: '+a.created));
+    for(const result of a.results)panel.append(row(targets.find(d=>d.id===result.device_id)?.label||result.device_id,'',removalStates[result.status]||result.status));
+    removalSelection.clear();await refresh();await refreshAgents();
+  }catch(err){if(g===removalDialogGeneration&&e===epoch)$('removal-preflight-error').textContent=err.message}
+  finally{if(g===removalDialogGeneration){removalBusy=false;$('removal-preflight-submit').disabled=!removalSelection.size}}
+});
 const policyLevels=['critical','high','medium','low'];
 const policyLabels={ok:'Оценено',pending:'Ожидает проверки',indexing:'Индексация',no_inventory:'Нет снимка',old_inventory:'Устаревший снимок',stale:'Устаревшая база',feed_unavailable:'База недоступна',incomplete_inventory:'Неполная инвентаризация',release_not_covered:'ОС не покрыта',unsupported:'Не поддерживается',disabled:'Предварительная оценка',no_candidates:'Нет новых подходящих исправлений',assigned:'Назначено',blocked:'Задание заблокировано',unassessed:'Не оценено',changed:'Данные изменились'};
 let policyCatalog=null,policySelected=null,policyDraft=null,policyMembers=new Set(),policyRequest=null,policySlaRequest=null,policyOffset=0,policyBusy=false;
