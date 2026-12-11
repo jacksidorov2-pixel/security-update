@@ -61,7 +61,15 @@ impl Agent {
             }
             println!("Collecting full macOS inventory (applications and Apple catalogue)");
         }
-        let mut snapshot=tokio::time::timeout(Duration::from_secs(600),self.collect_snapshot(self.config.macos_app_store_catalog)).await?;
+        let started=std::time::Instant::now();
+        let mut snapshot=tokio::time::timeout(Duration::from_secs(600),self.collect_snapshot(self.config.macos_app_store_catalog)).await
+            .map_err(|_|"Full inventory exceeded 600 seconds; no snapshot sent")?;
+        if snapshot.platform==Platform::Macos{
+            println!("macOS inventory collected in {}s: {} applications, {} installed records, {} catalogue rows",started.elapsed().as_secs(),snapshot.mac_apps.len(),snapshot.packages.len(),snapshot.available.len());
+            for source in &snapshot.sources{if source.state=="unavailable"{
+                eprintln!("macOS inventory source {}: {} ({})",source.source,source.state,source.detail);
+            }}
+        }
         self.post_snapshot(&snapshot,false).await?;
         if ask {match self.ask_major_if_needed(&mut snapshot).await{Ok(true)=>self.post_snapshot(&snapshot,false).await?,Ok(false)=>{},Err(e)=>eprintln!("macOS compatibility question unavailable: {e}")}}
         Ok(())
