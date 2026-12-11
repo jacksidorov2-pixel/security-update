@@ -27,25 +27,31 @@ fn automatic(platform:&str,inv:Option<&Inventory>,meta:Option<String>)->Value{
         // Positive observations can conflict with one another; no negative
         // inference from a missing package or a failed scan.
         let packages=i.packages.iter().filter(|p|matches!(p.source.as_str(),"apt"|"rpm")).map(|p|p.name.clone());
-        let mut a=classify(platform,&i.os_version,packages);
+        let mut a=classify(platform,&i.os_version,packages);a["arch"]=json!(i.arch);
         if !complete&&platform=="linux"{a["role"]=json!("unknown");a["confidence"]=json!("undetermined");}
         return a
     }
-    let meta=parse_value(meta);classify(platform,meta["os_version"].as_str().unwrap_or(""),std::iter::empty())
+    let meta=parse_value(meta);let mut a=classify(platform,meta["os_version"].as_str().unwrap_or(""),std::iter::empty());a["arch"]=meta["arch"].clone();a
 }
 pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
-    c.execute_batch("CREATE TABLE IF NOT EXISTS device_roles(device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE, automatic_json TEXT NOT NULL, override_role TEXT CHECK(override_role IN ('server','workstation','unknown')), environment TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 0);")?;
-    let mut q=c.prepare("SELECT id,platform,inventory_json,(SELECT metadata_json FROM enrollments WHERE device_id=devices.id) FROM devices WHERE NOT EXISTS(SELECT 1 FROM device_roles WHERE device_id=devices.id)")?;
+    c.execute_batch("CREATE TABLE IF NOT EXISTS device_roles(device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE, automatic_json TEXT NOT NULL, override_role TEXT CHECK(override_role IN ('server','workstation','unknown')), environment TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 0, observed_revision INTEGER NOT NULL DEFAULT 0);")?;
+    let mut q=c.prepare("SELECT id,platform,inventory_json,(SELECT metadata_json FROM enrollments WHERE device_id=devices.id),inventory_revision FROM devices WHERE NOT EXISTS(SELECT 1 FROM device_roles WHERE device_id=devices.id AND observed_revision=devices.inventory_revision)")?;
     let mut rows=q.query([])?;
     while let Some(row)=rows.next()?{let id:String=row.get(0)?;let platform:String=row.get(1)?;let raw:Option<String>=row.get(2)?;let inv=raw.and_then(|v|serde_json::from_str::<Inventory>(&v).ok());let a=automatic(&platform,inv.as_ref(),row.get(3)?);
-        c.execute("INSERT OR IGNORE INTO device_roles(device_id,automatic_json) VALUES(?1,?2)",params![id,a.to_string()])?;
+        let rev:i64=row.get(4)?;c.execute("INSERT INTO device_roles(device_id,automatic_json,observed_revision) VALUES(?1,?2,?3) ON CONFLICT(device_id) DO UPDATE SET automatic_json=excluded.automatic_json,observed_revision=excluded.observed_revision,revision=device_roles.revision+1",params![id,a.to_string(),rev])?;
     }
+    drop(rows);drop(q);
+    // Existing unclaimed workstation plans must not survive reclassification.
+    c.execute("UPDATE patch_assignments SET status='cancelled',updated_at=?1,message='Device role is not workstation; re-approval required' WHERE status IN ('awaiting_user','awaiting_operator') AND device_id IN (SELECT device_id FROM device_roles WHERE COALESCE(override_role,json_extract(automatic_json,'$.role'),'unknown')<>'workstation')",[now()])?;
     Ok(())
 }
 pub(super) fn observe(c:&Connection,id:&str,platform:&str,inv:Option<&Inventory>,meta:Option<String>)->Result<(),ApiError>{
     let a=automatic(platform,inv,meta);let raw=a.to_string();
-    c.execute("INSERT INTO device_roles(device_id,automatic_json) VALUES(?1,?2) ON CONFLICT(device_id) DO UPDATE SET automatic_json=excluded.automatic_json,revision=device_roles.revision+1 WHERE automatic_json<>excluded.automatic_json",params![id,raw])?;
-    Ok(())
+    let before=read(c,id)?;
+    c.execute("INSERT INTO device_roles(device_id,automatic_json,observed_revision) VALUES(?1,?2,(SELECT inventory_revision FROM devices WHERE id=?1)) ON CONFLICT(device_id) DO UPDATE SET automatic_json=excluded.automatic_json,observed_revision=excluded.observed_revision,revision=device_roles.revision+CASE WHEN automatic_json<>excluded.automatic_json THEN 1 ELSE 0 END",params![id,raw])?;
+    let after=read(c,id)?;
+    if before["role"]!=after["role"]{audit(c,"agent","device.role.detected",id,&json!({"before":before["role"],"after":after["role"]}).to_string())?;}
+    restrict(c,id)?;Ok(())
 }
 pub(super) fn role_value(raw:Option<String>,manual:Option<String>,env:Option<String>,revision:Option<i64>)->Value{
     let a=parse_value(raw);let role=manual.as_deref().unwrap_or_else(||a["role"].as_str().unwrap_or("unknown")).to_owned();
@@ -56,6 +62,15 @@ pub(super) fn read(c:&Connection,id:&str)->Result<Value,ApiError>{
     Ok(row.unwrap_or_else(||role_value(None,None,None,None)))
 }
 pub(super) fn workstation(c:&Connection,id:&str)->Result<bool,ApiError>{Ok(read(c,id)?["role"]=="workstation")}
+pub(super) fn require_workstation(c:&Connection,id:&str)->Result<(),ApiError>{
+    if !workstation(c,id)?{return Err(conflict("Confirm workstation role before approving updates; server updates require a separate workflow"))}Ok(())
+}
+fn restrict(c:&Connection,id:&str)->Result<(),ApiError>{
+    if workstation(c,id)?{return Ok(())}
+    let n=c.execute("UPDATE patch_assignments SET status='cancelled',updated_at=?2,message='Device role is not workstation; re-approval required' WHERE device_id=?1 AND status IN ('awaiting_user','awaiting_operator')",params![id,now()])?;
+    if n>0{audit(c,"server","device.role.restrict",id,&format!("{n} unclaimed workstation assignments closed; history retained"))?}
+    Ok(())
+}
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct Change{role:Option<String>,environment:String,revision:i64}
 pub(super) async fn change(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(input):Json<Change>)->Api{
     admin(&s,&h)?;
@@ -66,6 +81,7 @@ pub(super) async fn change(State(s):State<App>,h:HeaderMap,Path(id):Path<String>
     if before["revision"].as_i64()!=Some(input.revision){return Err(conflict("device role changed; refresh"))}
     if tx.execute("UPDATE device_roles SET override_role=?2,environment=?3,revision=revision+1 WHERE device_id=?1",params![id,input.role,input.environment])?!=1{return Err(conflict("role not initialized"))}
     let after=read(&tx,&id)?;
+    restrict(&tx,&id)?;
     audit(&tx,"admin","device.role.change",&id,&json!({"before":before,"after":after}).to_string())?;
     tx.commit()?;Ok(Json(after))
 }
