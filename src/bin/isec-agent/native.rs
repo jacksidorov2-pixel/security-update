@@ -61,8 +61,23 @@ fn display_plan(plan:&Plan)->String{
     text.push_str("\nAPT, DNF, Zypper и Flatpak при необходимости установят или обновят обязательные зависимости; точный список и результат будут переданы в ИБ. Если обнаружатся несовпадения плана, установка не начнётся. Удаление пакетов и принудительный переход на старые версии запрещены.\n\nСохраните работу. После установки может потребоваться перезагрузка.\n\nПодтвердите, что подключены к корпоративному VPN или офисной сети. Для установки может потребоваться пароль администратора.");
     text
 }
-async fn prompt(plan:&Plan,ui:&LocalUi)->Result<Option<&'static str>,Error>{
-    let text=display_plan(plan);
+fn manual_notice_text(apps:&[patch::ManualAppNotice],compact:bool,pending:bool)->String{
+    if apps.is_empty(){return if pending{"\n\nСведения об уязвимостях сторонних приложений ещё рассчитываются.".into()}else{String::new()}}
+    let mut text=String::from("\n\nДополнительно обновите вручную следующие приложения через их штатный механизм или официальный источник. Указаны CVE, сопоставленные с установленной версией; не все совпадения подтверждены производителем. Центр их не устанавливает.\n");
+    let limit=if compact{apps.len().min(5)}else{apps.len()};
+    for a in &apps[..limit]{
+        if !valid_text(&a.name,240)||!valid_text(&a.version,200){continue}
+        let ids=a.cves.iter().filter(|v|v.starts_with("CVE-")&&v.len()<=32&&v.bytes().all(|c|c.is_ascii_uppercase()||c.is_ascii_digit()||c==b'-')).collect::<Vec<_>>();
+        let count=if compact{ids.len().min(4)}else{ids.len()};
+        let display=ids[..count].iter().map(|v|v.as_str()).collect::<Vec<_>>().join(", ");
+        text.push_str(&format!("• {} {} — {}{}\n",a.name,a.version,display,if count<ids.len(){format!(" (+{})",ids.len()-count)}else{String::new()}));
+    }
+    if limit<apps.len(){text.push_str(&format!("Ещё приложений: {}. Полный список в Терминале.\n",apps.len()-limit));}
+    if pending{text.push_str("Оценка части данных ещё выполняется.\n");}
+    text
+}
+async fn prompt(plan:&Plan,ui:&LocalUi,notices:&[patch::ManualAppNotice],pending:bool)->Result<Option<&'static str>,Error>{
+    let text=format!("{}{}",display_plan(plan),manual_notice_text(notices,false,pending));
     match ui{
         LocalUi::Terminal=>{
             println!("{text}");print!("{}",if patch::is_bundle_plan(plan){"Подключены к VPN/офисной сети и принимаете поручение на ручное обновление? [да/нет]: "}else if patch::is_store_plan(plan){"Подключены к VPN/офисной сети и согласны открыть App Store для ручного обновления? [да/нет]: "}else{"Подключены к VPN/офисной сети и согласны установить указанные пакеты? [да/нет]: "});io::stdout().flush()?;
@@ -454,7 +469,7 @@ impl Agent{
                 self.patch_delivery(&assignment.id,"waiting_session").await?;return Ok(())
             }
             self.patch_delivery(&assignment.id,"presenting").await?;
-            let msg=format!("{}\n\n{}",display_plan(&assignment.plan),if patch::is_handoff_plan(&assignment.plan){"Откройте Терминал для локального согласия."}else{"Откройте Терминал для подтверждения и системной авторизации."});
+            let msg=format!("{}{}\n\n{}",display_plan(&assignment.plan),manual_notice_text(&assignment.manual_apps,true,assignment.manual_apps_pending),if patch::is_handoff_plan(&assignment.plan){"Откройте Терминал для локального согласия."}else{"Откройте Терминал для подтверждения и системной авторизации."});
             match super::macos_native::notify(&msg).await{
                 Ok("open")=>{
                     self.patch_delivery(&assignment.id,"waiting_terminal").await?;
@@ -475,7 +490,7 @@ impl Agent{
             }
         };
         self.patch_delivery(&assignment.id,"presenting").await?;
-        let choice=match prompt(&assignment.plan,&ui).await{
+        let choice=match prompt(&assignment.plan,&ui,&assignment.manual_apps,assignment.manual_apps_pending).await{
             Ok(v)=>v,Err(e)=>{let _=self.patch_delivery(&assignment.id,"dialog_error").await;return Err(e)}
         };
         if let Some(choice)=choice{
@@ -521,7 +536,7 @@ impl Agent{
                     // expanded list before it is recorded or applied.
                     if zypper{
                         println!("Zypper: подтверждение полного списка обязательных зависимостей.");
-                        if prompt(&resolved,&ui).await?.is_some(){return Err("Employee declined the expanded Zypper transaction".into())}
+                        if prompt(&resolved,&ui,&[],false).await?.is_some(){return Err("Employee declined the expanded Zypper transaction".into())}
                     }
                     let snapshot=before.as_ref().ok_or("inventory unavailable")?;
                     let _:Value=self.call(Method::POST,"/inventory",Some(snapshot)).await?;

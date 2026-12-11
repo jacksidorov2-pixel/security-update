@@ -37,12 +37,23 @@ pub struct Update {
 pub struct Plan {
     pub updates: Vec<Update>,
 }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManualAppNotice {
+    pub name:String,
+    pub version:String,
+    pub cves:Vec<String>,
+    pub review:bool,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Assignment {
     pub id: String,
     pub plan: Plan,
     pub next_reminder: i64,
     pub reminders: u32,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub manual_apps: Vec<ManualAppNotice>,
+    #[serde(default,skip_serializing_if="std::ops::Not::not")]
+    pub manual_apps_pending: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claim {

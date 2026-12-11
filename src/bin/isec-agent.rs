@@ -184,12 +184,19 @@ fn config_arg(command:&str,mut args:impl Iterator<Item=String>,mac:bool)->Result
         // must never delay receipt or presentation of an approved patch plan.
         tokio::spawn(async move{
             let mut last=0i64;
+            let mut last_bundle_stamp:Option<u64>=None;
             loop{
                 match worker.approved().await{
                     Ok(true)=>{
                         if let Err(e)=worker.poll(true).await{eprintln!("Polling failed: {e}")}
-                        let t=now();if t.saturating_sub(last)>=worker.config.inventory_interval_seconds as i64{
-                            match worker.send_inventory(true).await{Ok(())=>last=t,Err(e)=>eprintln!("Inventory failed: {e}")}
+                        let t=now();
+                        let stamp=if cfg!(target_os="macos"){tokio::task::spawn_blocking(inventory::macos_apps::bundle_change_stamp).await.ok().flatten()}else{None};
+                        let changed=stamp.is_some()&&stamp!=last_bundle_stamp;
+                        if changed||t.saturating_sub(last)>=worker.config.inventory_interval_seconds as i64{
+                            match worker.send_inventory(true).await{
+                                Ok(())=>{last=t;last_bundle_stamp=stamp;},
+                                Err(e)=>eprintln!("Inventory failed: {e}")
+                            }
                         }
                     },
                     Ok(false)=>{},

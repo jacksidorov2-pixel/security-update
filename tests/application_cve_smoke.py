@@ -173,6 +173,31 @@ with tempfile.TemporaryDirectory() as work:
         assert {a['cve'] for a in old_assessment['items']}=={'CVE-2025-1398','CVE-2025-64984'},old_assessment
         assert all(a['state']=='reported_needs_review' for a in old_assessment['items'])
         assert call(oa+'/patches/pending',ot) is None
+        # Notices accompany a supported update; the direct apps are not a plan.
+        old_ff=dict(ff,short_version='160.0',build_version='160.0')
+        direct_apps=[old_ff,old_kes,old_mm]
+        def notice_inv(apps):
+            return dict(protocol=1,agent_version='0.8.24',platform='macos',hostname='MAC-NOTICE',os_version='14.7.2',arch='aarch64',
+                packages=[pkg('apple','macOS','14.7.2@23H311'),pkg('apple','Safari','18.2')]+[pkg('app_bundle',a['name'],a['short_version']) for a in apps],
+                mac_apps=apps,available=[dict(source='apple',name='Safari',target='18.6')],
+                sources=sources('apple','apple_updates','apple_native','app_bundle'),reboot_required=None)
+        nd,na,nt=device(notice_inv(direct_apps))
+        call(nd+'/patches/all',body={})
+        pending=call(na+'/patches/pending',nt)
+        assert [x['name'] for x in pending['plan']['updates']]==['Safari'],pending
+        notices={x['name']:x['cves'] for x in pending['manual_apps']}
+        assert notices=={'Firefox':['CVE-2025-15002'],'Kaspersky Anti-Virus For Mac':['CVE-2025-64984'],'Mattermost':['CVE-2025-1398']},notices
+        assert not pending.get('manual_apps_pending')
+        # A manual update to any app invalidates the previous assessment.
+        call(na+'/inventory',nt,notice_inv([ff,old_kes,actual_mm]))
+        pending=call(na+'/patches/pending',nt)
+        assert {x['name'] for x in pending['manual_apps']}=={'Kaspersky Anti-Virus For Mac'},pending
+        assert not {'Firefox','Mattermost'} & {x['source_package'] for x in call(nd+'/view/vulnerabilities')['assessment']['items']}
+        call(na+'/inventory',nt,notice_inv([ff,actual_kes,actual_mm]))
+        pending=call(na+'/patches/pending',nt)
+        assert not pending.get('manual_apps') and not pending.get('manual_apps_pending'),pending
+        assert {a['name']:a['short_version'] for a in call(nd+'/view/inventory')['inventory']['mac_apps']}=={'Firefox':'161.0','Kaspersky Anti-Virus For Mac':'12.2.1.191','Mattermost':'6.4.0'}
+        print('PASS: CVE notices for multiple standalone apps and fresh versions after manual updates')
         print('PASS: observed Mac bundle IDs, system component coverage, current versions excluded, older public CVE matches, no desktop/server conflation')
         print('PASS: Mac OS/Safari, CPE + CNA affected exact build, numeric range, explicit unknown, platform/source exclusions, rejection, >2000 CVEs, digest rollback, retained fleet assessment and no approval')
     finally:
