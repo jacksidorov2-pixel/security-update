@@ -129,6 +129,21 @@ with tempfile.TemporaryDirectory() as work:
             if fleet['unique_cves']==2013 and fleet['affected']==2:break
             time.sleep(.15)
         else:raise AssertionError(fleet)
+        # Repeated pages and filters must use one coherent fleet assessment;
+        # never accidentally cache a particular request's filter or offset.
+        baseline=call(ap+'/vulnerabilities?limit=100')
+        started=time.monotonic()
+        for _ in range(3):
+            warm=call(ap+'/vulnerabilities?limit=100')
+            assert warm['items']==baseline['items'] and warm['risk_summary']==baseline['risk_summary']
+        print('Warm fleet registry (3 requests, 2013 CVEs): %.3fs'%(time.monotonic()-started),flush=True)
+        page2=call(ap+'/vulnerabilities?limit=100&offset=100')
+        assert page2['total']==baseline['total']==2013
+        assert not {x['cve'] for x in baseline['items']} & {x['cve'] for x in page2['items']}
+        filtered=call(ap+'/vulnerabilities?q=CVE-2025-13014')
+        assert filtered['total']==1 and filtered['unique_cves']==2013
+        assert filtered['risk_summary']==baseline['risk_summary']
+        assert filtered['items'][0]['fixable_devices']==0
         new=record(13013,'google','chrome','macos')
         import_records([new],label='modified')
         fleet=call(ap+'/vulnerabilities')
@@ -197,6 +212,18 @@ with tempfile.TemporaryDirectory() as work:
         pending=call(na+'/patches/pending',nt)
         assert not pending.get('manual_apps') and not pending.get('manual_apps_pending'),pending
         assert {a['name']:a['short_version'] for a in call(nd+'/view/inventory')['inventory']['mac_apps']}=={'Firefox':'161.0','Kaspersky Anti-Virus For Mac':'12.2.1.191','Mattermost':'6.4.0'}
+        # A revoked device must disappear immediately even with a warm
+        # cached aggregate and before the next background fleet rebuild.
+        for _ in range(100):
+            row=call(ap+'/vulnerabilities?q=CVE-2025-13001')
+            if row['total']==1:break
+            time.sleep(.15)
+        else:raise AssertionError(row)
+        assert row['items'][0]['device_count']==1,row
+        call(fed+'/revoke',body={})
+        assert call(ap+'/vulnerabilities?q=CVE-2025-13001')['total']==0
+        assert all(x['device_count']>0 for x in call(ap+'/vulnerabilities')['items'])
+        print('PASS: warm registry filters, pagination, risk summary, feed invalidation and immediate revoked-device exclusion')
         print('PASS: CVE notices for multiple standalone apps and fresh versions after manual updates')
         print('PASS: observed Mac bundle IDs, system component coverage, current versions excluded, older public CVE matches, no desktop/server conflation')
         print('PASS: Mac OS/Safari, CPE + CNA affected exact build, numeric range, explicit unknown, platform/source exclusions, rejection, >2000 CVEs, digest rollback, retained fleet assessment and no approval')
