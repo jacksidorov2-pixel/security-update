@@ -361,7 +361,7 @@ function drawAgentReleases(c,d,inv){
     c.append(b);if(!cat.eligible)c.append(el('p','muted',agentReasonLabels[cat.reason]||'Системный модуль не готов к обновлению.'));
   }else c.append(el('p','muted','Нет опубликованной версии агента.'));
   c.append(tech);
-  if(cat?.removal_preflight)drawRemovalStatus(c,{...d,removal_preflight:cat.removal_preflight},false);
+  if(cat?.removal_preflight)drawRemovalStatus(c,{...d,removal_preflight:cat.removal_preflight,headless_removal:cat.headless_removal},false);
   title(c,'История назначений агента');
   for(const r of detail.agent_releases||[]){
     const body=add(el('div'),el('b','','Версия '+r.manifest.version),el('small','',time(r.created_at)),el('small','',r.message||'Ожидает системного модуля'));
@@ -723,6 +723,23 @@ function drawRemovalStatus(c,d,compact){
   if(removalEligible(d))c.append(button('Проверить перед удалением',()=>openRemovalPreflight([d])));
   else if(!info.supported&&!compact)c.append(el('p','muted','Проверка пока не поддерживается этим агентом.'));
   if(!compact)c.append(el('p','muted','Это диагностика, а не деинсталляция. Даже успешная проверка не разрешает удаление.'));
+  if(d.headless_removal)drawHeadlessRemoval(c,d,compact);
+}
+const headlessRemovalStates={awaiting_local:'Ожидает администратора на сервере',running:'Локальное удаление',manual_review:'Требуется проверить / завершить локально',core_removed:'Системные компоненты удалены по отчёту агента; доступ отозван',cancelled:'Разрешение отменено',expired:'Разрешение истекло'};
+function drawHeadlessRemoval(c,d,compact){
+  const info=d.headless_removal,j=info.latest;
+  if(j)c.append(el('small','device-sub',headlessRemovalStates[j.status]||'Неизвестный статус удаления'));
+  if(j?.status==='awaiting_local'){
+    if(!compact)c.append(el('p','muted','В SSH-терминале целевого сервера: sudo /usr/local/bin/isec-agent remove-headless. Подтвердите ID устройства. Разрешение действует 24 часа.'));
+    c.append(button('Отменить разрешение',async()=>{if(confirm('Отменить разрешение удаления '+d.label+'?'))try{await api('/devices/'+d.id+'/headless-removal/'+j.id+'/cancel','POST',{});await refresh();await refreshAgents()}catch(e){error(e)}}));
+  }
+  if(!compact&&['running','manual_review'].includes(j?.status))c.append(el('p','muted','При прерывании локальной операции: sudo /etc/isec-update/headless-removal-helper remove-headless. Не переустанавливайте агент до завершения.'));
+  if(info.eligible===true&&!d.revoked&&d.removal_preflight?.latest?.result?.layout==='headless'){
+    c.append(button('Разрешить удаление headless',async()=>{
+      if(!confirm('Разрешить удаление системных компонентов агента '+d.label+'? Потребуется отдельное подтверждение root-администратора на целевом сервере.'))return;
+      try{await api('/devices/'+d.id+'/headless-removal','POST',{preflight_id:d.removal_preflight.latest.id,confirmation:'REMOVE_HEADLESS'});await refresh();await refreshAgents()}catch(e){error(e)}
+    },'danger'));
+  }
 }
 let removalDialogGeneration=0,removalTargets=[],removalSelection=new Set(),removalBusy=false;
 function openRemovalPreflight(list){
