@@ -222,7 +222,7 @@ pub(super) async fn pending(State(s):State<App>,h:HeaderMap,Path(id):Path<String
     };
     let Some((job,raw,next_reminder,reminders))=row else{return Ok(Json(None))};
     let plan=decode_plan(&raw)?;if patch::is_bundle_plan(&plan){return Ok(Json(None))}
-    let (manual_apps,manual_apps_pending)=if let Some((revision,Some(raw)))=inventory{
+    let (manual_apps,manual_apps_pending)=if let Some((revision,Some(raw)))=inventory.filter(|(_,raw)|raw.as_deref().and_then(|v|serde_json::from_str::<Inventory>(v).ok()).is_some_and(|i|release::version(&i.agent_version).is_some_and(|v|v>=(0,8,24)))){
         let copy=s.clone();let device=id.clone();let snapshot=raw.clone();
         let cached=tokio::task::spawn_blocking(move||registry::manual_app_notices(&copy,&device,revision,&snapshot)).await.ok().flatten();
         let notices=match cached{Some(v)=>Some(v),None=>{
