@@ -29,6 +29,9 @@ fn capable(c:&Connection,id:&str)->Result<Option<String>,ApiError>{
  let row:Option<(String,String,String,i64)>=c.query_row("SELECT w.version,w.layout,d.platform,w.observed_at FROM managed_removal_workers w JOIN devices d ON d.id=w.device_id WHERE d.id=?1 AND d.revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=d.id),'approved')='approved'",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
  Ok(row.filter(|(v,l,p,t)|supported(v)&&layout_matches(p,l)&&*t<=now()&&now()-*t<=TTL).map(|(_,l,_,_)|l))
 }
+pub(super) fn has_worker(c:&Connection,id:&str)->Result<bool,ApiError>{
+ Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM managed_removal_workers WHERE device_id=?1)",[id],|r|r.get(0))?)
+}
 fn busy(c:&Connection,id:&str)->Result<bool,ApiError>{
  // No new assignment may be created after a removal is queued. Existing
  // active/uncertain work must be resolved before an operator can queue removal.
