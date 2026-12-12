@@ -1,0 +1,19 @@
+[Unit]
+Description=ISEC authorized agent removal worker
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/isec-update/removal-worker
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/etc/isec-update/removal-worker managed-removal-worker
+TimeoutStartSec=15min
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
