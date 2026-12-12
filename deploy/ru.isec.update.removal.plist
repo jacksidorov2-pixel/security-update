@@ -6,4 +6,6 @@
 <key>RunAtLoad</key><true/>
 <key>StartInterval</key><integer>60</integer>
 <key>ProcessType</key><string>Background</string>
+<key>StandardOutPath</key><string>/Library/Application Support/ISEC Update/removal.log</string>
+<key>StandardErrorPath</key><string>/Library/Application Support/ISEC Update/removal.err.log</string>
 </dict></plist>
