@@ -54,9 +54,11 @@ fn config()->Result<AgentConfig,Error>{
  if let Some(ca)=&c.ca_certificate{release::trusted_path(Path::new(ca),true)?;}
  Ok(c)
 }
-fn install_lock()->Result<fs::File,Error>{
- let p=path("install.lock");release::trusted_path(&p,true)?;let f=fs::OpenOptions::new().read(true).write(true).open(p)?;f.try_lock()?;Ok(f)
+fn try_install_lock()->Result<Option<fs::File>,Error>{
+ let p=path("install.lock");release::trusted_path(&p,true)?;let f=fs::OpenOptions::new().read(true).write(true).open(p)?;
+ match f.try_lock(){Ok(())=>Ok(Some(f)),Err(std::fs::TryLockError::WouldBlock)=>Ok(None),Err(e)=>Err(e.into())}
 }
+fn install_lock()->Result<fs::File,Error>{try_install_lock()?.ok_or_else(||"Installer or updater lock busy; retry later".into())}
 fn resolve(user:&str,device_id:&str)->Result<Owner,Error>{
  if user.is_empty()||user.len()>128||user.starts_with('-')||!user.bytes().all(|v|v.is_ascii_alphanumeric()||b"._-".contains(&v)){return Err("Unsupported local account name".into())}
  let uid:u32=checked("/usr/bin/id",&["-u",user])?.trim().parse()?;
@@ -257,6 +259,7 @@ pub(super) fn provision(user:&str)->Result<(),Error>{
   system(&["daemon-reload"])?;system(&["enable","--now","isec-agent-removal.timer"])?;
  }
  #[cfg(target_os="macos")]{
+  protected(&path("removal.log"))?;protected(&path("removal.err.log"))?;
   checked("/bin/launchctl",&["enable","system/ru.isec.update.removal"])?;
   if !launch_print("system/ru.isec.update.removal")?{checked("/bin/launchctl",&["bootstrap","system",SERVICE])?;}
  }
@@ -301,7 +304,7 @@ async fn finish(s:&State)->Result<(),Error>{
 }
 pub(super) async fn run(resume:bool)->Result<(),Error>{
  root()?;let exe=std::env::current_exe()?;if exe!=Path::new(WORKER){return Err("Run the provisioned root worker only".into())}
- release::trusted_path(&exe,true)?;let _lock=install_lock()?;
+ release::trusted_path(&exe,true)?;let Some(_lock)=try_install_lock()? else{if resume{return Err("Installer or updater lock busy".into())}return Ok(())};
  let state_path=path("managed-removal-state.json");let mut s:State=if exists(&state_path)?{
   let s:State=private_json(&state_path)?;
   if s.phase=="acknowledged"{return finish(&s).await}
