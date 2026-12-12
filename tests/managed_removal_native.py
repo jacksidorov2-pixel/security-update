@@ -140,7 +140,8 @@ with tempfile.TemporaryDirectory() as td:
                 result=sudo(agent,'enable-managed-removal','--owner',user,check=False)
                 assert result.returncode==0,result.stdout
                 if linux:
-                    sudo('systemctl','start','isec-agent-removal.service')
+                    attempt=sudo('systemctl','start','isec-agent-removal.service',check=False)
+                    if attempt.returncode:print(attempt.stdout,flush=True)
                 else:sudo('launchctl','kickstart','system/ru.isec.update.removal',check=False)
                 def state():return call(detail+'/view/agent')['release_catalog']['managed_removal']
                 wait(lambda:state()['eligible'],90)
@@ -173,6 +174,10 @@ with tempfile.TemporaryDirectory() as td:
                 call('/api/v1/agent/'+did+'/status',token=token,secure=True,status=401)
                 print('PASS: real '+layout+' managed removal, protected enrollment, service teardown, persistent worker cleanup, scoped receipt and preserved non-agent data',flush=True)
             finally:
+                if linux:print(sudo('journalctl','-u','isec-agent-removal.service','-n','80','--no-pager',check=False).stdout[-12000:],flush=True)
+                else:
+                    for log in ('removal.log','removal.err.log'):
+                        print(sudo('tail','-n','80',rootdir/log,check=False).stdout[-12000:],flush=True)
                 # Only fixture paths on an explicitly disposable CI runner.
                 if linux:
                     for unit in ['isec-agent-removal.timer','isec-agent-removal.service','isec-agent-updater.timer','isec-agent-updater.service','isec-agent-headless.service']:
