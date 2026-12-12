@@ -118,6 +118,9 @@ jobs:
           cp target/managed-test-AGENT_VERSION AGENT_VERSION
           cp target/managed-old target/debug/isec-agent
           ISEC_MANAGED_TEST_BINARY="$PWD/target/managed-candidate" python3 tests/tls_smoke.py
+      - name: Verify actual headless and desktop managed removal
+        run: ISEC_NATIVE_REMOVAL_TEST=1 python3 tests/managed_removal_native.py
+        timeout-minutes: 12
       - run: node --check web/app.js
       - name: Build portable Linux binaries (no host glibc dependency)
         run: |
@@ -349,6 +352,11 @@ jobs:
           python3 tests/macos_linkage.py target/mac-next
           export PATH="$(brew --prefix openssl@3)/bin:$PATH"
           ISEC_MACOS_MANAGED_TEST=1 ISEC_MACOS_TEST_OLD="$PWD/dist-macos-$arch/isec-agent" ISEC_MACOS_TEST_NEW="$PWD/target/mac-next" python3 tests/macos_release_upgrade.py
+      - name: Verify actual macOS managed removal and launchd cleanup
+        run: |
+          export PATH="$(brew --prefix openssl@3)/bin:$PATH"
+          ISEC_NATIVE_REMOVAL_TEST=1 ISEC_REMOVAL_TEST_AGENT="$PWD/dist-macos-$(uname -m)/isec-agent" python3 tests/managed_removal_native.py
+        timeout-minutes: 10
       # An explicit version request merged through review can publish both
       # already-tested Mac bundles without dispatch credentials. Ordinary
       # server-only pushes and PRs still do not publish agent artifacts.
