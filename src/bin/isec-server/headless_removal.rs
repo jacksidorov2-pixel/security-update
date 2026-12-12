@@ -29,6 +29,7 @@ pub(super) fn cancel_device(c:&Connection,id:&str)->Result<(),ApiError>{
     Ok(())
 }
 fn eligible(c:&Connection,id:&str)->Result<Option<String>,ApiError>{
+    if super::managed_removal::has_worker(c,id)?{return Ok(None)}
     let role=roles::read(c,id)?;
     if role["automatic"]["headless_inventory_only"]!=true{return Ok(None)}
     let row:Option<(String,i64)>=c.query_row("SELECT m.version,r.observed_at FROM managed_updaters m JOIN removal_capabilities r ON r.device_id=m.device_id AND r.version=m.version JOIN devices d ON d.id=m.device_id WHERE d.id=?1 AND d.platform='linux' AND d.revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=d.id),'approved')='approved'",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
