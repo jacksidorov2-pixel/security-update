@@ -361,7 +361,7 @@ function drawAgentReleases(c,d,inv){
     c.append(b);if(!cat.eligible)c.append(el('p','muted',agentReasonLabels[cat.reason]||'Системный модуль не готов к обновлению.'));
   }else c.append(el('p','muted','Нет опубликованной версии агента.'));
   c.append(tech);
-  if(cat?.removal_preflight)drawRemovalStatus(c,{...d,removal_preflight:cat.removal_preflight,headless_removal:cat.headless_removal},false);
+  if(cat?.removal_preflight)drawRemovalStatus(c,{...d,removal_preflight:cat.removal_preflight,headless_removal:cat.headless_removal,managed_removal:cat.managed_removal},false);
   title(c,'История назначений агента');
   for(const r of detail.agent_releases||[]){
     const body=add(el('div'),el('b','','Версия '+r.manifest.version),el('small','',time(r.created_at)),el('small','',r.message||'Ожидает системного модуля'));
@@ -724,6 +724,7 @@ function drawRemovalStatus(c,d,compact){
   else if(!info.supported&&!compact)c.append(el('p','muted','Проверка пока не поддерживается этим агентом.'));
   if(!compact)c.append(el('p','muted','Это диагностика, а не деинсталляция. Даже успешная проверка не разрешает удаление.'));
   if(d.headless_removal)drawHeadlessRemoval(c,d,compact);
+  if(d.managed_removal)drawManagedRemoval(c,d,compact);
 }
 const headlessRemovalStates={awaiting_local:'Ожидает администратора на сервере',running:'Локальное удаление',manual_review:'Требуется проверить / завершить локально',core_removed:'Системные компоненты удалены по отчёту агента; доступ отозван',cancelled:'Разрешение отменено',expired:'Разрешение истекло'};
 function drawHeadlessRemoval(c,d,compact){
@@ -773,6 +774,53 @@ $('removal-preflight-submit').addEventListener('click',async()=>{
     removalSelection.clear();await refresh();await refreshAgents();
   }catch(err){if(g===removalDialogGeneration&&e===epoch)$('removal-preflight-error').textContent=err.message}
   finally{if(g===removalDialogGeneration){removalBusy=false;$('removal-preflight-submit').disabled=!removalSelection.size}}
+});
+const managedRemovalStates={queued:'Ожидает подключения',running:'Удаление выполняется',manual_review:'Результат не подтверждён — требуется проверка',core_removed:'Основные компоненты удалены; регистрация отозвана',removed:'Удалён',cancelled:'Отменено',expired:'Срок истёк',unsupported:'Модуль удаления не подключён',busy:'Активные задания',already_pending:'Уже назначено'};
+function managedRemovalEligible(d){return d.approval==='approved'&&!d.revoked&&d.managed_removal?.eligible===true}
+function drawManagedRemoval(c,d,compact){
+  const info=d.managed_removal,j=info.latest;
+  if(!compact)title(c,'Централизованное удаление');
+  if(j)c.append(el('small','device-sub',managedRemovalStates[j.status]||'Неизвестный статус удаления'));
+  if(j?.status==='queued'&&!d.revoked)c.append(button('Отменить удаление',async()=>{
+    if(!confirm('Отменить ещё не начатое удаление '+d.label+'?'))return;
+    try{await api('/devices/'+d.id+'/managed-removal/'+j.id+'/cancel','POST',{});await refresh();await refreshAgents()}catch(e){error(e)}
+  }));
+  if(managedRemovalEligible(d))c.append(button('Удалить агент',()=>openManagedRemoval([d]),'danger'));
+  if(!compact&&!info.supported&&!d.revoked)c.append(el('p','muted','Требуется агент 0.8.32+ и отдельный системный модуль удаления, подключённый штатным установщиком.'));
+  if(!compact&&j?.status==='manual_review')c.append(el('p','warning','Не считайте потерю связи удалением. Проверьте локальный журнал модуля и завершите восстановление.'));
+}
+let managedRemovalGeneration=0,managedRemovalTargets=[],managedRemovalSelection=new Set(),managedRemovalBusy=false;
+function updateManagedRemoval(){ $('managed-removal-submit').disabled=managedRemovalBusy||!managedRemovalSelection.size||$('managed-removal-confirm').value!=='REMOVE'}
+function openManagedRemoval(list){
+  managedRemovalGeneration++;managedRemovalBusy=false;managedRemovalTargets=list.slice();managedRemovalSelection.clear();
+  $('managed-removal-confirm').value='';$('managed-removal-error').textContent='';
+  const panel=$('managed-removal-list');panel.replaceChildren();
+  for(const d of managedRemovalTargets){
+    const cb=el('input');cb.type='checkbox';cb.disabled=!managedRemovalEligible(d);cb.setAttribute('aria-label','Удалить '+d.label);
+    // Even the individual destructive action starts with an unchecked box.
+    cb.checked=false;
+    cb.addEventListener('change',()=>{if(cb.checked){if(managedRemovalSelection.size>=500){cb.checked=false;return}managedRemovalSelection.add(d.id)}else managedRemovalSelection.delete(d.id);updateManagedRemoval()});
+    panel.append(add(el('div','list-row'),add(el('div'),cb,el('b','',d.label),el('small','',d.platform+' · '+(managedRemovalEligible(d)?'Доступно':managedRemovalStates[d.managed_removal?.latest?.status]||'Недоступно')))));
+  }
+  if(!list.length)panel.append(el('p','muted','Нет устройств в текущем списке.'));
+  updateManagedRemoval();$('managed-removal-dialog').showModal();
+}
+$('managed-removal-open').addEventListener('click',()=>openManagedRemoval(filteredAgents()));
+$('managed-removal-confirm').addEventListener('input',updateManagedRemoval);
+$('managed-removal-dialog').addEventListener('close',()=>{managedRemovalGeneration++;managedRemovalTargets=[];managedRemovalSelection.clear();managedRemovalBusy=false;$('managed-removal-confirm').value='';$('managed-removal-list').replaceChildren();updateManagedRemoval()});
+$('managed-removal-submit').addEventListener('click',async()=>{
+  if(managedRemovalBusy||!managedRemovalSelection.size||$('managed-removal-confirm').value!=='REMOVE')return;
+  const ids=[...managedRemovalSelection],targets=managedRemovalTargets.slice(),g=managedRemovalGeneration,e=epoch;
+  if(!confirm('Деинсталлировать агенты на '+ids.length+' выбранных устройствах? Установка и регистрация других устройств не затрагиваются.'))return;
+  managedRemovalBusy=true;updateManagedRemoval();
+  try{
+    const a=await api('/agents/managed-removal','POST',{device_ids:ids,confirmation:'REMOVE_MANAGED_AGENTS'});
+    if(g!==managedRemovalGeneration||e!==epoch)return;
+    const panel=$('managed-removal-list');panel.replaceChildren(el('p','muted','Назначено: '+a.created));
+    for(const result of a.results)panel.append(row(targets.find(d=>d.id===result.device_id)?.label||result.device_id,'',managedRemovalStates[result.status]||result.status));
+    managedRemovalSelection.clear();$('managed-removal-confirm').value='';await refresh();await refreshAgents();
+  }catch(err){if(g===managedRemovalGeneration&&e===epoch)$('managed-removal-error').textContent=err.message}
+  finally{if(g===managedRemovalGeneration){managedRemovalBusy=false;updateManagedRemoval()}}
 });
 const policyLevels=['critical','high','medium','low'];
 const policyLabels={ok:'Оценено',pending:'Ожидает проверки',indexing:'Индексация',no_inventory:'Нет снимка',old_inventory:'Устаревший снимок',stale:'Устаревшая база',feed_unavailable:'База недоступна',incomplete_inventory:'Неполная инвентаризация',release_not_covered:'ОС не покрыта',unsupported:'Не поддерживается',disabled:'Предварительная оценка',no_candidates:'Нет новых подходящих исправлений',assigned:'Назначено',blocked:'Задание заблокировано',unassessed:'Не оценено',changed:'Данные изменились'};

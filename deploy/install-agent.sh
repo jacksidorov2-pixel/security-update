@@ -89,7 +89,7 @@ if os.path.lexists(p):
 PY
     exec 9>/etc/isec-update/install.lock
     flock -n 9 || fail 'Установка уже выполняется.'
-    for pending in /etc/isec-update/headless-removal-state.json /etc/isec-update/headless-removal-helper; do
+    for pending in /etc/isec-update/headless-removal-state.json /etc/isec-update/headless-removal-helper /etc/isec-update/managed-removal-state.json; do
         [[ ! -e "$pending" && ! -L "$pending" ]] || fail 'Незавершённое удаление агента. Завершите восстановление перед установкой.'
     done
     local marker=/etc/isec-update/headless-mode
@@ -337,6 +337,19 @@ ISEC_UPDATER_TIMER
         fi
     fi
     printf '[4/4] Готово: ISEC Agent %s. Проверьте устройство в портале; если регистрация ожидает одобрения, одобрите её.\n' "$(as_user "$agent" --version)"
+    # Release the installer lock before the separate trusted provisioning command.
+    flock -u 9
+    exec 9>&-
+    if python3 - "$version" <<'PY'
+import re,sys
+v=sys.argv[1]
+raise SystemExit(0 if re.fullmatch(r"[0-9]+\\.[0-9]+\\.[0-9]+",v) and tuple(map(int,v.split("."))) >= (0,8,32) else 1)
+PY
+    then
+        /usr/local/bin/isec-agent enable-managed-removal --owner "$employee" || fail 'Агент установлен, но подключение модуля удаления не завершено.'
+    else
+        printf 'Для централизованного удаления требуется агент 0.8.32+ и enable-managed-removal.\\n'
+    fi
     cleanup
     trap - EXIT
 }
