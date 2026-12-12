@@ -45,7 +45,7 @@ fn busy(c:&Connection,id:&str)->Result<bool,ApiError>{
 pub(super) fn summary(c:&Connection,id:&str)->Result<Value,ApiError>{
     expire(c)?;
     let j=c.query_row("SELECT id,status,created_at,updated_at,expires_at FROM headless_removals WHERE device_id=?1 ORDER BY created_at DESC,rowid DESC LIMIT 1",[id],|r|Ok(json!({"id":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,"created_at":r.get::<_,i64>(2)?,"updated_at":r.get::<_,i64>(3)?,"expires_at":r.get::<_,i64>(4)?}))).optional()?;
-    Ok(json!({"eligible":eligible(c,id)?.is_some()&&!active(c,id)?&&!busy(c,id)?,"latest":j,"local_confirmation_required":true}))
+    Ok(json!({"eligible":eligible(c,id)?.is_some()&&!active(c,id)?&&!super::managed_removal::active(c,id)?&&!busy(c,id)?,"latest":j,"local_confirmation_required":true}))
 }
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]
 pub(super) struct Permit{preflight_id:String,confirmation:String}
@@ -53,7 +53,7 @@ pub(super) async fn create(State(s):State<App>,h:HeaderMap,Path(id):Path<String>
     admin(&s,&h)?;
     if input.confirmation!="REMOVE_HEADLESS"{return Err(bad("Explicit removal confirmation required"))}
     let mut c=db(&s)?;let tx=c.transaction()?;super::expire(&tx)?;server_plans::reconcile(&tx,&id)?;
-    if active(&tx,&id)?||busy(&tx,&id)?{return Err(conflict("Active assignment or removal; resolve it first"))}
+    if active(&tx,&id)?||super::managed_removal::active(&tx,&id)?||busy(&tx,&id)?{return Err(conflict("Active assignment or removal; resolve it first"))}
     let p=eligible(&tx,&id)?.ok_or_else(||conflict("Headless 0.8.31+ with recent successful preflight required"))?;
     if p!=input.preflight_id{return Err(conflict("Preflight changed; refresh device"))}
     let job=Uuid::new_v4().to_string();let t=now();
