@@ -84,6 +84,7 @@ pub(super) async fn claim(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(S
  let row:Option<(String,String,Option<Vec<u8>>)>=tx.query_row("SELECT status,layout,receipt_hash FROM managed_removals WHERE device_id=?1 AND id=?2",params![id,job],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
  let (status,layout,hash)=row.ok_or_else(missing)?;
  if layout!=input.layout{return Err(conflict("Layout changed"))}
+ if matches!(status.as_str(),"cancelled"|"expired")&&hash.is_none(){tx.commit()?;return Ok(Json(json!({"id":job,"status":status,"claimed":false})))}
  if matches!(status.as_str(),"running"|"manual_review")&&hash.as_deref().is_some_and(|v|matches_hash(v,&input.receipt)){tx.commit()?;return Ok(Json(json!({"id":job,"claimed":true})))}
  if status!="queued"||capable(&tx,&id)?.as_deref()!=Some(layout.as_str())||busy(&tx,&id)?||headless_removal::active(&tx,&id)?{return Err(conflict("Removal no longer eligible"))}
  let t=now();
@@ -100,6 +101,7 @@ pub(super) async fn report(State(s):State<App>,Path((id,job)):Path<(String,Strin
  if status=="core_removed"&&input.core_removed{tx.commit()?;return Ok(Json(json!({"ok":true,"status":"core_removed"})))}
  if !matches!(status.as_str(),"running"|"manual_review"){return Err(conflict("No claimed removal"))}
  if !input.core_removed{
+  if status=="manual_review"{tx.commit()?;return Ok(Json(json!({"ok":true,"status":"manual_review"})))}
   tx.execute("UPDATE managed_removals SET status='manual_review',updated_at=?3 WHERE device_id=?1 AND id=?2",params![id,job,now()])?;
   audit(&tx,"agent","managed.remove.review",&id,&job)?;tx.commit()?;return Ok(Json(json!({"ok":true,"status":"manual_review"})))
  }
