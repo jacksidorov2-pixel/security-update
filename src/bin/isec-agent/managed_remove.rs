@@ -27,7 +27,7 @@ const MAC_FILES:&[&str]=&["/Library/PrivilegedHelperTools/ru.isec.update.agent",
 struct Owner{user:String,uid:u32,home:String,layout:String,device_id:String}
 #[derive(Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct State{owner:Owner,job:String,receipt:String,phase:String}
+struct State{owner:Owner,job:String,receipt:String,phase:String,report_config:AgentConfig}
 fn path(name:&str)->PathBuf{Path::new(ROOT).join(name)}
 fn exists(p:&Path)->Result<bool,Error>{match fs::symlink_metadata(p){Ok(_)=>Ok(true),Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}}
 fn protected(p:&Path)->Result<bool,Error>{if !exists(p)?{return Ok(false)}release::trusted_path(p,true)?;Ok(true)}
@@ -257,34 +257,54 @@ pub(super) fn provision(user:&str)->Result<(),Error>{
   system(&["daemon-reload"])?;system(&["enable","--now","isec-agent-removal.timer"])?;
  }
  #[cfg(target_os="macos")]{
+  checked("/bin/launchctl",&["enable","system/ru.isec.update.removal"])?;
   if !launch_print("system/ru.isec.update.removal")?{checked("/bin/launchctl",&["bootstrap","system",SERVICE])?;}
  }
  println!("Managed removal worker enabled for enrolled device.");Ok(())
 }
 fn save(s:&State)->Result<(),Error>{write(&path("managed-removal-state.json"),&serde_json::to_vec(s)?,0o600)}
-fn finish()->Result<(),Error>{
- // ACK has been durably recorded. The receipt and root credentials can
- // now be removed. Keep the timer/daemon until the final local cleanup.
+async fn finish(s:&State)->Result<(),Error>{
+ // The retained report configuration contains ONLY the scoped receipt, not
+ // the old enrollment token. It can survive deletion of the root config.
+ if s.report_config.device_id!=s.owner.device_id||s.report_config.token!=s.receipt||s.report_config.allow_local_http{return Err("Invalid cleanup receipt state".into())}
+ Uuid::parse_str(&s.owner.device_id)?;Uuid::parse_str(&s.job)?;
+ if let Some(ca)=&s.report_config.ca_certificate{release::trusted_path(Path::new(ca),true)?;}
+ let reporter=Agent::new(s.report_config.clone())?;
+ // ACK has been durably recorded. Validate fixed local worker components
+ // again, then erase root credentials and all persistent worker files.
+ fixed(SERVICE,SERVICE_TEXT,false)?;
+ #[cfg(target_os="linux")]fixed(TIMER,TIMER_TEXT,false)?;
  delete(&path("agent-updater.json"))?;delete(&path("removal-owner.json"))?;
  #[cfg(target_os="linux")]{
   if protected(Path::new(TIMER))?{system(&["stop","isec-agent-removal.timer"])?;system(&["disable","isec-agent-removal.timer"])?;delete(Path::new(TIMER))?;}
   delete(Path::new(SERVICE))?;system(&["daemon-reload"])?;
  }
- #[cfg(target_os="macos")]delete(Path::new(SERVICE))?;
- delete(&path("managed-removal-state.json"))?;delete(Path::new(WORKER))?;
  #[cfg(target_os="macos")]{
-  // Last operation: launchd may terminate the current worker on bootout.
-  // The service and executable are already absent.
+  // Prevent new launches, including after reboot, before deleting our plist.
+  checked("/bin/launchctl",&["disable","system/ru.isec.update.removal"])?;
+  delete(Path::new(SERVICE))?;
+ }
+ delete(&path("managed-removal-state.json"))?;delete(Path::new(WORKER))?;
+ // The running process can still report after its executable is unlinked.
+ // If the final HTTPS report is lost, the console retains core_removed,
+ // never infers complete removal from silence.
+ let result:Result<Value,Error>=reporter.call(Method::POST,&format!("/managed-removal/{}/report",s.job),Some(&json!({"receipt":s.receipt,"core_removed":true,"cleanup_complete":true}))).await;
+ #[cfg(target_os="macos")]{
+  // The worker's loaded launchd entry can be removed only as the final
+  // action: bootout may terminate this very process. No persistent plist,
+  // binary or token remains; provisioning re-enables this exact label.
   if launch_print("system/ru.isec.update.removal")?{let _=checked("/bin/launchctl",&["bootout","system/ru.isec.update.removal"]);}
  }
- println!("Core removal acknowledged; local worker cleanup completed.");Ok(())
+ let v=result?;
+ if v["ok"]!=true||v["status"]!="removed"{return Err("Final cleanup report not acknowledged".into())}
+ println!("Core removal and persistent worker cleanup acknowledged.");Ok(())
 }
 pub(super) async fn run(resume:bool)->Result<(),Error>{
  root()?;let exe=std::env::current_exe()?;if exe!=Path::new(WORKER){return Err("Run the provisioned root worker only".into())}
  release::trusted_path(&exe,true)?;let _lock=install_lock()?;
  let state_path=path("managed-removal-state.json");let mut s:State=if exists(&state_path)?{
   let s:State=private_json(&state_path)?;
-  if s.phase=="acknowledged"{return finish()}
+  if s.phase=="acknowledged"{return finish(&s).await}
   s
  }else{
   if resume{return Err("No recovery state".into())}
@@ -296,7 +316,9 @@ pub(super) async fn run(resume:bool)->Result<(),Error>{
   let v:Value=reply.error_for_status()?.json().await?;
   if v.is_null(){return Ok(())}if v["kind"]!="managed_remove_v1"{return Err("Unknown removal operation".into())}
   let job=v["id"].as_str().ok_or("Missing removal job")?.to_owned();Uuid::parse_str(&job)?;
-  let s=State{owner:o,job,receipt:format!("{}{}",Uuid::new_v4().simple(),Uuid::new_v4().simple()),phase:"prepared".into()};save(&s)?;s
+  let receipt=format!("{}{}",Uuid::new_v4().simple(),Uuid::new_v4().simple());
+  let mut report_config=a.config.clone();report_config.token=receipt.clone();
+  let s=State{owner:o,job,receipt,phase:"prepared".into(),report_config};save(&s)?;s
  };
  Uuid::parse_str(&s.owner.device_id)?;Uuid::parse_str(&s.job)?;
  if s.receipt.len()!=64||!s.receipt.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()){return Err("Invalid receipt state".into())}
@@ -326,5 +348,5 @@ pub(super) async fn run(resume:bool)->Result<(),Error>{
  if s.phase!="removed"{return Err("Unknown removal recovery phase".into())}
  let v:Value=a.call(Method::POST,&format!("/managed-removal/{}/report",s.job),Some(&json!({"receipt":s.receipt,"core_removed":true}))).await?;
  if v["ok"]!=true||v["status"]!="core_removed"{return Err("Removal report not acknowledged".into())}
- s.phase="acknowledged".into();save(&s)?;finish()
+ s.phase="acknowledged".into();save(&s)?;finish(&s).await
 }
