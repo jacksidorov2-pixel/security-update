@@ -7,7 +7,7 @@ pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
  device_id TEXT PRIMARY KEY REFERENCES devices(id),version TEXT NOT NULL,layout TEXT NOT NULL,observed_at INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS managed_removals(
  id TEXT PRIMARY KEY,device_id TEXT NOT NULL REFERENCES devices(id),layout TEXT NOT NULL,
- status TEXT NOT NULL CHECK(status IN ('queued','running','manual_review','core_removed','cancelled','expired')),
+ status TEXT NOT NULL CHECK(status IN ('queued','running','manual_review','core_removed','removed','cancelled','expired')),
  created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,claim_until INTEGER,receipt_hash BLOB);
  CREATE UNIQUE INDEX IF NOT EXISTS managed_removal_active ON managed_removals(device_id) WHERE status IN ('queued','running','manual_review');
  CREATE INDEX IF NOT EXISTS managed_removal_history ON managed_removals(device_id,created_at DESC);")
@@ -94,14 +94,22 @@ pub(super) async fn claim(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(S
  if tx.execute("UPDATE managed_removals SET status='running',receipt_hash=?3,claim_until=?4,updated_at=?5 WHERE device_id=?1 AND id=?2 AND status='queued'",params![id,job,digest(&input.receipt).as_slice(),t+LEASE,t])?!=1{return Err(conflict("Removal not queued"))}
  audit(&tx,"agent","managed.remove.claim",&id,&job)?;tx.commit()?;Ok(Json(json!({"id":job,"claimed":true})))
 }
-#[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct Report{receipt:String,core_removed:bool}
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct Report{receipt:String,core_removed:bool,#[serde(default)]cleanup_complete:bool}
 pub(super) async fn report(State(s):State<App>,Path((id,job)):Path<(String,String)>,Json(input):Json<Report>)->Api{
  if !valid_receipt(&input.receipt)||Uuid::parse_str(&id).is_err()||Uuid::parse_str(&job).is_err(){return Err(denied())}
  let mut c=db(&s)?;let tx=c.transaction()?;
  let row:Option<(String,Option<Vec<u8>>)>=tx.query_row("SELECT status,receipt_hash FROM managed_removals WHERE device_id=?1 AND id=?2",params![id,job],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
  let (status,hash)=row.ok_or_else(denied)?;
  if !hash.as_deref().is_some_and(|v|matches_hash(v,&input.receipt)){return Err(denied())}
- if status=="core_removed"&&input.core_removed{tx.commit()?;return Ok(Json(json!({"ok":true,"status":"core_removed"})))}
+ if input.cleanup_complete{
+  if !input.core_removed||!matches!(status.as_str(),"core_removed"|"removed"){return Err(conflict("Core removal must be acknowledged first"))}
+  if status=="core_removed"{
+   tx.execute("UPDATE managed_removals SET status='removed',updated_at=?3 WHERE device_id=?1 AND id=?2",params![id,job,now()])?;
+   audit(&tx,"agent","managed.remove.cleanup_report",&id,&job)?;
+  }
+  tx.commit()?;return Ok(Json(json!({"ok":true,"status":"removed"})))
+ }
+ if matches!(status.as_str(),"core_removed"|"removed")&&input.core_removed{tx.commit()?;return Ok(Json(json!({"ok":true,"status":status})))}
  if !matches!(status.as_str(),"running"|"manual_review"){return Err(conflict("No claimed removal"))}
  if !input.core_removed{
   if status=="manual_review"{tx.commit()?;return Ok(Json(json!({"ok":true,"status":"manual_review"})))}
