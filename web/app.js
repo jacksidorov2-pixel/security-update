@@ -480,7 +480,7 @@ function setSection(section,load=true){
   }
   for(const [key,id] of [['servers','servers-tab'],['unknown','unknown-tab']]){$(id).classList.toggle('active',section===key);$(id).setAttribute('aria-pressed',String(section===key))}
   if(!fleet)stopView();if(section!=='overview'){stopMosaic();stopSocEvents();}if(section!=='cve')stopCves();if(section!=='updates')stopUpdates();if(section!=='agents')stopAgents();if(section!=='policies')stopPolicies();if(section!=='sources')stopSources();
-  if(load){if(fleet)renderDevices();if(section==='overview'){void refreshMosaic();void refreshSocEvents();}else if(section==='cve')void refreshCves();else if(section==='updates')void refreshUpdateCatalog();else if(section==='agents')void refreshAgents();else if(section==='policies')void refreshPolicies();else if(section==='sources')void refreshSources();else if(fleet&&selected)void loadView()}
+  if(load){if(fleet)renderDevices();if(section==='overview'){void refreshMosaic();void refreshSocEvents(true);}else if(section==='cve')void refreshCves();else if(section==='updates')void refreshUpdateCatalog();else if(section==='agents')void refreshAgents();else if(section==='policies')void refreshPolicies();else if(section==='sources')void refreshSources();else if(fleet&&selected)void loadView()}
 }
 
 function priorityPill(priority){return pill(priority||'unknown',priority==='critical'||priority==='high'?'bad':'warning')}
@@ -1025,9 +1025,9 @@ function renderMosaic(force=false){
   const mode=$('mosaic-mode').value||'risk',os=$('mosaic-os').value,signal=$('mosaic-signal').value,table=$('mosaic-table-toggle').checked;
   const active=devices.filter(d=>!d.revoked),model=mosaicModel(active,mosaicPayload,mode,os,signal,mosaicFleetTime);
   const key=JSON.stringify([model.map(x=>[x.d.id,x.d.hostname,x.d.label,x.d.platform,x.d.online,x.d.available_count,x.state,x.risk,x.d.classification?.role]),mosaicPayload?.summary,mosaicPayload?.indexed_at,mosaicError,mode,os,signal,table,mosaicOffset]);
+  renderSocPriorities(active,mosaicPayload,mosaicFleetTime);
   if(!force&&key===mosaicRenderKey)return;
   mosaicRenderKey=key;
-  renderSocPriorities(active,mosaicPayload,mosaicFleetTime);
   const oldFocus=document.activeElement?.dataset?.mosaicId;
   const approved=active.filter(d=>d.approval==='approved'),summary=mosaicPayload?.summary;
   const versions=new Map((mosaicPayload?.devices||[]).map(x=>[x.id,x]));
@@ -1092,9 +1092,9 @@ const socActions={
 'managed.remove.queue':'Удаление агента назначено','managed.remove.claim':'Удаление начато','managed.remove.cancel':'Удаление отменено','managed.remove.review':'Удаление требует проверки','managed.remove.core_report':'Основные компоненты удалены','managed.remove.cleanup_report':'Удаление подтверждено'
 };
 const socStatuses={scanned:'Сканирование завершено',completed:'Команда завершена',declined:'Отказ',defer:'Отложено',later:'Отложено',refuse:'Отказ',deferred:'Отложено',ignored:'Без ответа'};
-let socEventRequest=null,socEventPaused=false,socEventBefore=null,socEventNext=null,socEventKey='';
+let socEventRequest=null,socEventPaused=false,socEventBefore=null,socEventNext=null,socEventKey='',socPriorityKey='';
 function stopSocEvents(){socEventRequest?.abort();socEventRequest=null}
-function resetSocEvents(){stopSocEvents();socEventPaused=false;socEventBefore=null;socEventNext=null;socEventKey='';$('soc-events').replaceChildren();$('soc-event-status').textContent='Ожидание событий';$('soc-event-category').value='';$('soc-event-pause').textContent='Пауза';$('soc-event-pause').setAttribute('aria-pressed','false');$('soc-event-more').disabled=true;$('soc-priorities').replaceChildren();$('soc-top-devices').replaceChildren()}
+function resetSocEvents(){stopSocEvents();socEventPaused=false;socEventBefore=null;socEventNext=null;socEventKey='';socPriorityKey='';$('soc-events').replaceChildren();$('soc-event-status').textContent='Ожидание событий';$('soc-event-category').value='';$('soc-event-pause').textContent='Пауза';$('soc-event-pause').setAttribute('aria-pressed','false');$('soc-event-more').disabled=true;$('soc-priorities').replaceChildren();$('soc-top-devices').replaceChildren()}
 function socRanked(fleet,payload,t){
   if(!payload||!t)return [];
   return mosaicModel(fleet,payload,'risk','','',t).filter(x=>x.d.approval==='approved'&&x.risk?.counts&&x.d.inventory_at&&t-x.d.inventory_at<=86400)
@@ -1104,6 +1104,8 @@ function renderSocPriorities(fleet,payload,t){
   const ranked=socRanked(fleet,payload,t),root=$('soc-priorities'),top=$('soc-top-devices');
   const specs=[['P1','p1',x=>x.state==='p1'],['P2','p2',x=>x.state==='p2'],['KEV','p1',x=>x.risk.counts.kev>0],['Эксплойт + EPSS','p2',x=>x.risk.counts.exploit_epss>0]];
   const approved=fleet.filter(d=>d.approval==='approved'),byId=new Map((payload?.devices||[]).map(x=>[x.id,x])),valid=payload&&t&&byId.size===approved.length&&approved.every(d=>byId.get(d.id)?.revision===d.inventory_revision&&byId.get(d.id)?.inventory_at===d.inventory_at);
+  const key=JSON.stringify([!!valid,ranked.map(x=>[x.d.id,x.d.hostname,x.d.label,x.state,x.risk.counts])]);
+  if(key===socPriorityKey)return;socPriorityKey=key;
   const grid=el('div','soc-priority-grid');
   for(const [name,kind,predicate] of specs){const block=el('div','soc-cell soc-'+kind);block.append(el('strong','',valid?ranked.filter(predicate).length:'—'),el('small','',name+' · устройств'));grid.append(block)}
   root.replaceChildren(grid);
