@@ -5,11 +5,17 @@ test -f /.dockerenv
 test -x /usr/bin/zypper
 # Rolling-release mirrors can briefly disagree with repository metadata.
 # Retry only dependency setup, never the signed native transaction assertions.
+# The fixture dependencies are all in OSS. Do not refresh Non-Oss,
+# multimedia codecs or the update repository in this disposable container.
+# Keep the same signature verification and use the official HTTPS OSS URL.
+mkdir -p /tmp/isec-bootstrap-repos
+mv /etc/zypp/repos.d/*.repo /tmp/isec-bootstrap-repos/ 2>/dev/null || true
+zypper --non-interactive addrepo --gpgcheck https://download.opensuse.org/tumbleweed/repo/oss/ isec-bootstrap-oss
 bootstrap_ok=0
 for attempt in 1 2 3; do
   echo "openSUSE test dependency setup: attempt $attempt/3"
-  if timeout 100s zypper --non-interactive --gpg-auto-import-keys refresh --force &&
-     timeout 150s zypper --non-interactive --gpg-auto-import-keys install --no-recommends -y rpm-build createrepo_c shadow util-linux python3 gpg2; then
+  if timeout 240s zypper --non-interactive --gpg-auto-import-keys refresh --force isec-bootstrap-oss &&
+     timeout 300s zypper --non-interactive --gpg-auto-import-keys install --no-recommends -y rpm-build createrepo_c shadow util-linux python3 gpg2; then
     bootstrap_ok=1
     break
   fi
