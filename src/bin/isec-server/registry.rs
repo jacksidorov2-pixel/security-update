@@ -294,7 +294,7 @@ fn accumulate_applications(apps:&mut BTreeMap<(String,String),ApplicationRisk>,e
         let confirmed=findings.values().filter(|(yes,_)|*yes).count();
         let review=findings.len()-confirmed;
         row.confirmed_pairs+=confirmed;row.review_pairs+=review;
-        row.confirmed_devices+=usize::from(confirmed>0);row.review_devices+=usize::from(review>0);
+        if confirmed>0{row.confirmed_devices+=1}if review>0{row.review_devices+=1}
         for (yes,p) in findings.values(){if *yes&&rank(p)>rank(&row.priority){row.priority=p.clone()}}
     }
 }
@@ -497,6 +497,18 @@ mod mosaic_tests{
         ]);
         let result=mosaic_counts(&f,|id,p|{assert_eq!(id,"CVE-2026-1");assert_eq!(p,"high");json!({"priority":"p2","kev":true,"public_exploit":{"combined":false}})});
         assert_eq!(result,json!({"confirmed":1,"review":2,"priority":"p2","kev":1,"exploit_epss":0}));
+    }
+    #[test]
+    fn application_counts_keep_evidence_and_vendor_separate(){
+        let f=|vendor:&str,state:&str,priority:&str|json!({"vendor":vendor,"source_package":"demo","state":state,"priority":priority});
+        let entry=Entry{revision:1,inventory_digest:None,feed:None,calculated_at:now(),assessment:json!({}),status:"ok".into(),vendor:"canonical".into(),os:String::new(),os_group:String::new(),updates:vec![],counts:json!({}),findings:BTreeMap::from([
+            ("CVE-2025-1000".into(),vec![f("canonical","affected_version","high"),f("canonical","affected_version","high"),f("canonical","reported_needs_review","critical"),f("nvd","reported_needs_review","critical")]),
+            ("CVE-2025-1001".into(),vec![f("canonical","reported_needs_review","critical")])
+        ]),fixes:BTreeMap::new()};
+        let mut apps=BTreeMap::new();accumulate_applications(&mut apps,&entry);accumulate_applications(&mut apps,&entry);
+        let out=application_summary(apps);assert_eq!(out["total_components"],2);
+        assert_eq!(out["items"][0],json!({"vendor":"canonical","name":"demo","confirmed_pairs":2,"review_pairs":2,"confirmed_devices":2,"review_devices":2,"priority":"high"}));
+        assert_eq!(out["items"][1],json!({"vendor":"nvd","name":"demo","confirmed_pairs":0,"review_pairs":2,"confirmed_devices":0,"review_devices":2,"priority":"unknown"}));
     }
     #[test]
     fn no_finding_is_not_an_invented_priority(){
