@@ -121,6 +121,14 @@ with tempfile.TemporaryDirectory() as work:
         else:raise AssertionError(a)
         dashboard='/api/v1/admin/dashboard'
         call(dashboard,None,status=401);call(dashboard,key,status=401)
+        events=dashboard+'/events'
+        call(events,None,status=401);call(events,key,status=401)
+        call(events+'?limit=101',status=400);call(events+'?category=invalid',status=400);call(events+'?before=0',status=400)
+        page=call(events+'?category=device&limit=1')
+        assert len(page['events'])==1 and page['next_before'] is not None,page
+        older=call(events+'?category=device&limit=1&before='+str(page['next_before']))
+        assert older['events'][0]['id']<page['events'][0]['id'],older
+        assert not call(events+'?category=risk')['events'] # first assessment is baseline
         board=call(dashboard)
         assert board['summary']=={'approved_devices':1,'affected_devices':1,'confirmed_pairs':5,'unique_confirmed_cves':5,'incomplete_devices':0},board
         tile=board['devices'][0]
