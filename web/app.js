@@ -483,6 +483,40 @@ function setSection(section,load=true){
   if(load){if(fleet)renderDevices();if(section==='overview')void refreshMosaic();else if(section==='cve')void refreshCves();else if(section==='updates')void refreshUpdateCatalog();else if(section==='agents')void refreshAgents();else if(section==='policies')void refreshPolicies();else if(section==='sources')void refreshSources();else if(fleet&&selected)void loadView()}
 }
 
+function priorityPill(priority){return pill(priority||'unknown',priority==='critical'||priority==='high'?'bad':'warning')}
+const riskPriorities={p1:'P1 · срочно',p2:'P2 · высокий',p3:'P3 · средний',p4:'P4 · низкий',unknown:'Не определён'};
+const riskReasons={kev:'Эксплуатация подтверждена CISA',vendor_critical:'Critical по поставщику',cvss_and_epss:'CVSS ≥ 9 и EPSS ≥ 20%',vendor_high:'High по поставщику',cvss_critical:'CVSS ≥ 9',epss_high:'EPSS ≥ 10%',public_exploit:'Верифицированная запись о публичном эксплойте / PoC',exploit_and_epss:'Публичный эксплойт и высокий актуальный EPSS',medium_or_cvss:'Medium по поставщику или CVSS ≥ 4',low_or_cvss:'Низкая важность или низкий CVSS',insufficient_data:'Недостаточно данных'};
+const riskStatus={fresh:'актуально',stale:'устарело',not_scored:'нет оценки',not_loaded:'нет данных'};
+function riskPill(r){return pill(riskPriorities[r?.priority]||riskPriorities.unknown,['p1','p2'].includes(r?.priority)?'bad':r?.priority==='p3'?'warning':'')}
+function riskScore(r,kind){const score=r?.[kind]?.score;if(score==null)return '—';return (kind==='cvss'?score.toFixed(1):(score*100).toFixed(2)+'%')+(r[kind+'_status']==='stale'?' · устар.':'')}
+function kevLabel(r){return r?.kev===true?'Да'+(r.kev_status==='stale'?' · устар.':''):r?.kev===false?'Нет':'—'}
+const exploitLabels={present:'Есть',review:'Требуется проверка',not_found:'Не найден',unknown:'Нет данных'};
+function exploitLabel(r){const e=r?.public_exploit;return (exploitLabels[e?.status]||exploitLabels.unknown)+(e?.edb_checked_at&&!e.edb_fresh&&['present','review'].includes(e?.status)&&(e.verified_edb_id||e.review_edb_id)?' · устар.':'')}
+function exploitPill(r){return pill(exploitLabel(r),r?.public_exploit?.status==='present'?'bad':r?.public_exploit?.status==='review'?'warning':'')}
+function exploitDetail(c,r){
+  const e=r?.public_exploit;if(!e)return;
+  title(c,'Публичный эксплойт / PoC');
+  c.append(add(el('div','actions'),exploitPill(r),e.combined?pill('Высокий EPSS + эксплойт','bad'):el('span','muted','Порог EPSS: '+(e.epss_threshold*100).toFixed(1)+'%')));
+  if(e.edb_checked_at)c.append(row('Exploit-DB','Проверка каталога: '+time(e.edb_checked_at),e.edb_fresh?'Актуально':'Последние известные данные'));
+  for(const [key,label] of [['verified_edb_id','Верифицированная запись'],['review_edb_id','Неверифицированная запись']]){
+    if(e[key])c.append(row(label,'Exploit-DB · точная связь CVE','EDB-ID '+e[key]));
+  }
+  if(e.nvd_tagged_references!=null)c.append(row('NVD','Метки Exploit — только свидетельство для проверки'+(e.nvd_checked_at?' · '+time(e.nvd_checked_at):''),String(e.nvd_tagged_references)+(e.nvd_fresh?'':' · устар.')));
+  c.append(el('p','muted','Наличие записи о публичном PoC не гарантирует эксплуатацию установленной версии. KEV подтверждает эксплуатацию в атаках, но не публичность. Приоритет — для аналитика, не разрешение на установку.'));
+}
+function riskDetail(c,r,id){
+  if(!r)return;title(c,'Приоритет устранения');
+  c.append(add(el('div','actions'),riskPill(r),pill('KEV: '+kevLabel(r),r.kev===true?'bad':''),el('small','muted','CVSS '+riskScore(r,'cvss')+' · EPSS '+riskScore(r,'epss')+' · Эксплойт: '+exploitLabel(r))));
+  c.append(el('p','muted',riskReasons[r.reason]||r.reason));
+  const main=c;c=disclosure('Обоснование и источники риска');
+  c.append(row('CVSS',r.cvss?(r.cvss.version+' · '+r.cvss.source+' · '+r.cvss.metric_type):'Оценка не получена',riskScore(r,'cvss')));
+  if(r.cvss)c.append(el('p','muted risk-vector',r.cvss.vector));
+  c.append(row('EPSS',r.epss?('Дата: '+r.epss.score_date+' · процентиль: '+(r.epss.percentile*100).toFixed(1)+'%'):'Оценка не получена',riskScore(r,'epss')));
+  exploitDetail(c,r);
+  if(r.kev_details)c.append(row('CISA KEV','Добавлено: '+r.kev_details.date_added+' · срок CISA (не наш SLA): '+r.kev_details.due_date,'Ransomware: '+(r.kev_details.ransomware||'—')));
+  c.append(el('p','muted','NVD: '+(riskStatus[r.cvss_status]||'—')+' · EPSS: '+(riskStatus[r.epss_status]||'—')+' · KEV: '+(riskStatus[r.kev_status]||'—')));
+  const link=el('a','','NVD ↗');link.href='https://nvd.nist.gov/vuln/detail/'+encodeURIComponent(id);link.target='_blank';link.rel='noopener noreferrer';c.append(link);main.append(c);
+}
 let mosaicRequest=null,mosaicPayload=null,mosaicOffset=0,mosaicError='',mosaicRenderKey='';
 const MOSAIC_PAGE=240;
 const mosaicStates={p1:'P1 · срочно',p2:'P2 · высокий',p3:'P3 · средний',p4:'P4 · низкий',clear:'Нет подтверждённых совпадений',review:'Требуется проверка',partial:'Неполное покрытие',stale:'Устаревшие данные',indexing:'Расчёт',no_inventory:'Нет инвентаризации',unavailable:'Нет оценки',unknown:'Не определён',pending:'Ожидает одобрения',updates:'Есть обновления',no_updates:'Нет предложений',reboot:'Перезагрузка',active:'Активные задания'};
@@ -567,40 +601,7 @@ for(const id of ['mosaic-mode','mosaic-os','mosaic-signal','mosaic-table-toggle'
 $('mosaic-prev').addEventListener('click',()=>{mosaicOffset=Math.max(0,mosaicOffset-MOSAIC_PAGE);renderMosaic(true)});
 $('mosaic-next').addEventListener('click',()=>{mosaicOffset+=MOSAIC_PAGE;renderMosaic(true)});
 
-function priorityPill(priority){return pill(priority||'unknown',priority==='critical'||priority==='high'?'bad':'warning')}
-const riskPriorities={p1:'P1 · срочно',p2:'P2 · высокий',p3:'P3 · средний',p4:'P4 · низкий',unknown:'Не определён'};
-const riskReasons={kev:'Эксплуатация подтверждена CISA',vendor_critical:'Critical по поставщику',cvss_and_epss:'CVSS ≥ 9 и EPSS ≥ 20%',vendor_high:'High по поставщику',cvss_critical:'CVSS ≥ 9',epss_high:'EPSS ≥ 10%',public_exploit:'Верифицированная запись о публичном эксплойте / PoC',exploit_and_epss:'Публичный эксплойт и высокий актуальный EPSS',medium_or_cvss:'Medium по поставщику или CVSS ≥ 4',low_or_cvss:'Низкая важность или низкий CVSS',insufficient_data:'Недостаточно данных'};
-const riskStatus={fresh:'актуально',stale:'устарело',not_scored:'нет оценки',not_loaded:'нет данных'};
-function riskPill(r){return pill(riskPriorities[r?.priority]||riskPriorities.unknown,['p1','p2'].includes(r?.priority)?'bad':r?.priority==='p3'?'warning':'')}
-function riskScore(r,kind){const score=r?.[kind]?.score;if(score==null)return '—';return (kind==='cvss'?score.toFixed(1):(score*100).toFixed(2)+'%')+(r[kind+'_status']==='stale'?' · устар.':'')}
-function kevLabel(r){return r?.kev===true?'Да'+(r.kev_status==='stale'?' · устар.':''):r?.kev===false?'Нет':'—'}
-const exploitLabels={present:'Есть',review:'Требуется проверка',not_found:'Не найден',unknown:'Нет данных'};
-function exploitLabel(r){const e=r?.public_exploit;return (exploitLabels[e?.status]||exploitLabels.unknown)+(e?.edb_checked_at&&!e.edb_fresh&&['present','review'].includes(e?.status)&&(e.verified_edb_id||e.review_edb_id)?' · устар.':'')}
-function exploitPill(r){return pill(exploitLabel(r),r?.public_exploit?.status==='present'?'bad':r?.public_exploit?.status==='review'?'warning':'')}
-function exploitDetail(c,r){
-  const e=r?.public_exploit;if(!e)return;
-  title(c,'Публичный эксплойт / PoC');
-  c.append(add(el('div','actions'),exploitPill(r),e.combined?pill('Высокий EPSS + эксплойт','bad'):el('span','muted','Порог EPSS: '+(e.epss_threshold*100).toFixed(1)+'%')));
-  if(e.edb_checked_at)c.append(row('Exploit-DB','Проверка каталога: '+time(e.edb_checked_at),e.edb_fresh?'Актуально':'Последние известные данные'));
-  for(const [key,label] of [['verified_edb_id','Верифицированная запись'],['review_edb_id','Неверифицированная запись']]){
-    if(e[key])c.append(row(label,'Exploit-DB · точная связь CVE','EDB-ID '+e[key]));
-  }
-  if(e.nvd_tagged_references!=null)c.append(row('NVD','Метки Exploit — только свидетельство для проверки'+(e.nvd_checked_at?' · '+time(e.nvd_checked_at):''),String(e.nvd_tagged_references)+(e.nvd_fresh?'':' · устар.')));
-  c.append(el('p','muted','Наличие записи о публичном PoC не гарантирует эксплуатацию установленной версии. KEV подтверждает эксплуатацию в атаках, но не публичность. Приоритет — для аналитика, не разрешение на установку.'));
-}
-function riskDetail(c,r,id){
-  if(!r)return;title(c,'Приоритет устранения');
-  c.append(add(el('div','actions'),riskPill(r),pill('KEV: '+kevLabel(r),r.kev===true?'bad':''),el('small','muted','CVSS '+riskScore(r,'cvss')+' · EPSS '+riskScore(r,'epss')+' · Эксплойт: '+exploitLabel(r))));
-  c.append(el('p','muted',riskReasons[r.reason]||r.reason));
-  const main=c;c=disclosure('Обоснование и источники риска');
-  c.append(row('CVSS',r.cvss?(r.cvss.version+' · '+r.cvss.source+' · '+r.cvss.metric_type):'Оценка не получена',riskScore(r,'cvss')));
-  if(r.cvss)c.append(el('p','muted risk-vector',r.cvss.vector));
-  c.append(row('EPSS',r.epss?('Дата: '+r.epss.score_date+' · процентиль: '+(r.epss.percentile*100).toFixed(1)+'%'):'Оценка не получена',riskScore(r,'epss')));
-  exploitDetail(c,r);
-  if(r.kev_details)c.append(row('CISA KEV','Добавлено: '+r.kev_details.date_added+' · срок CISA (не наш SLA): '+r.kev_details.due_date,'Ransomware: '+(r.kev_details.ransomware||'—')));
-  c.append(el('p','muted','NVD: '+(riskStatus[r.cvss_status]||'—')+' · EPSS: '+(riskStatus[r.epss_status]||'—')+' · KEV: '+(riskStatus[r.kev_status]||'—')));
-  const link=el('a','','NVD ↗');link.href='https://nvd.nist.gov/vuln/detail/'+encodeURIComponent(id);link.target='_blank';link.rel='noopener noreferrer';c.append(link);main.append(c);
-}
+
 let riskFeedRequest=null;
 async function refreshRiskFeeds(){
   if(!token||mainSection!=='cve'||riskFeedRequest)return;
