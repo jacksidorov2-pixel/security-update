@@ -37,7 +37,10 @@ pub(super) async fn maintain(s:App){loop{
 // discoveries after a feed outage. Revision and registration are rechecked
 // inside the transaction. No new finding is inferred from a missing snapshot.
 pub(super) fn observe_cves(s:&App,id:&str,revision:i64,ids:&BTreeSet<String>)->Result<(),ApiError>{
-    let mut c=db(s)?;let tx=c.transaction()?;
+    let mut c=db(s)?;record_cves(&mut c,id,revision,ids)
+}
+fn record_cves(c:&mut Connection,id:&str,revision:i64,ids:&BTreeSet<String>)->Result<(),ApiError>{
+    let tx=c.transaction()?;
     let valid=tx.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND inventory_revision=?2 AND inventory_at>=?3 AND revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved')",params![id,revision,now()-86400],|r|r.get::<_,bool>(0))?;
     if !valid{return Ok(())}
     let baseline=tx.execute("INSERT OR IGNORE INTO dashboard_cve_baseline(device_id) VALUES(?1)",[id])?==1;
@@ -56,7 +59,7 @@ fn safe_detail(action:&str,raw:&str)->Value{
         return json!({"count":v["count"].as_u64(),"examples":examples});
     }
     let status=match action{"patch.result"|"patch.defer"|"patch.store.verified"=>raw.rsplit_once(": ").map(|(_,s)|s).unwrap_or(""),"job.result"|"release.report"=>raw,_=>""};
-    if matches!(status,"succeeded"|"failed"|"manual_review"|"reboot_required"|"installed_pending_restart"|"cancelled"|"scanned"|"completed"|"awaiting_store"|"awaiting_user"|"awaiting_operator"|"running"|"declined"|"defer"|"later"|"refuse"|"deferred"){json!({"status":status})}else{json!({})}
+    if matches!(status,"succeeded"|"failed"|"manual_review"|"reboot_required"|"installed_pending_restart"|"cancelled"|"scanned"|"completed"|"awaiting_store"|"awaiting_user"|"awaiting_operator"|"running"|"declined"|"defer"|"later"|"refuse"|"deferred"|"ignored"){json!({"status":status})}else{json!({})}
 }
 fn list(c:&Connection,f:&Filter)->Result<Value,ApiError>{
     let limit=f.limit.clamp(1,100);
@@ -78,6 +81,48 @@ pub(super) async fn events(State(s):State<App>,h:HeaderMap,Query(f):Query<Filter
 #[cfg(test)]
 mod tests{
     use super::*;
+    fn fixture()->Connection{
+        let c=Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE devices(id TEXT PRIMARY KEY,label TEXT,revoked INTEGER,last_seen INTEGER,inventory_revision INTEGER,inventory_at INTEGER);CREATE TABLE enrollments(device_id TEXT,state TEXT);CREATE TABLE device_inventory_summary(device_id TEXT,summary_json TEXT);CREATE TABLE audit(id INTEGER PRIMARY KEY,ts INTEGER,actor TEXT,action TEXT,device_id TEXT,detail TEXT);").unwrap();
+        initialize(&c).unwrap();
+        c.execute("INSERT INTO devices VALUES('d','Device',0,?1,1,?1)",[now()]).unwrap();
+        c.execute("INSERT INTO device_inventory_summary VALUES('d','{\"reboot_required\":false}')",[]).unwrap();c
+    }
+    #[test]
+    fn baseline_transitions_and_unknown_reboot(){
+        let mut c=fixture();let t=now();
+        sample(&mut c,t).unwrap();
+        assert_eq!(list(&c,&Filter{category:String::new(),before:None,limit:50}).unwrap()["events"],json!([]));
+        c.execute("UPDATE devices SET last_seen=?1",[t-361]).unwrap();
+        sample(&mut c,t).unwrap();sample(&mut c,t).unwrap();
+        c.execute("UPDATE devices SET last_seen=?1",[t]).unwrap();
+        c.execute("UPDATE device_inventory_summary SET summary_json='{\"reboot_required\":true}'",[]).unwrap();
+        sample(&mut c,t).unwrap();
+        c.execute("UPDATE device_inventory_summary SET summary_json='{}'",[]).unwrap();
+        sample(&mut c,t).unwrap();
+        c.execute("UPDATE device_inventory_summary SET summary_json='{\"reboot_required\":false}'",[]).unwrap();
+        sample(&mut c,t).unwrap();
+        let f=Filter{category:"connection".into(),before:None,limit:1};
+        let first=list(&c,&f).unwrap();assert_eq!(first["events"][0]["action"],"dashboard.online");
+        let second=list(&c,&Filter{before:first["next_before"].as_i64(),..f}).unwrap();
+        assert_eq!(second["events"][0]["action"],"dashboard.offline");assert!(second["next_before"].is_null());
+        let all=list(&c,&Filter{category:"updates".into(),before:None,limit:10}).unwrap();
+        assert_eq!(all["events"].as_array().unwrap().len(),2);
+        assert_eq!(all["events"][0]["action"],"dashboard.reboot_cleared");
+    }
+    #[test]
+    fn first_seen_cves_deduplicated_and_revision_guarded(){
+        let mut c=fixture();
+        let a=BTreeSet::from(["CVE-2025-1000".to_owned()]);
+        record_cves(&mut c,"d",1,&a).unwrap();
+        let b=BTreeSet::from(["CVE-2025-1000".to_owned(),"CVE-2025-1001".to_owned()]);
+        record_cves(&mut c,"d",0,&b).unwrap();
+        record_cves(&mut c,"d",1,&b).unwrap();record_cves(&mut c,"d",1,&b).unwrap();
+        record_cves(&mut c,"d",1,&a).unwrap();record_cves(&mut c,"d",1,&b).unwrap();
+        let page=list(&c,&Filter{category:"risk".into(),before:None,limit:50}).unwrap();
+        assert_eq!(page["events"].as_array().unwrap().len(),1);
+        assert_eq!(page["events"][0]["data"],json!({"count":1,"examples":["CVE-2025-1001"]}));
+    }
     #[test]
     fn projected_details_are_allowlisted(){
         assert_eq!(safe_detail("patch.result","job: failed"),json!({"status":"failed"}));
