@@ -22,7 +22,7 @@ slice('function sourceCard(','function drawSources(')+`
 const $=id=>{assert.ok(controls[id],id);return controls[id]};
 let mainSection='ws',token='test',epoch=0,detail,selected='d';
 const labels={failed:'Ошибка',succeeded:'Готово',awaiting_user:'Ожидает согласия'};
-function stopMosaic(){} function stopView(){} function stopCves(){} function stopUpdates(){} function stopPolicies(){} function stopSources(){}
+function stopMosaic(){} function stopSocEvents(){} function stopView(){} function stopCves(){} function stopUpdates(){} function stopPolicies(){} function stopSources(){}
 function refresh(){} function error(e){throw e}
 const sourceNames={test:'Источник'},sourcePhases={error:'Ошибка',ready:'Готово'},sourceDescriptions={test:'Описание'};
 function sourceAction(){}
