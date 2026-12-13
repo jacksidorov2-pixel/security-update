@@ -1091,7 +1091,7 @@ const socActions={
 'release.approve':'Обновление агента назначено','release.report':'Результат обновления агента','release.verified':'Версия агента подтверждена','release.version_mismatch':'Несовпадение версии агента','release.cancel':'Обновление агента отменено',
 'managed.remove.queue':'Удаление агента назначено','managed.remove.claim':'Удаление начато','managed.remove.cancel':'Удаление отменено','managed.remove.review':'Удаление требует проверки','managed.remove.core_report':'Основные компоненты удалены','managed.remove.cleanup_report':'Удаление подтверждено'
 };
-const socStatuses={scanned:'Сканирование завершено',completed:'Команда завершена',declined:'Отказ',defer:'Отложено',later:'Отложено',refuse:'Отказ',deferred:'Отложено'};
+const socStatuses={scanned:'Сканирование завершено',completed:'Команда завершена',declined:'Отказ',defer:'Отложено',later:'Отложено',refuse:'Отказ',deferred:'Отложено',ignored:'Без ответа'};
 let socEventRequest=null,socEventPaused=false,socEventBefore=null,socEventNext=null,socEventKey='';
 function stopSocEvents(){socEventRequest?.abort();socEventRequest=null}
 function resetSocEvents(){stopSocEvents();socEventPaused=false;socEventBefore=null;socEventNext=null;socEventKey='';$('soc-events').replaceChildren();$('soc-event-status').textContent='Ожидание событий';$('soc-event-category').value='';$('soc-event-pause').textContent='Пауза';$('soc-event-pause').setAttribute('aria-pressed','false');$('soc-event-more').disabled=true;$('soc-priorities').replaceChildren();$('soc-top-devices').replaceChildren()}
@@ -1103,7 +1103,7 @@ function socRanked(fleet,payload,t){
 function renderSocPriorities(fleet,payload,t){
   const ranked=socRanked(fleet,payload,t),root=$('soc-priorities'),top=$('soc-top-devices');
   const specs=[['P1','p1',x=>x.state==='p1'],['P2','p2',x=>x.state==='p2'],['KEV','p1',x=>x.risk.counts.kev>0],['Эксплойт + EPSS','p2',x=>x.risk.counts.exploit_epss>0]];
-  const approved=fleet.filter(d=>d.approval==='approved'),valid=payload&&t&&payload.devices?.length===approved.length&&approved.every(d=>payload.devices.some(x=>x.id===d.id&&x.revision===d.inventory_revision&&x.inventory_at===d.inventory_at));
+  const approved=fleet.filter(d=>d.approval==='approved'),byId=new Map((payload?.devices||[]).map(x=>[x.id,x])),valid=payload&&t&&byId.size===approved.length&&approved.every(d=>byId.get(d.id)?.revision===d.inventory_revision&&byId.get(d.id)?.inventory_at===d.inventory_at);
   const grid=el('div','soc-priority-grid');
   for(const [name,kind,predicate] of specs){const block=el('div','soc-cell soc-'+kind);block.append(el('strong','',valid?ranked.filter(predicate).length:'—'),el('small','',name+' · устройств'));grid.append(block)}
   root.replaceChildren(grid);
