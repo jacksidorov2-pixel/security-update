@@ -273,17 +273,49 @@ pub(super) async fn dashboard(State(s):State<App>,h:HeaderMap)->Api{
     admin(&s,&h)?;
     Ok(Json(tokio::task::spawn_blocking(move||dashboard_impl(&s)).await.map_err(|_|bad("Dashboard unavailable"))??))
 }
+#[derive(Default)]
+struct ApplicationRisk{confirmed_pairs:usize,review_pairs:usize,confirmed_devices:usize,review_devices:usize,priority:String}
+fn accumulate_applications(apps:&mut BTreeMap<(String,String),ApplicationRisk>,entry:&Entry){
+    // Per-device, per-component, per-CVE deduplication. Vendor and package
+    // namespace are retained; a potential match never becomes confirmed.
+    let mut local=BTreeMap::<(String,String),BTreeMap<String,(bool,String)>>::new();
+    for (id,items) in &entry.findings{
+        for v in items{
+            let Some(name)=v["source_package"].as_str().filter(|n|!n.is_empty())else{continue};
+            let vendor=v["vendor"].as_str().filter(|v|!v.is_empty()).unwrap_or(&entry.vendor);
+            let confirmed=mosaic_confirmed(v);
+            let priority=v["priority"].as_str().unwrap_or("unknown");
+            let slot=local.entry((vendor.to_owned(),name.to_owned())).or_default().entry(id.clone()).or_insert((false,"unknown".into()));
+            if confirmed{if !slot.0||rank(priority)>rank(&slot.1){slot.1=priority.to_owned()}slot.0=true;}
+        }
+    }
+    for (key,findings) in local{
+        let row=apps.entry(key).or_default();
+        let confirmed=findings.values().filter(|(yes,_)|*yes).count();
+        let review=findings.len()-confirmed;
+        row.confirmed_pairs+=confirmed;row.review_pairs+=review;
+        row.confirmed_devices+=usize::from(confirmed>0);row.review_devices+=usize::from(review>0);
+        for (yes,p) in findings.values(){if *yes&&rank(p)>rank(&row.priority){row.priority=p.clone()}}
+    }
+}
+fn application_summary(apps:BTreeMap<(String,String),ApplicationRisk>)->Value{
+    let total=apps.len();
+    let mut rows=apps.into_iter().collect::<Vec<_>>();
+    rows.sort_by(|a,b|b.1.confirmed_devices.cmp(&a.1.confirmed_devices).then(b.1.confirmed_pairs.cmp(&a.1.confirmed_pairs)).then(b.1.review_devices.cmp(&a.1.review_devices)).then(b.1.review_pairs.cmp(&a.1.review_pairs)).then(a.0.cmp(&b.0)));
+    json!({"total_components":total,"items":rows.into_iter().take(12).map(|((vendor,name),r)|json!({"vendor":vendor,"name":name,"confirmed_pairs":r.confirmed_pairs,"review_pairs":r.review_pairs,"confirmed_devices":r.confirmed_devices,"review_devices":r.review_devices,"priority":if r.priority.is_empty(){"unknown"}else{&r.priority}})).collect::<Vec<_>>()})
+}
 fn dashboard_impl(s:&App)->Result<Value,ApiError>{
     let(snap,feed,devices)=current(s)?;
     let aggregate=list_aggregate(s,&snap,list_key(s,&snap,feed,devices));
     let mut rows=Vec::with_capacity(aggregate.key.devices.len());
-    let mut confirmed_unique=BTreeSet::new();
+    let mut confirmed_unique=BTreeSet::new();let mut apps=BTreeMap::new();
     let mut pairs=0usize;let mut affected=0usize;let mut incomplete=0usize;
     for m in &aggregate.key.devices{
         let entry=display_entry(&snap,m);
         let current=matching(&snap,m,&aggregate.key.feed).is_some();
         let old=m.inventory_at.is_some_and(|t|now().saturating_sub(t)>MOSAIC_MAX_AGE);
         let status=if m.inventory_at.is_none(){"no_inventory"}else if old{"stale"}else if entry.is_none(){"indexing"}else if !current||entry.is_some_and(|e|e.status=="stale"){"stale"}else if entry.is_some_and(assessed){"current"}else{"unavailable"};
+        if status=="current"{if let Some(e)=entry{accumulate_applications(&mut apps,e);}}
         let mut counts=aggregate.mosaic.get(&m.id).cloned().unwrap_or(Value::Null);
         let partial=entry.is_some_and(|e|e.status=="partial"||e.assessment["supplemental"].is_object());
         let state=if status!="current"{counts=Value::Null;status}else{
@@ -297,7 +329,7 @@ fn dashboard_impl(s:&App)->Result<Value,ApiError>{
         if status!="current"||partial{incomplete+=1}
         rows.push(json!({"id":m.id,"revision":m.revision,"inventory_at":m.inventory_at,"state":state,"partial":partial,"counts":counts}));
     }
-    Ok(json!({"devices":rows,"summary":{"approved_devices":aggregate.key.devices.len(),"affected_devices":affected,"confirmed_pairs":pairs,"unique_confirmed_cves":confirmed_unique.len(),"incomplete_devices":incomplete},"indexed_at":aggregate.indexed_at,"inventory_max_age_seconds":MOSAIC_MAX_AGE,"server_time":now()}))
+    Ok(json!({"devices":rows,"summary":{"approved_devices":aggregate.key.devices.len(),"affected_devices":affected,"confirmed_pairs":pairs,"unique_confirmed_cves":confirmed_unique.len(),"incomplete_devices":incomplete},"indexed_at":aggregate.indexed_at,"inventory_max_age_seconds":MOSAIC_MAX_AGE,"applications":application_summary(apps),"server_time":now()}))
 }
 fn mosaic_confirmed(v:&Value)->bool{
     matches!(v["state"].as_str(),Some("affected_version"|"repository_advisory"))&&!app_cve::is_review(v)&&!matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"))
