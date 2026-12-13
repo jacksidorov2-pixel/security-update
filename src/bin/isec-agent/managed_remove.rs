@@ -86,7 +86,9 @@ fn user_output(o:&Owner,program:&str,args:&[&str])->Result<Output,Error>{
  #[cfg(target_os="linux")]{
   let uid=o.uid.to_string();
   let gid=checked("/usr/bin/id",&["-g",&o.user])?.trim().parse::<u32>()?.to_string();
-  let mut argv=vec!["--reuid",uid.as_str(),"--regid",gid.as_str(),"--init-groups","--",program];
+  // Only the enrollment owner's UID and primary GID are needed for fixed
+  // home-file and user-bus operations. Never inherit root supplementary groups.
+  let mut argv=vec!["--reuid",uid.as_str(),"--regid",gid.as_str(),"--clear-groups","--reset-env","--no-new-privs","--",program];
   argv.extend_from_slice(args);
   output("/usr/bin/setpriv",&argv)
  }
@@ -100,7 +102,21 @@ fn user_check(o:&Owner,program:&str,args:&[&str])->Result<String,Error>{let out=
 // Do not mistake privilege-drop, timeout or execution errors for missing files.
 fn user_test(o:&Owner,args:&[&str])->Result<bool,Error>{
  let out=user_output(o,"/bin/test",args)?;
- match out.status.code(){Some(0)=>Ok(true),Some(1) if out.stderr.is_empty()=>Ok(false),_=>Err("Unable to inspect local account file safely".into())}
+ match out.status.code(){
+  Some(0)=>Ok(true),
+  Some(1) if out.stderr.is_empty()=>Ok(false),
+  _=>{
+   // A failed fixed test is not absence. Log a bounded diagnostic without
+   // reading or printing enrollment contents.
+   let detail:String=String::from_utf8_lossy(&out.stderr).chars().filter(|c|!c.is_control()).take(240).collect();
+   #[cfg(target_os="linux")]{
+    if let Ok(status)=fs::read_to_string("/proc/self/status"){
+     for line in status.lines().filter(|line|["Uid:","Gid:","CapEff:","CapPrm:","CapBnd:","NoNewPrivs:","Seccomp:"].iter().any(|p|line.starts_with(p))){eprintln!("Removal worker: {line}");}
+    }
+   }
+   Err(format!("Unable to inspect local account file safely ({}): {detail}",out.status).into())
+  }
+ }
 }
 fn user_file(o:&Owner,p:&str,limit:usize)->Result<Option<Vec<u8>>,Error>{
  // lstat/test is done under the recorded account, not by traversing its
