@@ -119,6 +119,13 @@ with tempfile.TemporaryDirectory() as work:
             if a['total']==5:break
             time.sleep(.15)
         else:raise AssertionError(a)
+        dashboard='/api/v1/admin/dashboard'
+        call(dashboard,None,status=401);call(dashboard,key,status=401)
+        board=call(dashboard)
+        assert board['summary']=={'approved_devices':1,'affected_devices':1,'confirmed_pairs':5,'unique_confirmed_cves':5,'incomplete_devices':0},board
+        tile=board['devices'][0]
+        assert tile['id']==id and tile['state']=='p1' and tile['counts']['confirmed']==5 and tile['counts']['kev']==1,tile
+        assert tile['revision']==call(route)['device']['inventory_revision']
         rows={r['cve']:r for r in a['items']}
         assert a['risk_summary']=={'urgent':2,'kev':1,'cvss_scored':2,'epss_scored':2,'public_exploits':0,'exploit_epss':0},a
         assert 'bdu' not in rows[ids[0]]['risk']

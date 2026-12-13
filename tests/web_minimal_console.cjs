@@ -22,16 +22,16 @@ slice('function sourceCard(','function drawSources(')+`
 const $=id=>{assert.ok(controls[id],id);return controls[id]};
 let mainSection='ws',token='test',epoch=0,detail,selected='d';
 const labels={failed:'Ошибка',succeeded:'Готово',awaiting_user:'Ожидает согласия'};
-function stopView(){} function stopCves(){} function stopUpdates(){} function stopPolicies(){} function stopSources(){}
+function stopMosaic(){} function stopView(){} function stopCves(){} function stopUpdates(){} function stopPolicies(){} function stopSources(){}
 function refresh(){} function error(e){throw e}
 const sourceNames={test:'Источник'},sourcePhases={error:'Ошибка',ready:'Готово'},sourceDescriptions={test:'Описание'};
 function sourceAction(){}
-for(const section of ['ws','servers','unknown','cve','updates','agents','policies','sources']){
+for(const section of ['overview','ws','servers','unknown','cve','updates','agents','policies','sources']){
   menu.open=true;setSection(section,false);
   assert.equal(controls.metrics.hidden,section!=='ws');assert.equal(controls['registration-menu'].hidden,!['ws','servers','unknown'].includes(section));assert.equal(controls['workstation-actions'].hidden,section!=='ws');
   assert.equal(menu.open,false);
   assert.ok(controls['section-heading'].textContent);
-  assert.equal(['workstations-view','vulnerabilities-view','updates-view','agents-view','policies-view','sources-view'].filter(id=>!controls[id].hidden).length,1);
+  assert.equal(['overview-view','workstations-view','vulnerabilities-view','updates-view','agents-view','policies-view','sources-view'].filter(id=>!controls[id].hidden).length,1);
 }
 const secret='LONG-TECHNICAL-TLS-ERROR';
 const sc=sourceCard({id:'test',enabled:true,queued:false,interval_hours:24,min_hours:1,max_hours:72,fresh:false,activity:{phase:'error',error:secret},metadata:{records:19}});
@@ -67,3 +67,28 @@ for(const id of ['servers-tab','unknown-tab','environment-filter','approve-fleet
 assert.ok(html.includes('<summary>Массовые действия</summary>'));
 assert.ok(!html.includes('Безопасный режим пилота'));
 console.log('PASS: preserved registration, audit, approval, filtering and policy controls');
+
+const mosaicCtx=vm.createContext({assert,console});
+vm.runInContext(slice('function roleSection(','function renderDevices(')+slice('const mosaicStates=','function mosaicOpen(')+`
+const fleet=[
+{id:'a',label:'alpha',platform:'linux',approval:'approved',inventory_revision:2,inventory_at:1000,classification:{role:'server'},available_count:4},
+{id:'b',label:'beta',platform:'macos',approval:'approved',inventory_revision:1,inventory_at:1000,classification:{role:'workstation'},available_count:0},
+{id:'c',label:'gamma',platform:'linux',approval:'pending',inventory_revision:0,inventory_at:null},
+{id:'d',label:'delta',platform:'linux',approval:'approved',revoked:true,inventory_revision:1,inventory_at:1000},
+{id:'e',label:'epsilon',platform:'macos',approval:'approved',inventory_revision:2,inventory_at:1000,available_count:null}
+];
+const payload={devices:[
+{id:'a',revision:2,inventory_at:1000,state:'p1',counts:{confirmed:2,kev:1,exploit_epss:1}},
+{id:'b',revision:0,inventory_at:1000,state:'clear',counts:{confirmed:0}},
+{id:'e',revision:2,inventory_at:1000,state:'review',counts:{confirmed:0,review:4}}
+]};
+const m=Object.fromEntries(mosaicModel(fleet,payload,'risk','','',1001).map(x=>[x.d.id,x.state]));
+assert.deepEqual(m,{a:'p1',b:'indexing',c:'pending',e:'review'});
+assert.equal(mosaicModel(fleet,payload,'risk','linux','kev',1001).map(x=>x.d.id).join(','),'a');
+assert.equal(mosaicModel(fleet,payload,'risk','macos','kev',1001).length,0);
+const u=Object.fromEntries(mosaicModel(fleet,payload,'updates','','',1001).map(x=>[x.d.id,x.state]));
+assert.deepEqual(u,{a:'updates',b:'no_updates',c:'pending',e:'unknown'});
+assert.equal(mosaicModel(fleet,payload,'updates','linux','kev',90000)[0].state,'stale');
+assert.equal(mosaicModel(fleet,null,'risk','linux','',1001).find(x=>x.d.id==='a').state,'indexing');
+console.log('PASS: actual Risk Mosaic model, exact revision, pending/revoked, review, risk signals, stale and update mode');
+`,mosaicCtx);
