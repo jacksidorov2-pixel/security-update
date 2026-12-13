@@ -88,7 +88,7 @@ fn user_output(o:&Owner,program:&str,args:&[&str])->Result<Output,Error>{
   let gid=checked("/usr/bin/id",&["-g",&o.user])?.trim().parse::<u32>()?.to_string();
   // Only the enrollment owner's UID and primary GID are needed for fixed
   // home-file and user-bus operations. Never inherit root supplementary groups.
-  let mut argv=vec!["--reuid",uid.as_str(),"--regid",gid.as_str(),"--clear-groups","--reset-env","--no-new-privs","--",program];
+  let mut argv=vec!["--reuid",uid.as_str(),"--regid",gid.as_str(),"--clear-groups","--reset-env","--no-new-privs","--inh-caps=-all","--ambient-caps=-all","--bounding-set=-all","--",program];
   argv.extend_from_slice(args);
   output("/usr/bin/setpriv",&argv)
  }
@@ -133,6 +133,18 @@ fn user_remove(o:&Owner,p:&str)->Result<(),Error>{
 }
 fn verify_owner(o:&Owner,c:&AgentConfig,initial:bool)->Result<(),Error>{
  if resolve(&o.user,&c.device_id)?!=*o{return Err("Installation owner or enrollment changed".into())}
+ #[cfg(target_os="linux")]{
+  // Verify the actual child credentials before touching any user files.
+  // A failure is never a reason to run user operations as root.
+  let status=user_check(o,"/bin/cat",&["/proc/self/status"])?;
+  let fields=|key:&str|status.lines().find_map(|line|line.strip_prefix(key)).map(|v|v.trim());
+  let uid=o.uid.to_string();
+  if !fields("Uid:").is_some_and(|v|v.split_whitespace().count()==4&&v.split_whitespace().all(|n|n==uid.as_str()))
+     ||fields("NoNewPrivs:")!=Some("1")
+     ||!["CapInh:","CapPrm:","CapEff:","CapBnd:","CapAmb:"].iter().all(|key|fields(key).is_some_and(|v|u64::from_str_radix(v,16)==Ok(0))){
+   return Err("User child did not drop all capabilities".into())
+  }
+ }
  for p in [&o.home, &format!("{}/.config",o.home), &format!("{}/.config/isec-update",o.home)]{
   if user_test(o,&["-L",p])?{return Err("User directory symlink; manual review required".into())}
  }
