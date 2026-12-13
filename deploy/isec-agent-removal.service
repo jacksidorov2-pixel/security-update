@@ -13,6 +13,10 @@ TimeoutStartSec=15min
 UMask=0077
 PrivateTmp=true
 NoNewPrivileges=true
+# This locally provisioned worker must drop to the enrolled non-root owner.
+# Keep only the fixed file-operation and identity-switch capabilities.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_SETPCAP
+AmbientCapabilities=CAP_SETUID
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
