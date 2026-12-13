@@ -131,6 +131,8 @@ with tempfile.TemporaryDirectory() as work:
         assert not call(events+'?category=risk')['events'] # first assessment is baseline
         board=call(dashboard)
         assert board['summary']=={'approved_devices':1,'affected_devices':1,'confirmed_pairs':5,'unique_confirmed_cves':5,'incomplete_devices':0},board
+        apps=board['applications'];assert apps['total_components']==5,apps
+        assert all(x['confirmed_pairs']==1 and x['confirmed_devices']==1 and x['review_pairs']==0 for x in apps['items']),apps
         tile=board['devices'][0]
         assert tile['id']==id and tile['state']=='p1' and tile['counts']['confirmed']==5 and tile['counts']['kev']==1,tile
         assert tile['revision']==call(route)['device']['inventory_revision']
