@@ -77,7 +77,7 @@ async function loadView(background=false){
   }catch(err){if(err.name==='AbortError'||e!==epoch||generation!==viewGeneration)return;viewLoading=false;viewError=err.message;renderDetail()}
   finally{if(viewRequest===controller)viewRequest=null}
 }
-async function refresh(){if(!token||busy)return;busy=true;const e=epoch;try{const data=await api('/devices');if(e!==epoch)return;devices=data.devices;mosaicFleetTime=data.server_time;renderMetrics(data.pending_jobs,data.vulnerability_summary);renderDevices();$('connection').className='pill ok';$('connection').textContent='● Сервер доступен';clearError();if(mainSection==='overview'){renderMosaic();void refreshMosaic(true);void refreshSocEvents(true);}else if(mainSection==='cve')void refreshCves(true);else if(mainSection==='updates')void refreshUpdateCatalog(true);else if(mainSection==='agents')void refreshAgents(true);else if(mainSection==='policies')void refreshPolicies(true);else if(mainSection==='sources')void refreshSources(true);else if(selected)void loadView(true)}catch(err){if(e===epoch){$('connection').className='pill bad';$('connection').textContent='Ошибка связи';if(mainSection==='overview'){stopMosaic();mosaicPayload=null;mosaicFleetTime=null;mosaicError=err.message;renderMosaic();stopSocEvents();$('soc-event-status').textContent='Нет связи · последние полученные события'}error(err)}}finally{busy=false}}
+async function refresh(){if(!token||busy)return;busy=true;const e=epoch;try{const data=await api('/devices');if(e!==epoch)return;devices=data.devices;mosaicFleetTime=data.server_time;renderMetrics(data.pending_jobs,data.vulnerability_summary);renderDevices();$('connection').className='pill ok';$('connection').textContent='● Сервер доступен';clearError();if(mainSection==='overview'){renderMosaic();void refreshMosaic(true);void refreshSocEvents(true);void refreshSocAnalytics(true);}else if(mainSection==='cve')void refreshCves(true);else if(mainSection==='updates')void refreshUpdateCatalog(true);else if(mainSection==='agents')void refreshAgents(true);else if(mainSection==='policies')void refreshPolicies(true);else if(mainSection==='sources')void refreshSources(true);else if(selected)void loadView(true)}catch(err){if(e===epoch){$('connection').className='pill bad';$('connection').textContent='Ошибка связи';if(mainSection==='overview'){stopMosaic();mosaicPayload=null;mosaicFleetTime=null;mosaicError=err.message;renderMosaic();stopSocEvents();resetSocAnalytics();$('soc-event-status').textContent='Нет связи · последние полученные события'}error(err)}}finally{busy=false}}
 async function select(id,reset=true){stopView();selected=id;if(reset)tab='inventory';renderedView=null;detail=null;renderDevices();await loadView()}
 function switchTab(id){tab=id;void loadView()}
 async function createJob(kind){if(!selected)return;try{await api('/devices/'+selected+'/jobs','POST',{kind});await refresh()}catch(e){error(e)}}
@@ -419,7 +419,7 @@ if(tab==='inventory'||tab==='updates'){if(!inv){c.append(el('div','empty','Аг�
 if(tab==='jobs'){drawPatches(c,d,detail.patches||[]);title(c,'Очередь и история сканирований');const list=el('div','detail-list');for(const j of detail.jobs){const item=el('div','list-row');const body=add(el('div'),el('b','',j.kind==='scan'?'Сканирование':'Запрос обновления'),el('small','',time(j.created_at)),el('small','',j.message||'—'),el('small','',j.exit_code==null?'':`Код: ${j.exit_code}`));const side=add(el('div'),pill(labels[j.status]||j.status,j.status==='succeeded'?'ok':j.status==='failed'?'bad':'warning'));if(['queued','leased','awaiting_user'].includes(j.status)||(j.status==='manual_review'&&j.message.startsWith('Lease expired'))){side.append(button('Закрыть',async()=>{if(confirm('Закрыть это задание?'))try{await api(`/devices/${d.id}/jobs/${j.id}/cancel`,'POST');await refresh()}catch(e){error(e)}}))}add(item,body,side);list.append(item)}if(!detail.jobs.length)list.append(el('p','empty','Заданий нет.'));c.append(list)}
 if(tab==='changes'){title(c,'Изменения установленных версий');c.append(el('p','muted','Сравнение подтверждённых снимков; актуальная оценка CVE — на отдельной вкладке.'));for(const h of detail.changes){const block=el('div','detail-list');block.append(row(time(h.ts),'Количество изменений',h.details.total));for(const item of h.details.items){block.append(row(item.name,item.source,`${(item.before||[]).join(', ')||'—'} → ${(item.after||[]).join(', ')||'—'}`))}if(h.details.total>h.details.items.length)block.append(el('p','muted','Список сокращён.'));c.append(block)}if(!detail.changes.length)c.append(el('p','empty','Нет подтверждённых изменений.'))}}
 $('login-form').addEventListener('submit',async e=>{e.preventDefault();token=$('token').value;try{const data=await api('/devices');epoch++;devices=data.devices;mosaicFleetTime=data.server_time;$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;$('token').value='';$('login-error').textContent='';renderMetrics(data.pending_jobs,data.vulnerability_summary);setSection('overview');$('connection').className='pill ok';$('connection').textContent='● Сервер доступен'}catch(err){token='';$('login-error').textContent=err.message}});
-$('logout').addEventListener('click',()=>{disclosureState.clear();epoch++;stopView();stopCves();resetSources();resetUpdates();resetAgents();resetPolicies();cveSelected=null;cveOffset=0;$('cve-rows').replaceChildren();$('cve-detail').replaceChildren(el('div','empty','Выберите CVE'));resetMosaic();resetSocEvents();setSection('overview',false);viewCache.clear();renderedView=null;token='';checkedUpdates.clear();devices=[];selected=null;detail=null;$('dashboard').hidden=true;$('login').hidden=false;$('logout').hidden=true;$('connection').className='pill';$('connection').textContent='Не подключено';$('config-output').value='';$('device-rows').replaceChildren();$('detail').replaceChildren(el('div','empty','Выберите устройство'));for(const d of document.querySelectorAll('dialog[open]'))d.close()});$('refresh').addEventListener('click',refresh);for(const id of ['filter','platform-filter','status-filter','environment-filter'])$(id).addEventListener('input',renderDevices);
+$('logout').addEventListener('click',()=>{disclosureState.clear();epoch++;stopView();stopCves();resetSources();resetUpdates();resetAgents();resetPolicies();cveSelected=null;cveOffset=0;$('cve-rows').replaceChildren();$('cve-detail').replaceChildren(el('div','empty','Выберите CVE'));resetMosaic();resetSocEvents();resetSocAnalytics();setSection('overview',false);viewCache.clear();renderedView=null;token='';checkedUpdates.clear();devices=[];selected=null;detail=null;$('dashboard').hidden=true;$('login').hidden=false;$('logout').hidden=true;$('connection').className='pill';$('connection').textContent='Не подключено';$('config-output').value='';$('device-rows').replaceChildren();$('detail').replaceChildren(el('div','empty','Выберите устройство'));for(const d of document.querySelectorAll('dialog[open]'))d.close()});$('refresh').addEventListener('click',refresh);for(const id of ['filter','platform-filter','status-filter','environment-filter'])$(id).addEventListener('input',renderDevices);
 function defaultAgentOrigin(){const u=new URL(location.href);u.protocol='https:';u.port='8443';return u.origin}
 function agentOrigin(raw){const u=new URL(raw);if(u.protocol!=='https:'||u.username||u.password||u.pathname!=='/'||u.search||u.hash||!/^https:\/\/[a-zA-Z0-9.:[\]-]+$/.test(u.origin))throw Error('Введите HTTPS-адрес API без пути');return u.origin}
 function buildInstallCommand(raw,key,mode){
@@ -479,8 +479,8 @@ function setSection(section,load=true){
     $(tabId).classList.toggle('active',section===key);$(tabId).setAttribute('aria-pressed',String(section===key));$(viewId).hidden=key==='ws'?!fleet:section!==key;
   }
   for(const [key,id] of [['servers','servers-tab'],['unknown','unknown-tab']]){$(id).classList.toggle('active',section===key);$(id).setAttribute('aria-pressed',String(section===key))}
-  if(!fleet)stopView();if(section!=='overview'){stopMosaic();stopSocEvents();}if(section!=='cve')stopCves();if(section!=='updates')stopUpdates();if(section!=='agents')stopAgents();if(section!=='policies')stopPolicies();if(section!=='sources')stopSources();
-  if(load){if(fleet)renderDevices();if(section==='overview'){void refreshMosaic();void refreshSocEvents(true);}else if(section==='cve')void refreshCves();else if(section==='updates')void refreshUpdateCatalog();else if(section==='agents')void refreshAgents();else if(section==='policies')void refreshPolicies();else if(section==='sources')void refreshSources();else if(fleet&&selected)void loadView()}
+  if(!fleet)stopView();if(section!=='overview'){stopMosaic();stopSocEvents();stopSocAnalytics();}if(section!=='cve')stopCves();if(section!=='updates')stopUpdates();if(section!=='agents')stopAgents();if(section!=='policies')stopPolicies();if(section!=='sources')stopSources();
+  if(load){if(fleet)renderDevices();if(section==='overview'){void refreshMosaic();void refreshSocEvents(true);void refreshSocAnalytics();}else if(section==='cve')void refreshCves();else if(section==='updates')void refreshUpdateCatalog();else if(section==='agents')void refreshAgents();else if(section==='policies')void refreshPolicies();else if(section==='sources')void refreshSources();else if(fleet&&selected)void loadView()}
 }
 
 function priorityPill(priority){return pill(priority||'unknown',priority==='critical'||priority==='high'?'bad':'warning')}
@@ -1026,6 +1026,7 @@ function renderMosaic(force=false){
   const active=devices.filter(d=>!d.revoked),model=mosaicModel(active,mosaicPayload,mode,os,signal,mosaicFleetTime);
   const key=JSON.stringify([model.map(x=>[x.d.id,x.d.hostname,x.d.label,x.d.platform,x.d.online,x.d.available_count,x.state,x.risk,x.d.classification?.role]),mosaicPayload?.summary,mosaicPayload?.indexed_at,mosaicError,mode,os,signal,table,mosaicOffset]);
   renderSocPriorities(active,mosaicPayload,mosaicFleetTime);
+  renderSocApplications(active,mosaicPayload,mosaicFleetTime);
   if(!force&&key===mosaicRenderKey)return;
   mosaicRenderKey=key;
   const oldFocus=document.activeElement?.dataset?.mosaicId;
@@ -1154,3 +1155,84 @@ $('soc-event-category').addEventListener('change',()=>{socEventBefore=null;socEv
 $('soc-event-pause').addEventListener('click',()=>{socEventPaused=!socEventPaused;$('soc-event-pause').textContent=socEventPaused?'Продолжить':'Пауза';$('soc-event-pause').setAttribute('aria-pressed',String(socEventPaused));if(socEventPaused){stopSocEvents();$('soc-event-status').textContent='Пауза'}else void refreshSocEvents()});
 $('soc-event-more').addEventListener('click',()=>{if(socEventNext!==null){socEventBefore=socEventNext;socEventNext=null;$('soc-event-more').disabled=true;void refreshSocEvents()}});
 $('soc-event-latest').addEventListener('click',()=>{socEventBefore=null;socEventNext=null;$('soc-event-more').disabled=true;void refreshSocEvents()});
+
+let socAnalyticsRequest=null,socAnalyticsAt=0,socAppKey='';
+function stopSocAnalytics(){socAnalyticsRequest?.abort();socAnalyticsRequest=null}
+function resetSocAnalytics(){stopSocAnalytics();socAnalyticsAt=0;socAppKey='';for(const id of ['soc-sla','soc-sla-top','soc-apps','soc-sources'])$(id).replaceChildren();$('soc-sla-status').textContent='Оценка недоступна';$('soc-source-status').textContent='Статусы недоступны';$('soc-app-status').textContent='Оценка недоступна'}
+function socApplications(fleet,payload,t){
+  const approved=fleet.filter(d=>!d.revoked&&d.approval==='approved'),byId=new Map((payload?.devices||[]).map(x=>[x.id,x]));
+  if(!payload?.applications||!t||byId.size!==approved.length||!approved.every(d=>byId.get(d.id)?.revision===d.inventory_revision&&byId.get(d.id)?.inventory_at===d.inventory_at))return null;
+  if(approved.some(d=>byId.get(d.id)?.counts&&(!d.inventory_at||t-d.inventory_at>86400)))return null;
+  return payload.applications;
+}
+function renderSocApplications(fleet,payload,t){
+  const data=socApplications(fleet,payload,t),key=JSON.stringify(data);
+  if(key===socAppKey)return;socAppKey=key;
+  const root=$('soc-apps');root.replaceChildren();
+  $('soc-app-status').textContent=data?'Компонентов: '+data.total_components+' · топ 12 · только текущие снимки':'Оценка обновляется или недоступна';
+  if(!data)return;
+  if(!data.items.length){root.append(el('p','muted','Нет совпадений в текущей оценке.'));return}
+  const table=el('table','soc-app-table'),head=el('thead'),tr=el('tr'),body=el('tbody');
+  for(const label of ['Компонент','Подтв. устройства / пары','Потенц. устройства / пары'])tr.append(el('th','',label));
+  head.append(tr);table.append(head,body);
+  for(const a of data.items){
+    const row=el('tr'),name=add(el('td'),el('strong','',a.name),el('small','',a.vendor||'Источник не указан'));
+    if(a.confirmed_pairs)name.append(priorityPill(a.priority));
+    row.append(name,el('td','num',a.confirmed_devices+' / '+a.confirmed_pairs),el('td','num',a.review_devices+' / '+a.review_pairs));body.append(row);
+  }
+  root.append(table,el('p','muted','Пары считаются отдельно для каждого компонента; суммы не равны числу уникальных CVE.'));
+}
+function renderSocSla(data){
+  const root=$('soc-sla'),top=$('soc-sla-top');root.replaceChildren();top.replaceChildren();
+  const grid=el('div','soc-sla-kpis');
+  for(const [label,n,kind] of [['Просрочено · пары',data.overdue_pairs,'p1'],['В сроке · пары',Math.max(0,data.open_pairs-data.overdue_pairs-data.no_deadline_pairs),'clear'],['Без срока · пары',data.no_deadline_pairs,'unknown']]){
+    const cell=el('div','soc-cell soc-'+kind);cell.append(el('strong','',data.evaluated_members?n:'—'),el('small','',label));grid.append(cell)
+  }
+  root.append(grid);
+  $('soc-sla-status').textContent='В политиках: '+data.policy_members+' / '+data.approved_devices+' · оценено: '+data.evaluated_members+' · без актуальной оценки: '+data.unassessed_members+' · '+time(data.server_time);
+  if(data.historical_unassessed_pairs)root.append(el('p','warning','Последние известные пары без актуальной оценки: '+data.historical_unassessed_pairs));
+  root.append(el('p','muted','Сроки настроенных групп; автоматическое одобрение не требуется. Не охватывает устройства вне действующей оценки политик.'));
+  for(const row of data.top_overdue||[]){
+    const d=devices.find(x=>x.id===row.device_id&&!x.revoked);
+    const block=el('div','soc-top-row');
+    block.append(d?button(d.hostname||d.label,()=>mosaicOpen(d,'risk')):el('strong','',row.label),add(el('div'),el('strong','',row.overdue_pairs+' пар'),el('small','muted',row.group+' · '+time(row.oldest_deadline))));
+    top.append(block);
+  }
+  if(!data.top_overdue?.length)top.append(el('p','muted',data.evaluated_members?'Нет просроченных записей в текущей оценке':'Нет актуальных оценок SLA'));
+}
+function socSourceState(x){
+  const a=x.activity||{},m=x.metadata||{};
+  if(!x.enabled)return {label:'Отключена синхронизация',kind:'unknown'};
+  if(a.phase==='error')return {label:'Ошибка синхронизации',kind:'p1'};
+  if(x.queued||['queued','downloading','importing'].includes(a.phase))return {label:sourcePhases[x.queued?'queued':a.phase]||'Синхронизация',kind:'active'};
+  if(x.id==='nvd:annual'){
+    return x.total>0&&x.loaded===x.total&&x.indexed===x.total?{label:'Архивы загружены и индексированы',kind:'clear'}:{label:'Неполное покрытие архивов',kind:'partial'};
+  }
+  if(x.fresh===true)return {label:'Актуально',kind:'clear'};
+  if(m.checked_at)return {label:'Устарело',kind:'stale'};
+  return {label:'Нет подтверждённой загрузки',kind:'unknown'};
+}
+function renderSocSources(data){
+  const root=$('soc-sources'),grid=el('div','soc-source-grid');
+  for(const x of data.items||[]){
+    const st=socSourceState(x),m=x.metadata||{};
+    const note=x.id==='nvd:annual'?(x.loaded??0)+' / '+(x.total??'—')+' загружено · '+(x.indexed??0)+' индексировано':time(m.checked_at)+(m.source_date?' · дата данных '+m.source_date:'');
+    grid.append(add(el('div','soc-source-row'),add(el('div'),el('strong','',sourceNames[x.id]||x.id),el('small','',note)),pill(st.label,st.kind==='p1'?'bad':st.kind==='clear'?'ok':'warning')));
+  }
+  root.replaceChildren(grid);$('soc-source-status').textContent='Проверено: '+time(data.server_time)+' · подробности и настройки в разделе «Источники данных»';
+}
+async function refreshSocAnalytics(background=false){
+  if(!token||mainSection!=='overview'||socAnalyticsRequest||(background&&Date.now()-socAnalyticsAt<60000))return;
+  const req=new AbortController(),e=epoch;socAnalyticsRequest=req;
+  const valid=()=>req===socAnalyticsRequest&&e===epoch&&mainSection==='overview';
+  const requests=[['/dashboard/sla',renderSocSla,'soc-sla-status',['soc-sla','soc-sla-top']],['/sources',renderSocSources,'soc-source-status',['soc-sources']]];
+  try{
+    await Promise.all(requests.map(async ([path,render,status,clear])=>{
+      try{const data=await api(path,'GET',undefined,req.signal);if(valid())render(data)}
+      catch(err){if(valid()&&err.name!=='AbortError'){for(const id of clear)$(id).replaceChildren();$(status).textContent='Данные недоступны: '+err.message}}
+    }));
+    if(valid())socAnalyticsAt=Date.now();
+  }finally{if(req===socAnalyticsRequest)socAnalyticsRequest=null}
+}
+$('soc-policy-link').addEventListener('click',()=>setSection('policies'));
+$('soc-source-link').addEventListener('click',()=>setSection('sources'));
