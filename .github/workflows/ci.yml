@@ -185,12 +185,13 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           BEFORE: ${{ github.event.before }}
+          REPUBLISH: ${{ contains(github.event.head_commit.message, '[publish-agents]') }}
         run: |
           request=.github/linux-artifact-version
           if [ ! -f "$request" ]; then exit 0; fi
           requested="$(cat "$request")"
           previous="$(git show "${BEFORE}:$request" 2>/dev/null || true)"
-          if [ "$requested" = "$previous" ]; then exit 0; fi
+          if [ "$requested" = "$previous" ] && [ "$REPUBLISH" != "true" ]; then exit 0; fi
           test "$requested" = "$(cat AGENT_VERSION)"
           echo "requested=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
@@ -229,12 +230,13 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           BEFORE: ${{ github.event.before }}
+          REPUBLISH: ${{ contains(github.event.head_commit.message, '[publish-agents]') }}
         run: |
           request=.github/linux-artifact-version
           if [ ! -f "$request" ]; then exit 0; fi
           requested="$(cat "$request")"
           previous="$(git show "${BEFORE}:$request" 2>/dev/null || true)"
-          if [ "$requested" = "$previous" ]; then exit 0; fi
+          if [ "$requested" = "$previous" ] && [ "$REPUBLISH" != "true" ]; then exit 0; fi
           test "$requested" = "$(cat AGENT_VERSION)"
           echo "requested=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
@@ -365,12 +367,13 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           BEFORE: ${{ github.event.before }}
+          REPUBLISH: ${{ contains(github.event.head_commit.message, '[publish-agents]') }}
         run: |
           request=.github/macos-artifact-version
           if [ ! -f "$request" ]; then exit 0; fi
           requested="$(cat "$request")"
           previous="$(git show "${BEFORE}:$request" 2>/dev/null || true)"
-          if [ "$requested" = "$previous" ]; then exit 0; fi
+          if [ "$requested" = "$previous" ] && [ "$REPUBLISH" != "true" ]; then exit 0; fi
           test "$requested" = "$(cat AGENT_VERSION)"
           echo "requested=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
