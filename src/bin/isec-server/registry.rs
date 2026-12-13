@@ -165,6 +165,11 @@ fn rebuild(s:&App)->Result<(),ApiError>{
         }else{
             let inv=raw.and_then(|v|serde_json::from_str::<Inventory>(&v).ok());Arc::new(calculate(s,&meta,inv,&feed,inventory_digest))
         };
+        // Record first observations only from current, usable assessments.
+        if matches!(entry.status.as_str(),"ok"|"partial")&&entry.feed==scoped(&stamp(s),&entry.vendor){
+            let ids=entry.findings.iter().filter(|(_,items)|items.iter().any(mosaic_confirmed)).map(|(id,_)|id.clone()).collect::<BTreeSet<_>>();
+            if let Err(_)=dashboard_events::observe_cves(s,&meta.id,meta.revision,&ids){eprintln!("dashboard CVE observation failed")}
+        }
         // Publish each completed device, never discard an entire fleet pass
         // merely because another feed arrived. A stale input stamp is visible
         // to readers but strict matching still gates all actions.
