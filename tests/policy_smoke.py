@@ -79,6 +79,12 @@ with tempfile.TemporaryDirectory() as work:
         overdue=call(gp+'/sla?overdue=true')
         assert overdue['total']==1 and overdue['items'][0]['cve']=='CVE-2025-1001'
         old=overdue['items'][0]['first_seen'];assert get_group()['sla']['high']['overdue']==1
+        dashboard='/api/v1/admin/dashboard/sla'
+        call(dashboard,None,status=401);call(dashboard,key,status=401)
+        sla=call(dashboard)
+        assert sla['approved_devices']==2 and sla['policy_members']==1 and sla['evaluated_members']==1,sla
+        assert sla['open_pairs']==5 and sla['overdue_pairs']==1 and sla['no_deadline_pairs']==1,sla
+        assert sla['overdue_devices']==1 and sla['top_overdue'][0]['device_id']==id,sla
         # Explicit enable, optimistic revision, only selected device gets a job.
         enabled=dict(body,id=gid,revision=group['revision'],enabled=True)
         group=call(pp,body=enabled)
@@ -124,18 +130,22 @@ with tempfile.TemporaryDirectory() as work:
         call(agent+'/inventory',key,stale)
         wait_for(lambda:run()['status']=='unassessed')
         assert call(gp+'/sla')['total']==5
+        sla=call(dashboard)
+        assert sla['unassessed_members']==1 and sla['open_pairs']==0 and sla['historical_unassessed_pairs']==5,sla
         snap['packages'][0]['version']='2.1';snap['packages'][0]['source_version']='2.1';snap['available']=snap['available'][1:]
         call(agent+'/inventory',key,snap)
         def remaining():
             run();return call(gp+'/sla')['total']==4
         wait_for(remaining)
         assert call(gp+'/sla?overdue=true')['total']==0
+        sla=call(dashboard);assert sla['open_pairs']==4 and sla['overdue_pairs']==0,sla
         # Manual update remains possible for protected packages.
         manual=call(devpatch,body={'updates':[{'name':'openvpn:amd64','installed':'1.0','target':'2.0'}]})
         assert manual['status']=='awaiting_user'
         # Archiving group preserves manual job, policy history and enrollment.
         call(gp+'/archive',body={'revision':group['revision']})
         assert call(pp)['groups']==[]
+        assert call(dashboard)['policy_members']==0
         assert call(agent+'/patches/pending',key)['id']==manual['id']
         assert any(x['action']=='policy.assign' and x['actor']=='policy' for x in call('/api/v1/admin/audit')['events'])
         print('PASS: opt-in policy, per-group scope, SLA persistence, protected package/dependency checks, consent, no automatic retry, policy cancellation, verified reassessment and audit',flush=True)
