@@ -81,28 +81,44 @@ fn resolve(user:&str,device_id:&str)->Result<Owner,Error>{
  Ok(Owner{user:user.into(),uid,home,layout:layout.into(),device_id:device_id.into()})
 }
 fn user_output(o:&Owner,program:&str,args:&[&str])->Result<Output,Error>{
- let mut argv=if cfg!(target_os="linux"){vec!["-u",o.user.as_str(),"--"]}else{vec!["-n","-H","-u",o.user.as_str(),"--"]};
- argv.push(program);argv.extend_from_slice(args);
- output(if cfg!(target_os="linux"){"/usr/sbin/runuser"}else{"/usr/bin/sudo"},&argv)
+ // The system worker has NoNewPrivileges and a restricted service context.
+ // Avoid PAM session setup (runuser); only drop to the verified local UID/GID.
+ #[cfg(target_os="linux")]{
+  let uid=o.uid.to_string();
+  let gid=checked("/usr/bin/id",&["-g",&o.user])?.trim().parse::<u32>()?.to_string();
+  let mut argv=vec!["--reuid",uid.as_str(),"--regid",gid.as_str(),"--init-groups","--",program];
+  argv.extend_from_slice(args);
+  output("/usr/bin/setpriv",&argv)
+ }
+ #[cfg(target_os="macos")]{
+  let mut argv=vec!["-n","-H","-u",o.user.as_str(),"--",program];
+  argv.extend_from_slice(args);
+  output("/usr/bin/sudo",&argv)
+ }
 }
 fn user_check(o:&Owner,program:&str,args:&[&str])->Result<String,Error>{let out=user_output(o,program,args)?;if !out.status.success(){return Err(format!("Local account operation failed: {program}").into())}Ok(String::from_utf8(out.stdout)?)}
+// Do not mistake privilege-drop, timeout or execution errors for missing files.
+fn user_test(o:&Owner,args:&[&str])->Result<bool,Error>{
+ let out=user_output(o,"/bin/test",args)?;
+ match out.status.code(){Some(0)=>Ok(true),Some(1) if out.stderr.is_empty()=>Ok(false),_=>Err("Unable to inspect local account file safely".into())}
+}
 fn user_file(o:&Owner,p:&str,limit:usize)->Result<Option<Vec<u8>>,Error>{
  // lstat/test is done under the recorded account, not by traversing its
  // home as privileged root. No recursive file deletion is performed.
- if user_output(o,"/bin/test",&["-L",p])?.status.success(){return Err("Unexpected user file symlink".into())}
- if !user_output(o,"/bin/test",&["-e",p])?.status.success(){return Ok(None)}
+ if user_test(o,&["-L",p])?{return Err("Unexpected user file symlink".into())}
+ if !user_test(o,&["-e",p])?{return Ok(None)}
  user_check(o,"/bin/test",&["-f",p])?;
  let n=(limit+1).to_string();let v=user_output(o,"/usr/bin/head",&["-c",&n,p])?;
  if !v.status.success()||v.stdout.len()>limit{return Err("User file unreadable or oversized".into())}Ok(Some(v.stdout))
 }
 fn user_remove(o:&Owner,p:&str)->Result<(),Error>{
  let _=user_check(o,"/bin/rm",&["-f","--",p])?;
- if user_output(o,"/bin/test",&["-e",p])?.status.success()||user_output(o,"/bin/test",&["-L",p])?.status.success(){return Err("User agent file remains".into())}Ok(())
+ if user_test(o,&["-e",p])?||user_test(o,&["-L",p])?{return Err("User agent file remains".into())}Ok(())
 }
 fn verify_owner(o:&Owner,c:&AgentConfig,initial:bool)->Result<(),Error>{
  if resolve(&o.user,&c.device_id)?!=*o{return Err("Installation owner or enrollment changed".into())}
  for p in [&o.home, &format!("{}/.config",o.home), &format!("{}/.config/isec-update",o.home)]{
-  if user_output(o,"/bin/test",&["-L",p])?.status.success(){return Err("User directory symlink; manual review required".into())}
+  if user_test(o,&["-L",p])?{return Err("User directory symlink; manual review required".into())}
  }
  let p=format!("{}/.config/isec-update/agent.json",o.home);
  if let Some(raw)=user_file(o,&p,16384)?{
@@ -138,12 +154,12 @@ fn user_system(o:&Owner,args:&[&str])->Result<Output,Error>{
 #[cfg(target_os="linux")]
 fn linux_desktop(o:&Owner,initial:bool,remove:bool)->Result<(),Error>{
  let dir=format!("{}/.config/systemd/user",o.home);let unit=format!("{dir}/isec-agent.service");let wants=format!("{dir}/default.target.wants");let link=format!("{wants}/isec-agent.service");
- for p in [&format!("{}/.config/systemd",o.home),&dir,&wants]{if user_output(o,"/bin/test",&["-L",p])?.status.success(){return Err("Customized user unit directory".into())}}
+ for p in [&format!("{}/.config/systemd",o.home),&dir,&wants]{if user_test(o,&["-L",p])?{return Err("Customized user unit directory".into())}}
  let present=user_file(o,&unit,65536)?;
  if initial&&present.is_none(){return Err("User agent service missing".into())}
  if present.as_ref().is_some_and(|v|String::from_utf8_lossy(v).trim_end()!=USER_UNIT.trim_end()){return Err("Customized user service".into())}
  let bus=format!("/run/user/{}/bus",o.uid);
- if user_output(o,"/bin/test",&["-S",&bus])?.status.success(){
+ if user_test(o,&["-S",&bus])?{
   let s=user_system(o,&["show","--all","isec-agent.service","-p","FragmentPath","-p","DropInPaths","-p","LoadState","-p","ActiveState"])?;
   let t=String::from_utf8(s.stdout)?;
   if !t.lines().any(|v|v=="DropInPaths=")||!t.lines().any(|v|v=="FragmentPath="||v==format!("FragmentPath={unit}")){return Err("Unexpected user service fragment or drop-ins".into())}
@@ -160,7 +176,7 @@ fn linux_desktop(o:&Owner,initial:bool,remove:bool)->Result<(),Error>{
  }
  if remove{
   user_remove(o,&link)?;user_remove(o,&unit)?;
-  if user_output(o,"/bin/test",&["-S",&bus])?.status.success()&&!user_system(o,&["daemon-reload"])?.status.success(){return Err("User manager reload failed".into())}
+  if user_test(o,&["-S",&bus])?&&!user_system(o,&["daemon-reload"])?.status.success(){return Err("User manager reload failed".into())}
  }
  Ok(())
 }
@@ -181,7 +197,7 @@ fn bootout(label:&str)->Result<(),Error>{
 #[cfg(target_os="macos")]
 fn mac_user(o:&Owner,initial:bool,remove:bool)->Result<(),Error>{
  let dir=format!("{}/Library/LaunchAgents",o.home);let plist=format!("{dir}/ru.isec.update.agent.plist");
- for p in [&format!("{}/Library",o.home),&dir]{if user_output(o,"/bin/test",&["-L",p])?.status.success(){return Err("Customized LaunchAgents directory".into())}}
+ for p in [&format!("{}/Library",o.home),&dir]{if user_test(o,&["-L",p])?{return Err("Customized LaunchAgents directory".into())}}
  let present=user_file(o,&plist,65536)?;
  if initial&&present.is_none(){return Err("LaunchAgent missing".into())}
  if present.is_some(){
