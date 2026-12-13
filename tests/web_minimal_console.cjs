@@ -22,7 +22,7 @@ slice('function sourceCard(','function drawSources(')+`
 const $=id=>{assert.ok(controls[id],id);return controls[id]};
 let mainSection='ws',token='test',epoch=0,detail,selected='d';
 const labels={failed:'Ошибка',succeeded:'Готово',awaiting_user:'Ожидает согласия'};
-function stopMosaic(){} function stopView(){} function stopCves(){} function stopUpdates(){} function stopPolicies(){} function stopSources(){}
+function stopMosaic(){} function stopSocEvents(){} function stopView(){} function stopCves(){} function stopUpdates(){} function stopPolicies(){} function stopSources(){}
 function refresh(){} function error(e){throw e}
 const sourceNames={test:'Источник'},sourcePhases={error:'Ошибка',ready:'Готово'},sourceDescriptions={test:'Описание'};
 function sourceAction(){}
@@ -92,3 +92,23 @@ assert.equal(mosaicModel(fleet,payload,'updates','linux','kev',90000)[0].state,'
 assert.equal(mosaicModel(fleet,null,'risk','linux','',1001).find(x=>x.d.id==='a').state,'indexing');
 console.log('PASS: actual Risk Mosaic model, exact revision, pending/revoked, review, risk signals, stale and update mode');
 `,mosaicCtx);
+
+const socCtx=vm.createContext({assert,console});
+vm.runInContext(slice('function roleSection(','function renderDevices(')+slice('const mosaicStates=','function mosaicOpen(')+slice('function socRanked(','function renderSocPriorities(')+`
+const fleet=[
+{id:'a',label:'alpha',platform:'linux',approval:'approved',inventory_revision:2,inventory_at:1000},
+{id:'b',label:'beta',platform:'macos',approval:'approved',inventory_revision:1,inventory_at:1000},
+{id:'c',label:'gamma',platform:'linux',approval:'approved',inventory_revision:3,inventory_at:1000},
+{id:'d',label:'delta',platform:'linux',approval:'approved',revoked:true,inventory_revision:1,inventory_at:1000}
+];
+const payload={devices:[
+{id:'a',revision:2,inventory_at:1000,state:'p2',counts:{confirmed:4,kev:0}},
+{id:'b',revision:1,inventory_at:1000,state:'p1',counts:{confirmed:2,kev:1}},
+{id:'c',revision:2,inventory_at:1000,state:'p1',counts:{confirmed:99,kev:1}},
+{id:'d',revision:1,inventory_at:1000,state:'p1',counts:{confirmed:99,kev:1}}
+]};
+assert.equal(socRanked(fleet,payload,1001).map(x=>x.d.id).join(','),'b,a');
+assert.equal(socRanked(fleet,payload,90000).length,0);
+assert.equal(socRanked(fleet,null,1001).length,0);
+console.log('PASS: current operational risk ordering excludes revoked, stale and mismatched revisions');
+`,socCtx);
