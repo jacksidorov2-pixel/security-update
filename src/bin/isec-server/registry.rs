@@ -253,10 +253,9 @@ fn build_list_aggregate(s:&App,snap:&Snapshot,key:ListKey,at:std::time::Instant)
 fn mosaic_counts(findings:&BTreeMap<String,Vec<Value>>,mut describe:impl FnMut(&str,&str)->Value)->Value{
     let mut confirmed=0;let mut review=0;let mut priority="unknown".to_owned();let mut kev=0;let mut exploit_epss=0;
     for (id,items) in findings{
-        let eligible:Vec<_>=items.iter().filter(|v|mosaic_confirmed(v)).cloned().collect();
-        if eligible.is_empty(){review+=1;continue}
+        let Some(severity)=items.iter().filter(|v|mosaic_confirmed(v)).map(|v|v["priority"].as_str().unwrap_or("unknown")).max_by_key(|p|rank(p))else{review+=1;continue};
         confirmed+=1;
-        let r=describe(id,&strongest(&eligible));
+        let r=describe(id,severity);
         let p=r["priority"].as_str().unwrap_or("unknown");
         if risk::priority_rank(p)>risk::priority_rank(&priority){priority=p.to_owned()}
         if r["kev"]==true{kev+=1}
@@ -293,7 +292,7 @@ fn dashboard_impl(s:&App)->Result<Value,ApiError>{
         if status!="current"||partial{incomplete+=1}
         rows.push(json!({"id":m.id,"revision":m.revision,"inventory_at":m.inventory_at,"state":state,"partial":partial,"counts":counts}));
     }
-    Ok(json!({"devices":rows,"summary":{"approved_devices":aggregate.key.devices.len(),"affected_devices":affected,"confirmed_pairs":pairs,"unique_confirmed_cves":confirmed_unique.len(),"incomplete_devices":incomplete},"indexed_at":aggregate.indexed_at,"inventory_max_age_seconds":MOSAIC_MAX_AGE}))
+    Ok(json!({"devices":rows,"summary":{"approved_devices":aggregate.key.devices.len(),"affected_devices":affected,"confirmed_pairs":pairs,"unique_confirmed_cves":confirmed_unique.len(),"incomplete_devices":incomplete},"indexed_at":aggregate.indexed_at,"inventory_max_age_seconds":MOSAIC_MAX_AGE,"server_time":now()}))
 }
 fn mosaic_confirmed(v:&Value)->bool{
     matches!(v["state"].as_str(),Some("affected_version"|"repository_advisory"))&&!app_cve::is_review(v)&&!matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"))
