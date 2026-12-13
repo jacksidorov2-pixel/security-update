@@ -517,91 +517,6 @@ function riskDetail(c,r,id){
   c.append(el('p','muted','NVD: '+(riskStatus[r.cvss_status]||'—')+' · EPSS: '+(riskStatus[r.epss_status]||'—')+' · KEV: '+(riskStatus[r.kev_status]||'—')));
   const link=el('a','','NVD ↗');link.href='https://nvd.nist.gov/vuln/detail/'+encodeURIComponent(id);link.target='_blank';link.rel='noopener noreferrer';c.append(link);main.append(c);
 }
-let mosaicRequest=null,mosaicPayload=null,mosaicOffset=0,mosaicError='',mosaicRenderKey='',mosaicFleetTime=null;
-const MOSAIC_PAGE=240;
-const mosaicStates={p1:'P1 · срочно',p2:'P2 · высокий',p3:'P3 · средний',p4:'P4 · низкий',clear:'Нет подтверждённых совпадений',review:'Требуется проверка',partial:'Неполное покрытие',stale:'Устаревшие данные',indexing:'Расчёт',no_inventory:'Нет инвентаризации',unavailable:'Нет оценки',unknown:'Не определён',pending:'Ожидает одобрения',updates:'Есть обновления',no_updates:'Нет предложений',reboot:'Перезагрузка',active:'Активные задания'};
-function stopMosaic(){mosaicRequest?.abort();mosaicRequest=null}
-function resetMosaic(){stopMosaic();mosaicPayload=null;mosaicOffset=0;mosaicError='';mosaicRenderKey='';mosaicFleetTime=null;$('mosaic-kpis').replaceChildren();$('mosaic-groups').replaceChildren();$('mosaic-status').textContent='Ожидание данных'}
-function mosaicModel(fleet,payload,mode,os,signal,serverTime){
-  const evidence=new Map((payload?.devices||[]).map(x=>[x.id,x]));
-  return fleet.filter(d=>!d.revoked&&(!os||d.platform===os)).map(d=>{
-    const raw=evidence.get(d.id),match=raw?.revision===d.inventory_revision&&raw?.inventory_at===d.inventory_at;
-    const risk=match?raw:null;
-    let state=d.approval!=='approved'?'pending':risk?.state||'indexing';
-    if(mode==='updates'&&d.approval==='approved'){
-      state=!d.inventory_at?'no_inventory':!serverTime||serverTime-d.inventory_at>86400?'stale':d.reboot_required===true?'reboot':d.active_jobs>0?'active':d.available_count==null?'unknown':d.available_count>0?'updates':'no_updates';
-    }
-    return {d,risk,state:mosaicStates[state]?state:'unknown'};
-  }).filter(x=>!signal||Number(x.risk?.counts?.[signal])>0)
-    .sort((a,b)=>roleSection(a.d).localeCompare(roleSection(b.d))||String(a.d.platform).localeCompare(String(b.d.platform))||String(a.d.hostname||a.d.label).localeCompare(String(b.d.hostname||b.d.label))||a.d.id.localeCompare(b.d.id));
-}
-function mosaicOpen(d,mode){
-  setSection(roleSection(d),false);
-  tab=mode==='updates'?'updates':'vulnerabilities';
-  void select(d.id,false);
-}
-function renderMosaic(force=false){
-  if(mainSection!=='overview')return;
-  const mode=$('mosaic-mode').value||'risk',os=$('mosaic-os').value,signal=$('mosaic-signal').value,table=$('mosaic-table-toggle').checked;
-  const active=devices.filter(d=>!d.revoked),model=mosaicModel(active,mosaicPayload,mode,os,signal,mosaicFleetTime);
-  const key=JSON.stringify([model.map(x=>[x.d.id,x.d.hostname,x.d.label,x.d.platform,x.d.online,x.d.available_count,x.state,x.risk,x.d.classification?.role]),mosaicPayload?.summary,mosaicPayload?.indexed_at,mosaicError,mode,os,signal,table,mosaicOffset]);
-  if(!force&&key===mosaicRenderKey)return;
-  mosaicRenderKey=key;
-  const oldFocus=document.activeElement?.dataset?.mosaicId;
-  const approved=active.filter(d=>d.approval==='approved'),summary=mosaicPayload?.summary;
-  const versions=new Map((mosaicPayload?.devices||[]).map(x=>[x.id,x]));
-  const coherent=!!summary&&!mosaicError&&versions.size===approved.length&&approved.every(d=>versions.get(d.id)?.revision===d.inventory_revision&&versions.get(d.id)?.inventory_at===d.inventory_at);
-  const kpi=(name,value,sub)=>add(el('div','soc-kpi'),el('span','',name),el('strong','',value),el('small','',sub));
-  $('mosaic-kpis').replaceChildren(
-    kpi('Управляемые устройства',approved.length,active.length-approved.length+' ожидают одобрения'),
-    kpi('На связи',approved.filter(d=>d.online).length,approved.filter(d=>!d.online).length+' офлайн'),
-    kpi('Затронутые устройства',coherent?summary.affected_devices:'—','Подтверждённые совпадения'),
-    kpi('Уникальные CVE',coherent?summary.unique_confirmed_cves:'—',coherent?summary.confirmed_pairs+' пар устройство–CVE':'Ожидается актуальная оценка'),
-    kpi('Неполные данные',coherent?summary.incomplete_devices:'—','Включая устаревшие снимки')
-  );
-  $('mosaic-status').textContent=mosaicError?'Ошибка получения оценки: '+mosaicError:mosaicPayload?'Индекс: '+time(mosaicPayload.indexed_at):'Ожидание оценки…';
-  const allStates=mode==='updates'?['updates','no_updates','active','reboot','stale','no_inventory','unknown','pending']:['p1','p2','p3','p4','review','partial','clear','stale','indexing','no_inventory','unavailable','unknown','pending'];
-  $('mosaic-legend').replaceChildren(...allStates.map(x=>add(el('span','soc-legend-item'),el('i','soc-swatch soc-'+x),el('span','',mosaicStates[x]))));
-  mosaicOffset=Math.min(mosaicOffset,Math.max(0,Math.floor((model.length-1)/MOSAIC_PAGE)*MOSAIC_PAGE));
-  const page=model.slice(mosaicOffset,mosaicOffset+MOSAIC_PAGE),groups=new Map(),root=$('mosaic-groups');root.replaceChildren();
-  for(const item of page){
-    const name=roleName(item.d.classification?.role)+' / '+(item.d.platform==='macos'?'macOS':item.d.platform==='linux'?'Linux':item.d.platform||'Другая ОС');
-    if(!groups.has(name))groups.set(name,[]);groups.get(name).push(item);
-  }
-  for(const [name,items] of groups){
-    const block=add(el('section','soc-group'),el('h4','',name+' · '+items.length)),body=el('div',table?'soc-list':'soc-grid');
-    for(const item of items){
-      const {d,risk,state}=item,label=d.hostname||d.label||d.id;
-      const description=label+' · '+mosaicStates[state]+(risk?.partial?' · неполное покрытие':'')+(risk?.counts?' · CVE: '+risk.counts.confirmed+' · проверка: '+risk.counts.review:'')+(d.online?' · на связи':' · офлайн');
-      const cell=button(table?description:state.startsWith('p')&&/^p[1-4]$/.test(state)?state.toUpperCase():state==='clear'?'–':state==='updates'?'+':state==='no_updates'?'–':'·',()=>mosaicOpen(d,mode),'soc-cell soc-'+state+(risk?.partial?' soc-incomplete':''));
-      cell.dataset.mosaicId=d.id;cell.title=description;cell.setAttribute('aria-label',description);
-      body.append(cell);
-    }
-    block.append(body);root.append(block);
-  }
-  if(!page.length)root.append(el('p','empty','Нет устройств в выбранном охвате.'));
-  $('mosaic-page').textContent=model.length?'Устройства '+(mosaicOffset+1)+'–'+(mosaicOffset+page.length)+' из '+model.length:'0 устройств';
-  $('mosaic-prev').disabled=mosaicOffset===0;$('mosaic-next').disabled=mosaicOffset+page.length>=model.length;
-  if(oldFocus){for(const node of root.querySelectorAll('button'))if(node.dataset.mosaicId===oldFocus){node.focus();break}}
-}
-async function refreshMosaic(background=false){
-  if(!token||mainSection!=='overview'||(background&&mosaicRequest))return;
-  stopMosaic();const req=new AbortController();mosaicRequest=req;const e=epoch;
-  if(!mosaicPayload)renderMosaic();
-  try{
-    const data=await api('/dashboard','GET',undefined,req.signal);
-    if(mosaicRequest!==req||e!==epoch||mainSection!=='overview')return;
-    mosaicPayload=data;mosaicError='';renderMosaic();
-  }catch(err){
-    if(mosaicRequest!==req||e!==epoch||err.name==='AbortError')return;
-    mosaicPayload=null;mosaicError=err.message;renderMosaic();
-  }finally{if(mosaicRequest===req)mosaicRequest=null}
-}
-for(const id of ['mosaic-mode','mosaic-os','mosaic-signal','mosaic-table-toggle'])$(id).addEventListener('change',()=>{mosaicOffset=0;renderMosaic(true)});
-$('mosaic-prev').addEventListener('click',()=>{mosaicOffset=Math.max(0,mosaicOffset-MOSAIC_PAGE);renderMosaic(true)});
-$('mosaic-next').addEventListener('click',()=>{mosaicOffset+=MOSAIC_PAGE;renderMosaic(true)});
-
-
 let riskFeedRequest=null;
 async function refreshRiskFeeds(){
   if(!token||mainSection!=='cve'||riskFeedRequest)return;
@@ -1081,3 +996,89 @@ $('sources-tab').addEventListener('click',()=>setSection('sources'));
 $('sources-refresh').addEventListener('click',()=>refreshSources());
 
 $('risk-feed-disclosure').addEventListener('toggle',()=>{if($('risk-feed-disclosure').open)void refreshRiskFeeds()});
+
+let mosaicRequest=null,mosaicPayload=null,mosaicOffset=0,mosaicError='',mosaicRenderKey='',mosaicFleetTime=null;
+const MOSAIC_PAGE=240;
+const mosaicStates={p1:'P1 · срочно',p2:'P2 · высокий',p3:'P3 · средний',p4:'P4 · низкий',clear:'Нет подтверждённых совпадений',review:'Требуется проверка',partial:'Неполное покрытие',stale:'Устаревшие данные',indexing:'Расчёт',no_inventory:'Нет инвентаризации',unavailable:'Нет оценки',unknown:'Не определён',pending:'Ожидает одобрения',updates:'Есть обновления',no_updates:'Нет предложений',reboot:'Перезагрузка',active:'Активные задания'};
+function stopMosaic(){mosaicRequest?.abort();mosaicRequest=null}
+function resetMosaic(){stopMosaic();mosaicPayload=null;mosaicOffset=0;mosaicError='';mosaicRenderKey='';mosaicFleetTime=null;$('mosaic-kpis').replaceChildren();$('mosaic-groups').replaceChildren();$('mosaic-status').textContent='Ожидание данных'}
+function mosaicModel(fleet,payload,mode,os,signal,serverTime){
+  const evidence=new Map((payload?.devices||[]).map(x=>[x.id,x]));
+  return fleet.filter(d=>!d.revoked&&(!os||d.platform===os)).map(d=>{
+    const raw=evidence.get(d.id),match=raw?.revision===d.inventory_revision&&raw?.inventory_at===d.inventory_at;
+    const risk=match?raw:null;
+    let state=d.approval!=='approved'?'pending':risk?.state||'indexing';
+    if(mode==='updates'&&d.approval==='approved'){
+      state=!d.inventory_at?'no_inventory':!serverTime||serverTime-d.inventory_at>86400?'stale':d.reboot_required===true?'reboot':d.active_jobs>0?'active':d.available_count==null?'unknown':d.available_count>0?'updates':'no_updates';
+    }
+    return {d,risk,state:mosaicStates[state]?state:'unknown'};
+  }).filter(x=>!signal||Number(x.risk?.counts?.[signal])>0)
+    .sort((a,b)=>roleSection(a.d).localeCompare(roleSection(b.d))||String(a.d.platform).localeCompare(String(b.d.platform))||String(a.d.hostname||a.d.label).localeCompare(String(b.d.hostname||b.d.label))||a.d.id.localeCompare(b.d.id));
+}
+function mosaicOpen(d,mode){
+  setSection(roleSection(d),false);
+  tab=mode==='updates'?'updates':'vulnerabilities';
+  void select(d.id,false);
+}
+function renderMosaic(force=false){
+  if(mainSection!=='overview')return;
+  const mode=$('mosaic-mode').value||'risk',os=$('mosaic-os').value,signal=$('mosaic-signal').value,table=$('mosaic-table-toggle').checked;
+  const active=devices.filter(d=>!d.revoked),model=mosaicModel(active,mosaicPayload,mode,os,signal,mosaicFleetTime);
+  const key=JSON.stringify([model.map(x=>[x.d.id,x.d.hostname,x.d.label,x.d.platform,x.d.online,x.d.available_count,x.state,x.risk,x.d.classification?.role]),mosaicPayload?.summary,mosaicPayload?.indexed_at,mosaicError,mode,os,signal,table,mosaicOffset]);
+  if(!force&&key===mosaicRenderKey)return;
+  mosaicRenderKey=key;
+  const oldFocus=document.activeElement?.dataset?.mosaicId;
+  const approved=active.filter(d=>d.approval==='approved'),summary=mosaicPayload?.summary;
+  const versions=new Map((mosaicPayload?.devices||[]).map(x=>[x.id,x]));
+  const coherent=!!summary&&!mosaicError&&versions.size===approved.length&&approved.every(d=>versions.get(d.id)?.revision===d.inventory_revision&&versions.get(d.id)?.inventory_at===d.inventory_at);
+  const kpi=(name,value,sub)=>add(el('div','soc-kpi'),el('span','',name),el('strong','',value),el('small','',sub));
+  $('mosaic-kpis').replaceChildren(
+    kpi('Управляемые устройства',approved.length,active.length-approved.length+' ожидают одобрения'),
+    kpi('На связи',approved.filter(d=>d.online).length,approved.filter(d=>!d.online).length+' офлайн'),
+    kpi('Затронутые устройства',coherent?summary.affected_devices:'—','Подтверждённые совпадения'),
+    kpi('Уникальные CVE',coherent?summary.unique_confirmed_cves:'—',coherent?summary.confirmed_pairs+' пар устройство–CVE':'Ожидается актуальная оценка'),
+    kpi('Неполные данные',coherent?summary.incomplete_devices:'—','Включая устаревшие снимки')
+  );
+  $('mosaic-status').textContent=mosaicError?'Ошибка получения оценки: '+mosaicError:mosaicPayload?'Индекс: '+time(mosaicPayload.indexed_at):'Ожидание оценки…';
+  const allStates=mode==='updates'?['updates','no_updates','active','reboot','stale','no_inventory','unknown','pending']:['p1','p2','p3','p4','review','partial','clear','stale','indexing','no_inventory','unavailable','unknown','pending'];
+  $('mosaic-legend').replaceChildren(...allStates.map(x=>add(el('span','soc-legend-item'),el('i','soc-swatch soc-'+x),el('span','',mosaicStates[x]))));
+  mosaicOffset=Math.min(mosaicOffset,Math.max(0,Math.floor((model.length-1)/MOSAIC_PAGE)*MOSAIC_PAGE));
+  const page=model.slice(mosaicOffset,mosaicOffset+MOSAIC_PAGE),groups=new Map(),root=$('mosaic-groups');root.replaceChildren();
+  for(const item of page){
+    const name=roleName(item.d.classification?.role)+' / '+(item.d.platform==='macos'?'macOS':item.d.platform==='linux'?'Linux':item.d.platform||'Другая ОС');
+    if(!groups.has(name))groups.set(name,[]);groups.get(name).push(item);
+  }
+  for(const [name,items] of groups){
+    const block=add(el('section','soc-group'),el('h4','',name+' · '+items.length)),body=el('div',table?'soc-list':'soc-grid');
+    for(const item of items){
+      const {d,risk,state}=item,label=d.hostname||d.label||d.id;
+      const description=label+' · '+mosaicStates[state]+(risk?.partial?' · неполное покрытие':'')+(risk?.counts?' · CVE: '+risk.counts.confirmed+' · проверка: '+risk.counts.review:'')+(d.online?' · на связи':' · офлайн');
+      const cell=button(table?description:state.startsWith('p')&&/^p[1-4]$/.test(state)?state.toUpperCase():state==='clear'?'–':state==='updates'?'+':state==='no_updates'?'–':'·',()=>mosaicOpen(d,mode),'soc-cell soc-'+state+(risk?.partial?' soc-incomplete':''));
+      cell.dataset.mosaicId=d.id;cell.title=description;cell.setAttribute('aria-label',description);
+      body.append(cell);
+    }
+    block.append(body);root.append(block);
+  }
+  if(!page.length)root.append(el('p','empty','Нет устройств в выбранном охвате.'));
+  $('mosaic-page').textContent=model.length?'Устройства '+(mosaicOffset+1)+'–'+(mosaicOffset+page.length)+' из '+model.length:'0 устройств';
+  $('mosaic-prev').disabled=mosaicOffset===0;$('mosaic-next').disabled=mosaicOffset+page.length>=model.length;
+  if(oldFocus){for(const node of root.querySelectorAll('button'))if(node.dataset.mosaicId===oldFocus){node.focus();break}}
+}
+async function refreshMosaic(background=false){
+  if(!token||mainSection!=='overview'||(background&&mosaicRequest))return;
+  stopMosaic();const req=new AbortController();mosaicRequest=req;const e=epoch;
+  if(!mosaicPayload)renderMosaic();
+  try{
+    const data=await api('/dashboard','GET',undefined,req.signal);
+    if(mosaicRequest!==req||e!==epoch||mainSection!=='overview')return;
+    mosaicPayload=data;mosaicError='';renderMosaic();
+  }catch(err){
+    if(mosaicRequest!==req||e!==epoch||err.name==='AbortError')return;
+    mosaicPayload=null;mosaicError=err.message;renderMosaic();
+  }finally{if(mosaicRequest===req)mosaicRequest=null}
+}
+for(const id of ['mosaic-mode','mosaic-os','mosaic-signal','mosaic-table-toggle'])$(id).addEventListener('change',()=>{mosaicOffset=0;renderMosaic(true)});
+$('mosaic-prev').addEventListener('click',()=>{mosaicOffset=Math.max(0,mosaicOffset-MOSAIC_PAGE);renderMosaic(true)});
+$('mosaic-next').addEventListener('click',()=>{mosaicOffset+=MOSAIC_PAGE;renderMosaic(true)});
+
+
