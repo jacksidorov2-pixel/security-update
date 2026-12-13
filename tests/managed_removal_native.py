@@ -124,7 +124,15 @@ with tempfile.TemporaryDirectory() as td:
                     else:
                         sudo('loginctl','enable-linger',user);sudo('systemctl','start',f'user@{uid}.service')
                         bus=f'/run/user/{uid}/bus'
-                        wait(lambda:P(bus).exists(),30)
+                        # /run/user/<uid> is intentionally mode 0700; the CI
+                        # runner is a different user. Check the actual socket
+                        # with sudo, then exercise the real user manager.
+                        try:
+                            wait(lambda:sudo('test','-S',bus,check=False).returncode==0,30)
+                        except AssertionError:
+                            print(sudo('systemctl','status',f'user@{uid}.service',f'user-runtime-dir@{uid}.service','--no-pager',check=False).stdout,flush=True)
+                            print(sudo('journalctl','-u',f'user@{uid}.service','-n','40','--no-pager',check=False).stdout,flush=True)
+                            raise
                         def us(*a):return sudo('runuser','-u',user,'--','env',f'XDG_RUNTIME_DIR=/run/user/{uid}',f'DBUS_SESSION_BUS_ADDRESS=unix:path={bus}','systemctl','--user',*a)
                         us('daemon-reload');us('enable','--now','isec-agent.service')
                 else:
