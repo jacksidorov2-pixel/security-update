@@ -329,6 +329,62 @@ with tempfile.TemporaryDirectory() as work:
         call(da+'/status',dt,status=401)
         assert len([e for e in call(ap+'/audit')['events'] if e['action']=='headless.remove.core_report' and e['device_id']==did])==1
         print('PASS: headless permit, busy isolation, cancellation, expiry, scoped receipt, restart, manual review and idempotent revocation')
+        # Full managed removal is supported only after an actual worker
+        # advertises its fixed platform layout. No old-agent auto-deletion.
+        hr,ha,ht,hi=make('MANAGED-HEADLESS','Ubuntu 24.04','ubuntu-server')
+        wr,wa,wt2,wi=make('MANAGED-DESKTOP','Ubuntu 24.04','ubuntu-desktop')
+        mac=call(ap+'/devices',body={'label':'MANAGED-MAC','platform':'macos'})
+        mr=ap+'/devices/'+mac['device_id'];ma='/api/v1/agent/'+mac['device_id'];mt=mac['token']
+        ids=[x.rsplit('/',1)[1] for x in (hr,wr,mr)]
+        bulk=ap+'/agents/managed-removal'
+        request=dict(device_ids=ids,confirmation='REMOVE_MANAGED_AGENTS')
+        call(bulk,ht,request,status=401)
+        call(bulk,body=dict(request,confirmation=''),status=400)
+        call(bulk,body=dict(request,command='rm'),status=422)
+        assert call(bulk,body=request)['created']==0
+        workers=[(ha,ht,'headless'),(wa,wt2,'desktop'),(ma,mt,'macos')]
+        for route,token,layout in workers:
+            poll=route+'/managed-removal/poll'
+            call(poll,token,dict(version='0.8.31',layout=layout),status=400)
+            assert call(poll,token,dict(version='0.8.32',layout=layout)) is None
+        call(wa+'/managed-removal/poll',wt2,dict(version='0.8.32',layout='macos'),status=400)
+        assert call(wr)['release_catalog']['managed_removal']['eligible']
+        call(wr+'/jobs',body={'kind':'scan'})
+        result=call(bulk,body=dict(device_ids=ids+[ids[0]],confirmation='REMOVE_MANAGED_AGENTS'))
+        assert result['created']==2 and len(result['results'])==3,result
+        assert next(x for x in result['results'] if x['device_id']==ids[1])['status']=='busy'
+        # Cancel offline, no worker may act on a cancelled permit.
+        hjob=next(x['id'] for x in result['results'] if x['device_id']==ids[0])
+        mjob=next(x['id'] for x in result['results'] if x['device_id']==ids[2])
+        call(hr+'/managed-removal/'+hjob+'/cancel',body={})
+        assert call(ha+'/managed-removal/poll',ht,dict(version='0.8.32',layout='headless')) is None
+        cancelled=call(ha+'/managed-removal/'+hjob+'/claim',ht,dict(receipt='a'*64,layout='headless'))
+        assert cancelled['status']=='cancelled' and not cancelled['claimed']
+        call(mr+'/jobs',body={'kind':'scan'},status=409)
+        # Unclaimed queued jobs survive a server restart.
+        p.terminate();p.wait(timeout=15);p=start()
+        assert call(mr)['release_catalog']['managed_removal']['latest']['status']=='queued'
+        poll=ma+'/managed-removal/poll';claim=ma+'/managed-removal/'+mjob+'/claim';report=ma+'/managed-removal/'+mjob+'/report'
+        assert call(poll,mt,dict(version='0.8.32',layout='macos'))['id']==mjob
+        receipt='e'*64
+        call(claim,ht,dict(receipt=receipt,layout='macos'),status=401)
+        assert call(claim,mt,dict(receipt=receipt,layout='macos'))['claimed']
+        assert call(claim,mt,dict(receipt=receipt,layout='macos'))['claimed']
+        call(claim,mt,dict(receipt='d'*64,layout='macos'),status=409)
+        call(mr+'/managed-removal/'+mjob+'/cancel',body={},status=409)
+        call(report,mt,dict(receipt='d'*64,core_removed=True),status=401)
+        call(report,mt,dict(receipt=receipt,core_removed=True,cleanup_complete=True),status=409)
+        assert call(report,mt,dict(receipt=receipt,core_removed=False))['status']=='manual_review'
+        assert not call(mr)['device']['revoked']
+        assert call(report,mt,dict(receipt=receipt,core_removed=True))['status']=='core_removed'
+        assert call(mr)['device']['revoked']
+        call(ma+'/status',mt,status=401)
+        assert call(report,receipt,dict(receipt=receipt,core_removed=True,cleanup_complete=True))['status']=='removed'
+        assert call(report,receipt,dict(receipt=receipt,core_removed=True,cleanup_complete=True))['status']=='removed'
+        assert call(mr)['release_catalog']['managed_removal']['latest']['status']=='removed'
+        assert not call(hr)['device']['revoked'] and not call(wr)['device']['revoked']
+        assert len([x for x in call(ap+'/audit')['events'] if x['action']=='managed.remove.cleanup_report' and x['device_id']==ids[2]])==1
+        print('PASS: mixed-platform bulk removal, capability gating, busy exclusion, offline persistence, cancellation, scoped claims and distinct cleanup acknowledgement')
         print('PASS: role isolation, legacy agents, mixed fleet, role overrides, reclassification, cancelled unclaimed jobs, policy guard and restart')
     finally:
         p.terminate();p.wait(timeout=15)

@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll for explicitly authorized ISEC agent removal
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+Unit=isec-agent-removal.service
+
+[Install]
+WantedBy=timers.target

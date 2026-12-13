@@ -136,6 +136,7 @@ pub(super) fn approve_in(tx:&Connection,id:&str,plan:Option<Plan>,expected_revis
     expire(tx)?;
     let (inv,rev)=latest(tx,id)?;
     roles::require_workstation(tx,id)?;
+    if super::managed_removal::active(tx,id)?{return Err(conflict("Agent removal pending"))}
     if actor=="policy"&&!release::version(&inv.agent_version).is_some_and(|v|v>=(0,4,10)){return Err(conflict("automatic policy requires agent 0.4.10 or newer"))}
     if expected_revision.is_some_and(|expected|expected!=rev){return Err(conflict("inventory changed; refresh the vulnerability registry"))}
     let plan=plan.unwrap_or_else(||patch::available_plan(&inv));
@@ -258,6 +259,7 @@ pub(super) async fn claim(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(S
     if !input.network_confirmed||!input.consent{return Err(bad("local consent and network confirmation required"))}
     let mut c=db(&s)?;let tx=c.transaction()?;device_auth(&tx,&id,&h)?;expire(&tx)?;
     roles::require_workstation(&tx,&id)?;
+    if super::managed_removal::active(&tx,&id)?{return Err(conflict("Agent removal pending"))}
     let raw:Option<String>=tx.query_row("SELECT plan FROM patch_assignments WHERE id=?1 AND device_id=?2 AND status='awaiting_user'",params![job,id],|r|r.get(0)).optional()?;
     let plan=decode_plan(&raw.ok_or_else(||conflict("assignment no longer pending"))?)?;
     if patch::is_bundle_plan(&plan){return Err(conflict("Direct macOS applications are advisory-only"))}

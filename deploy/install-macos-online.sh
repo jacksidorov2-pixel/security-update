@@ -44,6 +44,7 @@ main(){
     done
     exec 9<>"$dir/install.lock"
     perl -MFcntl=:flock -e 'open my $f,"<&=9" or die $!; flock($f,LOCK_EX|LOCK_NB) or exit 1' || fail 'Установщик или системный модуль уже работает.'
+    [[ ! -e "$dir/managed-removal-state.json" && ! -L "$dir/managed-removal-state.json" ]] || fail 'Незавершённое удаление; сначала завершите восстановление.'
     local cfgdir="$home/.config/isec-update" cfg="$home/.config/isec-update/agent.json"
     local tmp version='' published_version staged='' user_key=''
     tmp="$(mktemp -d /private/var/tmp/isec-install.XXXXXXXX)"
@@ -157,6 +158,10 @@ ISEC_MAC_SUPERVISOR
     done
     [[ "$ready" == 1 ]] || fail "LaunchAgent не работает. Проверьте разрешение фонового запуска и $logs/agent.err.log."
     printf '[4/4] Готово: ISEC Agent %s. Проверьте и одобрите регистрацию в портале.\n' "$(as_user "$agent" --version)"
+    exec 9>&-
+    if perl -e 'my @v=split /\\./,$ARGV[0]; exit((@v==3 && ($v[0]>0 || $v[1]>8 || ($v[1]==8 && $v[2]>=32)))?0:1)' "$published_version"; then
+        "$agent" enable-managed-removal --owner "$employee" || fail 'Агент установлен, но подключение модуля удаления не завершено.'
+    fi
     cleanup; trap - EXIT
 }
 main "$@"

@@ -136,6 +136,7 @@ fn confirm(id:&str)->Result<(),Error>{
 }
 pub(super) async fn run()->Result<(),Error>{
     if cmd("/usr/bin/id",&["-u"])?.trim()!="0"{return Err("Root administrator required".into())}
+    if exists("/etc/isec-update/removal-worker")?{return Err("Dedicated managed removal worker provisioned; use its console removal workflow".into())}
     let exe=std::env::current_exe()?;
     if ![release::AGENT_PATH,"/usr/local/bin/isec-agent.payload",HELPER].iter().any(|p|exe==Path::new(p)){return Err("Run the installed signed agent or recovery helper only".into())}
     release::trusted_path(&exe,true)?;release::trusted_path(Path::new(ROOT),false)?;

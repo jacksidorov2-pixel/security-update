@@ -1,0 +1,23 @@
+[Unit]
+Description=ISEC authorized agent removal worker
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/isec-update/removal-worker
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/etc/isec-update/removal-worker managed-removal-worker
+TimeoutStartSec=15min
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true
+# This locally provisioned worker must drop to the enrolled non-root owner.
+# Keep only the fixed file-operation and identity-switch capabilities.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_SETPCAP
+AmbientCapabilities=CAP_SETUID
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
