@@ -22,16 +22,16 @@ slice('function sourceCard(','function drawSources(')+`
 const $=id=>{assert.ok(controls[id],id);return controls[id]};
 let mainSection='ws',token='test',epoch=0,detail,selected='d';
 const labels={failed:'Ошибка',succeeded:'Готово',awaiting_user:'Ожидает согласия'};
-function stopView(){} function stopCves(){} function stopUpdates(){} function stopPolicies(){} function stopSources(){}
+function stopMosaic(){} function stopView(){} function stopCves(){} function stopUpdates(){} function stopPolicies(){} function stopSources(){}
 function refresh(){} function error(e){throw e}
 const sourceNames={test:'Источник'},sourcePhases={error:'Ошибка',ready:'Готово'},sourceDescriptions={test:'Описание'};
 function sourceAction(){}
-for(const section of ['ws','servers','unknown','cve','updates','agents','policies','sources']){
+for(const section of ['overview','ws','servers','unknown','cve','updates','agents','policies','sources']){
   menu.open=true;setSection(section,false);
   assert.equal(controls.metrics.hidden,section!=='ws');assert.equal(controls['registration-menu'].hidden,!['ws','servers','unknown'].includes(section));assert.equal(controls['workstation-actions'].hidden,section!=='ws');
   assert.equal(menu.open,false);
   assert.ok(controls['section-heading'].textContent);
-  assert.equal(['workstations-view','vulnerabilities-view','updates-view','agents-view','policies-view','sources-view'].filter(id=>!controls[id].hidden).length,1);
+  assert.equal(['overview-view','workstations-view','vulnerabilities-view','updates-view','agents-view','policies-view','sources-view'].filter(id=>!controls[id].hidden).length,1);
 }
 const secret='LONG-TECHNICAL-TLS-ERROR';
 const sc=sourceCard({id:'test',enabled:true,queued:false,interval_hours:24,min_hours:1,max_hours:72,fresh:false,activity:{phase:'error',error:secret},metadata:{records:19}});
