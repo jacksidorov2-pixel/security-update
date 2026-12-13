@@ -299,6 +299,7 @@ fn operator_routes()->Router<App>{
         .route("/api/v1/admin/vulnerabilities",get(registry::list))
         .route("/api/v1/admin/dashboard",get(registry::dashboard))
         .route("/api/v1/admin/dashboard/events",get(dashboard_events::events))
+        .route("/api/v1/admin/dashboard/sla",get(policy::dashboard_sla))
         .route("/api/v1/admin/vulnerabilities/approve-all",post(registry::approve_all_cves))
         .route("/api/v1/admin/vulnerabilities/{cve}",get(registry::detail))
         .route("/api/v1/admin/vulnerabilities/{cve}/approve",post(registry::approve_cve))
