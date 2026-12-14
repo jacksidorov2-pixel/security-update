@@ -1,6 +1,6 @@
 [package]
 name = "isec-update-center"
-version = "0.9.0-alpha.4"
+version = "0.9.0-rc.1"
 edition = "2021"
 license = "UNLICENSED"
 publish = false
