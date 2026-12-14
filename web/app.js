@@ -1053,8 +1053,7 @@ $('sources-refresh').addEventListener('click',()=>refreshSources());
 
 $('risk-feed-disclosure').addEventListener('toggle',()=>{if($('risk-feed-disclosure').open)void refreshRiskFeeds()});
 
-let mosaicRequest=null,mosaicPayload=null,mosaicOffset=0,mosaicError='',mosaicRenderKey='',mosaicFleetTime=null;
-const MOSAIC_PAGE=240;
+let mosaicRequest=null,mosaicPayload=null,mosaicError='',mosaicRenderKey='',mosaicFleetTime=null;
 const mosaicStates={p1:'P1 · срочно',p2:'P2 · высокий',p3:'P3 · средний',p4:'P4 · низкий',clear:'Нет подтверждённых совпадений',review:'Требуется проверка',partial:'Неполное покрытие',stale:'Устаревшие данные',indexing:'Расчёт',no_inventory:'Нет инвентаризации',unavailable:'Нет оценки',unknown:'Не определён',pending:'Ожидает одобрения',updates:'Есть обновления',no_updates:'Нет предложений',reboot:'Перезагрузка',active:'Активные задания'};
 const socScopeControls={role:'soc-scope-role',platform:'mosaic-os',environment:'soc-scope-env',group:'soc-scope-group'};
 function scopeFromUi(){return Object.fromEntries(Object.entries(socScopeControls).map(([k,id])=>[k,$(id).value]))}
@@ -1081,7 +1080,7 @@ function syncSocScopeOptions(){
   }
 }
 function stopMosaic(){mosaicRequest?.abort();mosaicRequest=null}
-function resetMosaic(){stopMosaic();mosaicPayload=null;mosaicOffset=0;mosaicError='';mosaicRenderKey='';mosaicFleetTime=null;$('mosaic-kpis').replaceChildren();$('mosaic-groups').replaceChildren();$('soc-distributions').replaceChildren();$('mosaic-status').textContent='Ожидание данных';for(const id of Object.values(socScopeControls))$(id).value='';$('mosaic-priority').value='';$('mosaic-signal').value='';for(const [id,base] of [['soc-scope-env',[['','Все окружения']]],['soc-scope-group',[['','Все группы'],['none','Без группы']]]]){const select=$(id);delete select.dataset.options;select.replaceChildren(...base.map(([k,label])=>{const o=el('option','',label);o.value=k;return o}));}}
+function resetMosaic(){stopMosaic();mosaicPayload=null;mosaicError='';mosaicRenderKey='';mosaicFleetTime=null;$('mosaic-kpis').replaceChildren();$('mosaic-groups').replaceChildren();$('soc-distributions').replaceChildren();$('mosaic-status').textContent='Ожидание данных';for(const id of Object.values(socScopeControls))$(id).value='';$('mosaic-priority').value='';$('mosaic-signal').value='';for(const [id,base] of [['soc-scope-env',[['','Все окружения']]],['soc-scope-group',[['','Все группы'],['none','Без группы']]]]){const select=$(id);delete select.dataset.options;select.replaceChildren(...base.map(([k,label])=>{const o=el('option','',label);o.value=k;return o}));}}
 function mosaicModel(fleet,payload,mode,os,signal,serverTime){
   const evidence=new Map((payload?.devices||[]).map(x=>[x.id,x]));
   return fleet.filter(d=>!d.revoked&&(!os||d.platform===os)).map(d=>{
@@ -1104,14 +1103,14 @@ function mosaicOpen(d,mode){
 function renderMosaic(force=false){
   if(mainSection!=='overview')return;
   syncSocScopeOptions();const scope=scopeFromUi();
-  const mode=$('mosaic-mode').value||'risk',signal=$('mosaic-signal').value,priority=$('mosaic-priority').value,table=$('mosaic-table-toggle').checked;
+  const mode=$('mosaic-mode').value||'risk',signal=$('mosaic-signal').value,priority=$('mosaic-priority').value;
   const active=scopeFleet(devices,scope),model=mosaicModel(active,mosaicPayload,mode,'',signal,mosaicFleetTime).filter(x=>!priority||x.risk?.counts?.priority===priority&&x.risk.counts.confirmed>0);
-  const key=JSON.stringify([model.map(x=>[x.d.id,x.d.hostname,x.d.label,x.d.platform,x.d.online,x.d.available_count,x.state,x.risk,x.d.classification?.role]),mosaicPayload?.summary,mosaicPayload?.indexed_at,mosaicError,!!mosaicFleetTime,active.map(d=>[d.id,d.online,d.approval,d.classification?.role,d.classification?.environment,d.policy_group_id,d.platform,d.inventory_at,d.available_count,d.active_jobs,d.reboot_required,mosaicFleetTime&&d.inventory_at?mosaicFleetTime-d.inventory_at>86400:null]),scope,mode,priority,signal,table,mosaicOffset]);
+  const groups=aggregateStates(model);
+  const key=JSON.stringify([groups,mosaicPayload?.summary,mosaicPayload?.indexed_at,mosaicError,!!mosaicFleetTime,active.length,active.filter(d=>d.approval==='approved'&&d.online).length,active.filter(d=>d.approval==='approved'&&d.active_jobs>0).length,active.filter(d=>d.approval==='approved'&&d.inventory_at&&mosaicFleetTime-d.inventory_at>86400).length,active.filter(d=>d.approval==='approved'&&!d.inventory_at).length,active.filter(d=>d.approval==='approved'&&d.inventory_at&&mosaicFleetTime-d.inventory_at<=86400&&d.available_count!=null).length,active.filter(d=>d.approval==='approved'&&d.inventory_at&&mosaicFleetTime-d.inventory_at<=86400&&d.available_count>0).length,scope,mode,priority,signal,scopeCoherent(active,mosaicPayload,mosaicFleetTime)]);
   renderSocPriorities(active,mosaicPayload,mosaicFleetTime);
   renderSocApplications(active,mosaicPayload,mosaicFleetTime);
   if(!force&&key===mosaicRenderKey)return;
   mosaicRenderKey=key;
-  const oldFocus=document.activeElement?.dataset?.mosaicId;
   const approved=active.filter(d=>d.approval==='approved'),summary=mosaicPayload?.summary;
   const coherent=!!summary&&!mosaicError&&sameScope(mosaicPayload.scope,scope)&&scopeCoherent(active,mosaicPayload,mosaicFleetTime);
   const known=coherent&&summary.evaluated_devices>0, fleetKnown=!!mosaicFleetTime;
@@ -1132,30 +1131,36 @@ function renderMosaic(force=false){
   );
   renderSocDistributions(approved,coherent?summary:null,fleetKnown);
   $('mosaic-status').textContent=mosaicError?'Ошибка получения оценки: '+mosaicError:mosaicPayload?'Индекс: '+time(mosaicPayload.indexed_at):'Ожидание оценки…';
-  const allStates=mode==='updates'?['updates','no_updates','active','reboot','stale','no_inventory','unknown','pending']:['p1','p2','p3','p4','review','partial','clear','stale','indexing','no_inventory','unavailable','unknown','pending'];
-  $('mosaic-legend').replaceChildren(...allStates.map(x=>add(el('span','soc-legend-item'),el('i','soc-swatch soc-'+x),el('span','',mosaicStates[x]))));
-  mosaicOffset=Math.min(mosaicOffset,Math.max(0,Math.floor((model.length-1)/MOSAIC_PAGE)*MOSAIC_PAGE));
-  const page=model.slice(mosaicOffset,mosaicOffset+MOSAIC_PAGE),groups=new Map(),root=$('mosaic-groups');root.replaceChildren();
-  for(const item of page){
-    const name=roleName(item.d.classification?.role)+' / '+(item.d.platform==='macos'?'macOS':item.d.platform==='linux'?'Linux':item.d.platform||'Другая ОС');
-    if(!groups.has(name))groups.set(name,[]);groups.get(name).push(item);
-  }
-  for(const [name,items] of groups){
-    const block=add(el('section','soc-group'),el('h4','',name+' · '+items.length)),body=el('div',table?'soc-list':'soc-grid');
-    for(const item of items){
-      const {d,risk,state}=item,label=d.hostname||d.label||d.id;
-      const description=label+' · '+mosaicStates[state]+(risk?.partial?' · неполное покрытие':'')+(risk?.counts?' · CVE: '+risk.counts.confirmed+' · проверка: '+risk.counts.review:'')+(d.online?' · на связи':' · офлайн');
-      const cell=button(table?description:state.startsWith('p')&&/^p[1-4]$/.test(state)?state.toUpperCase():state==='clear'?'–':state==='updates'?'+':state==='no_updates'?'–':'·',()=>mosaicOpen(d,mode),'soc-cell soc-'+state+(risk?.partial?' soc-incomplete':''));
-      cell.dataset.mosaicId=d.id;cell.title=description;cell.setAttribute('aria-label',description);
-      body.append(cell);
-    }
-    block.append(body);root.append(block);
-  }
-  if(!page.length)root.append(el('p','empty','Нет устройств в выбранном охвате.'));
-  $('mosaic-page').textContent=model.length?'Устройства '+(mosaicOffset+1)+'–'+(mosaicOffset+page.length)+' из '+model.length:'0 устройств';
-  $('mosaic-prev').disabled=mosaicOffset===0;$('mosaic-next').disabled=mosaicOffset+page.length>=model.length;
-  if(oldFocus){for(const node of root.querySelectorAll('button'))if(node.dataset.mosaicId===oldFocus){node.focus();break}}
+  renderAggregateStates(groups,mode,!!mosaicFleetTime);
 }
+function aggregateStates(model){
+  const groups=new Map();
+  for(const item of model){
+    const role=roleSection(item.d),platform=['linux','macos'].includes(item.d.platform)?item.d.platform:'other',key=role+'/'+platform;
+    if(!groups.has(key))groups.set(key,{role,platform,total:0,counts:{}});
+    const group=groups.get(key);group.total++;group.counts[item.state]=(group.counts[item.state]||0)+1;
+  }
+  return [...groups.values()].sort((a,b)=>a.role.localeCompare(b.role)||a.platform.localeCompare(b.platform));
+}
+function renderAggregateStates(groups,mode,fleetKnown){
+  const root=$('mosaic-groups');root.replaceChildren();
+  const states=mode==='updates'?['updates','no_updates','active','reboot','stale','no_inventory','unknown','pending']:['p1','p2','p3','p4','review','partial','clear','stale','indexing','no_inventory','unavailable','unknown','pending'];
+  const total=groups.reduce((n,g)=>n+g.total,0);
+  $('mosaic-page').textContent=fleetKnown?total+' устройств в распределении':'Нет актуального списка устройств';
+  if(!fleetKnown||!groups.length){root.append(el('p','muted',fleetKnown?'Нет устройств в выбранном охвате.':'Данные недоступны.'));return}
+  for(const g of groups){
+    const role=({ws:'Рабочие станции',servers:'Серверы',unknown:'Без роли'})[g.role],platform=({linux:'Linux',macos:'macOS',other:'Другие ОС'})[g.platform];
+    const head=add(el('div','soc-aggregate-head'),el('strong','',role+' / '+platform),el('span','num',g.total+' устройств'),button('Список устройств',()=>setSection(g.role),'ghost'));
+    const track=el('div','soc-spectrum'),legend=el('div','soc-aggregate-legend');
+    for(const state of states){
+      const n=g.counts[state]||0;if(!n)continue;
+      const segment=el('span','soc-spectrum-segment soc-'+state);segment.style.flexGrow=String(n);segment.title=mosaicStates[state]+': '+n;segment.setAttribute('aria-hidden','true');track.append(segment);
+      const label=add(el('span','soc-legend-item'),el('i','soc-swatch soc-'+state),el('span','',mosaicStates[state]+': '+n));legend.append(label);
+    }
+    root.append(add(el('section','soc-aggregate-group'),head,track,legend));
+  }
+}
+
 async function refreshMosaic(background=false){
   if(!token||mainSection!=='overview'||(background&&mosaicRequest))return;
   stopMosaic();const req=new AbortController();mosaicRequest=req;const e=epoch;
@@ -1170,9 +1175,9 @@ async function refreshMosaic(background=false){
     mosaicPayload=null;mosaicError=err.message;renderMosaic();
   }finally{if(mosaicRequest===req)mosaicRequest=null}
 }
-for(const id of ['mosaic-mode','mosaic-priority','mosaic-signal','mosaic-table-toggle'])$(id).addEventListener('change',()=>{mosaicOffset=0;renderMosaic(true)});
+for(const id of ['mosaic-mode','mosaic-priority','mosaic-signal'])$(id).addEventListener('change',()=>{renderMosaic(true)});
 function changeSocScope(){
-  stopMosaic();stopSocAnalytics();mosaicPayload=null;mosaicError='';mosaicOffset=0;mosaicRenderKey='';socAnalyticsAt=0;
+  stopMosaic();stopSocAnalytics();mosaicPayload=null;mosaicError='';mosaicRenderKey='';socAnalyticsAt=0;
   $('soc-sla').replaceChildren();$('soc-sla-top').replaceChildren();$('soc-sla-status').textContent='Ожидание оценки выбранного охвата';
   renderMosaic(true);void refreshMosaic();void refreshSocAnalytics();
 }
@@ -1193,8 +1198,6 @@ function renderSocDistributions(approved,summary,fleetKnown){
   block('Критичность · подтверждённые пары',[['Critical',levels?.critical,'soc-dist-critical'],['High',levels?.high,'soc-dist-high'],['Medium',levels?.medium,'soc-dist-medium'],['Low',levels?.low,'soc-dist-low'],['Не определена',levels?.unknown,'soc-dist-unknown']],summary?.confirmed_pairs||0,!!levels);
   const root=$('soc-distributions');root.replaceChildren(grid,el('p','muted',summary?'Оценено '+summary.evaluated_devices+' из '+approved.length+' устройств · потенциальные пары: '+(summary.review_pairs??'—'):'Нет текущей оценки для выбранного охвата. Критичность — максимальная подтверждённая важность пары, не P1–P4.'));
 }
-$('mosaic-prev').addEventListener('click',()=>{mosaicOffset=Math.max(0,mosaicOffset-MOSAIC_PAGE);renderMosaic(true)});
-$('mosaic-next').addEventListener('click',()=>{mosaicOffset+=MOSAIC_PAGE;renderMosaic(true)});
 
 
 
