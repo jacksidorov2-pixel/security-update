@@ -255,10 +255,11 @@ fn build_list_aggregate(s:&App,snap:&Snapshot,key:ListKey,at:std::time::Instant)
 }
 // Only version-confirmed vendor findings and the existing local repository
 // advisory evidence enter the confirmed mosaic. All other evidence is review.
+fn confirmed_severity(items:&[Value])->Option<&str>{items.iter().filter(|v|mosaic_confirmed(v)).map(|v|v["priority"].as_str().unwrap_or("unknown")).max_by_key(|p|rank(p))}
 fn mosaic_counts(findings:&BTreeMap<String,Vec<Value>>,mut describe:impl FnMut(&str,&str)->Value)->Value{
     let mut confirmed=0;let mut review=0;let mut severity_pairs=[0usize;5];let mut priority="unknown".to_owned();let mut kev=0;let mut exploit_epss=0;
     for (id,items) in findings{
-        let Some(severity)=items.iter().filter(|v|mosaic_confirmed(v)).map(|v|v["priority"].as_str().unwrap_or("unknown")).max_by_key(|p|rank(p))else{review+=1;continue};
+        let Some(severity)=confirmed_severity(items)else{review+=1;continue};
         confirmed+=1;severity_pairs[rank(severity)]+=1;
         let r=describe(id,severity);
         let p=r["priority"].as_str().unwrap_or("unknown");
@@ -318,7 +319,7 @@ pub(super) fn dashboard_history_summary(s:&App)->Result<Value,ApiError>{
         if e.status=="partial"||e.assessment["supplemental"].is_object(){partial+=1}
         let mut count=0usize;
         for(id,items)in &e.findings{
-            if let Some(level)=items.iter().filter(|v|mosaic_confirmed(v)).map(|v|v["priority"].as_str().unwrap_or("unknown")).max_by_key(|p|rank(p)){
+            if let Some(level)=confirmed_severity(items){
                 count+=1;unique.insert(id);severity[rank(level)]+=1;
             }
         }
@@ -541,6 +542,13 @@ mod mosaic_tests{
         let out=application_summary(apps);assert_eq!(out["total_components"],2);
         assert_eq!(out["items"][0],json!({"vendor":"canonical","name":"demo","confirmed_pairs":2,"review_pairs":2,"confirmed_devices":2,"review_devices":2,"priority":"high"}));
         assert_eq!(out["items"][1],json!({"vendor":"nvd","name":"demo","confirmed_pairs":0,"review_pairs":2,"confirmed_devices":0,"review_devices":2,"priority":"unknown"}));
+    }
+    #[test]
+    fn historical_severity_uses_confirmed_max_only(){
+        let items=vec![json!({"state":"affected_version","priority":"medium"}),json!({"state":"affected_version","priority":"high"}),json!({"state":"reported_needs_review","priority":"critical"})];
+        assert_eq!(confirmed_severity(&items),Some("high"));
+        assert_eq!(confirmed_severity(&items[2..]),None);
+        assert_eq!(confirmed_severity(&[json!({"state":"affected_version"})]),Some("unknown"));
     }
     #[test]
     fn no_finding_is_not_an_invented_priority(){
