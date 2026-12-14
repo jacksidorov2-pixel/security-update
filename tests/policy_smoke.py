@@ -38,6 +38,13 @@ with tempfile.TemporaryDirectory() as work:
                 if call('/healthz')['status']=='ok':break
             except OSError:time.sleep(.1)
         else:raise AssertionError('server did not start')
+        # The sampler must persist independently of an operator visiting Dashboard.
+        def history_saved():
+            with sqlite3.connect(dbpath) as db:
+                return db.execute('SELECT count(*) FROM dashboard_history').fetchone()[0]
+        wait_for(history_saved)
+        initial=call('/api/v1/admin/dashboard/history?period=24h')
+        assert any(r['observed_at'] is not None for r in initial['items']),initial
         ap='/api/v1/admin/devices';pp='/api/v1/admin/policies'
         a=call(ap,body={'label':'Policy Linux','platform':'linux'});b=call(ap,body={'label':'Manual Linux','platform':'linux'})
         id=a['device_id'];key=a['token'];agent='/api/v1/agent/'+id
@@ -123,6 +130,8 @@ with tempfile.TemporaryDirectory() as work:
         oldjobs=call(ap+'/'+id+'/view/jobs')['patches']
         assert any(x['id']==pending2['id'] and x['status']=='cancelled' for x in oldjobs)
         assert any(x['id']==aid and x['status']=='manual_review' for x in oldjobs)
+        # Establish the new disabled policy revision before observing a closure.
+        wait_for(lambda:run()['status']=='disabled')
         # Fresh complete inventory proving the source version changed closes
         # the matching CVE; stale/incomplete inventory must not close it.
         stale=dict(snap,packages=[dict(x) for x in snap['packages']])
@@ -139,6 +148,13 @@ with tempfile.TemporaryDirectory() as work:
         wait_for(remaining)
         assert call(gp+'/sla?overdue=true')['total']==0
         sla=call(dashboard);assert sla['open_pairs']==4 and sla['overdue_pairs']==0,sla
+        history='/api/v1/admin/dashboard/history'
+        call(history,None,status=401);call(history,key,status=401);call(history+'?period=1y',status=400)
+        for period,buckets in [('24h',24),('7d',7),('30d',30),('90d',90)]:
+            chart=call(history+'?period='+period);assert chart['timezone']=='UTC' and len(chart['items'])==buckets,chart
+        assert sum((r['events'] or {}).get('policy_no_longer_matched_pairs',0) for r in chart['items'])==1,chart
+        assert sum((r['events'] or {}).get('review_reports',0) for r in chart['items'])>=1,chart
+
         # Manual update remains possible for protected packages.
         manual=call(devpatch,body={'updates':[{'name':'openvpn:amd64','installed':'1.0','target':'2.0'}]})
         assert manual['status']=='awaiting_user'
