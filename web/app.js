@@ -518,6 +518,9 @@ function updateSectionUrl(section){
 function resetNavigation(){
   fleetStates.clear();fleetView='ws';softwareView='updates';
   for(const id of fleetFilterIds)$(id).value='';
+  for(const id of ['cve-search','cve-priority','cve-risk','cve-exploit','cve-min-cvss','cve-min-epss'])$(id).value='';
+  for(const id of ['cve-kev','cve-exploit-epss'])$(id).checked=false;
+  $('cve-sort').value='risk';$('mosaic-mode').value='risk';$('soc-history-period').value='7d';$('mosaic-page').textContent='';
   if(typeof history!=='undefined'&&typeof location!=='undefined')history.replaceState(null,'',location.pathname+location.search);
 }
 function setSection(section,load=true){
@@ -1106,7 +1109,7 @@ function renderMosaic(force=false){
   const mode=$('mosaic-mode').value||'risk',signal=$('mosaic-signal').value,priority=$('mosaic-priority').value;
   const active=scopeFleet(devices,scope),model=mosaicModel(active,mosaicPayload,mode,'',signal,mosaicFleetTime).filter(x=>!priority||x.risk?.counts?.priority===priority&&x.risk.counts.confirmed>0);
   const groups=aggregateStates(model);
-  const key=JSON.stringify([groups,mosaicPayload?.summary,mosaicPayload?.indexed_at,mosaicError,!!mosaicFleetTime,active.length,active.filter(d=>d.approval==='approved'&&d.online).length,active.filter(d=>d.approval==='approved'&&d.active_jobs>0).length,active.filter(d=>d.approval==='approved'&&d.inventory_at&&mosaicFleetTime-d.inventory_at>86400).length,active.filter(d=>d.approval==='approved'&&!d.inventory_at).length,active.filter(d=>d.approval==='approved'&&d.inventory_at&&mosaicFleetTime-d.inventory_at<=86400&&d.available_count!=null).length,active.filter(d=>d.approval==='approved'&&d.inventory_at&&mosaicFleetTime-d.inventory_at<=86400&&d.available_count>0).length,scope,mode,priority,signal,scopeCoherent(active,mosaicPayload,mosaicFleetTime)]);
+  const key=JSON.stringify([groups,mosaicPayload?.summary,mosaicPayload?.indexed_at,mosaicError,!!mosaicFleetTime,active.length,active.filter(d=>d.approval==='approved').length,aggregateStates(active.filter(d=>d.approval==='approved').map(d=>({d,state:'unknown'}))),active.filter(d=>d.approval==='approved'&&d.online).length,active.filter(d=>d.approval==='approved'&&d.active_jobs>0).length,active.filter(d=>d.approval==='approved'&&d.inventory_at&&mosaicFleetTime-d.inventory_at>86400).length,active.filter(d=>d.approval==='approved'&&!d.inventory_at).length,active.filter(d=>d.approval==='approved'&&d.inventory_at&&mosaicFleetTime-d.inventory_at<=86400&&d.available_count!=null).length,active.filter(d=>d.approval==='approved'&&d.inventory_at&&mosaicFleetTime-d.inventory_at<=86400&&d.available_count>0).length,scope,mode,priority,signal,scopeCoherent(active,mosaicPayload,mosaicFleetTime)]);
   renderSocPriorities(active,mosaicPayload,mosaicFleetTime);
   renderSocApplications(active,mosaicPayload,mosaicFleetTime);
   if(!force&&key===mosaicRenderKey)return;
