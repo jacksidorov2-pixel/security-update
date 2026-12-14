@@ -155,7 +155,7 @@ pub(super) async fn fleet(State(s):State<App>,h:HeaderMap)->Api{
     let manifests=trusted_currents(&s);
     let m=target_for(&manifests,"linux",Some("x86_64"));
     let c=db(&s)?;super::expire(&c)?;
-    let mut q=c.prepare("SELECT id,label,platform,revoked,COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved'),inventory_at,json_extract(inventory_json,'$.agent_version'),json_extract(inventory_json,'$.os_version'),json_extract(inventory_json,'$.reboot_required'),json_extract(inventory_json,'$.arch') FROM devices ORDER BY revoked,label,id")?;
+    let mut q=c.prepare("SELECT id,label,platform,revoked,COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved'),inventory_at,json_extract(inventory_json,'$.agent_version'),json_extract(inventory_json,'$.os_version'),json_extract(inventory_json,'$.reboot_required'),json_extract(inventory_json,'$.arch') FROM devices WHERE archived_at IS NULL ORDER BY revoked,label,id")?;
     let mut rows=q.query([])?;let mut devices=Vec::new();
     while let Some(r)=rows.next()?{
         let id:String=r.get(0)?;let revoked=r.get::<_,i64>(3)?!=0;
