@@ -1445,3 +1445,9 @@ async function refreshSocHistory(background=false){
   finally{if(req===socHistoryRequest)socHistoryRequest=null}
 }
 $('soc-history-period').addEventListener('change',()=>{socHistoryAt=0;socHistoryKey='';$('soc-history').replaceChildren();$('soc-history-status').textContent='Загрузка периода';void refreshSocHistory()});
+
+// Theme preference contains no operational or account data.
+const THEME_KEY='infraskop.theme.v1',themeMedia=window.matchMedia('(prefers-color-scheme: dark)');
+function readTheme(){try{const v=localStorage.getItem(THEME_KEY);return ['system','light','dark'].includes(v)?v:'system'}catch{return 'system'}}
+function applyTheme(choice){if(!['system','light','dark'].includes(choice))choice='system';document.documentElement.dataset.theme=choice==='system'?(themeMedia.matches?'dark':'light'):choice;$('theme-choice').value=choice}
+applyTheme(readTheme());$('theme-choice').addEventListener('change',()=>{const v=$('theme-choice').value;applyTheme(v);try{localStorage.setItem(THEME_KEY,v)}catch{}});themeMedia.addEventListener('change',()=>{if($('theme-choice').value==='system')applyTheme('system')});
