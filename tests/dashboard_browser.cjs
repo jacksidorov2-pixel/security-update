@@ -59,6 +59,7 @@ function kpi(label,value){return "[...document.querySelectorAll('#mosaic-kpis .s
   await wait(kpi('Уникальные CVE','5'),'current CVEs');
   assert.equal(await evaluate("document.querySelectorAll('.infraskop-logo .brand-node').length"),4);
   assert.equal(await evaluate("document.querySelector('.infraskop-logo').getAttribute('aria-label')"),'Инфраскоп');
+  await choose('soc-history-period','24h');
   await wait("document.getElementById('pulse-total').textContent==='10'&&document.querySelector('#pulse-chart .pulse-stroke')",'real historical pulse');
   await choose('pulse-mode','severity');
   await wait("document.querySelectorAll('#pulse-chart .pulse-line').length===5",'five severity layers');
