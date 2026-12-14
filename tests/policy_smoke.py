@@ -55,7 +55,10 @@ with tempfile.TemporaryDirectory() as work:
               'sources':[{'source':'apt','state':'ok','detail':'verified'},{'source':'apt_updates','state':'ok','detail':'fresh'}],
               'reboot_required':False}
         call(agent+'/inventory',key,snap)
-        call('/api/v1/agent/'+b['device_id']+'/inventory',b['token'],snap)
+        call('/api/v1/agent/'+b['device_id']+'/inventory',b['token'],dict(snap,hostname='Manual Linux'))
+        # Distinct inventory hostnames are necessary for the real UI search test:
+        # the server synchronizes the device label with the reported hostname.
+        assert {d['hostname'] for d in call(ap)['devices']}=={'Policy Linux','Manual Linux'}
         for fixture in (a,b):
             route=ap+'/'+fixture['device_id']
             role=call(route)['device']['classification']
