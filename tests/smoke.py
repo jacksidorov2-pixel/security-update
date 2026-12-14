@@ -503,7 +503,7 @@ with tempfile.TemporaryDirectory() as work:
         call(cr+'/rebind-permits',ADMIN,{**permit_body,'confirmation':'wrong'},status=400)
         first=call(cr+'/rebind-permits',ADMIN,permit_body)['permit']
         second=call(cr+'/rebind-permits',ADMIN,permit_body)['permit']
-        call('/api/v1/rebind',first,rebind_payload,status=403)
+        call('/api/v1/rebind',first,rebind_payload,status=401)
         call('/api/v1/rebind',second,{**rebind_payload,'platform':'macos'},status=409)
         rebound=call('/api/v1/rebind',second,rebind_payload)
         assert rebound['device_id']==cid and rebound['approval']=='approved' and rebound['awaiting_inventory']
