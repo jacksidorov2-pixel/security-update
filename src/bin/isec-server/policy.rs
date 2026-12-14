@@ -231,6 +231,44 @@ pub(super) async fn list(State(s):State<App>,h:HeaderMap)->Api{
     let devices=devices.into_iter().map(|mut d|->Result<Value,ApiError>{let id=d["id"].as_str().unwrap_or("").to_owned();d["classification"]=roles::read(&c,&id)?;Ok(d)}).collect::<Result<Vec<_>,_>>()?;
     Ok(Json(json!({"groups":groups,"devices":devices,"default_rules":defaults(),"protected_patterns":PROTECTED,"interval_seconds":60})))
 }
+// Fleet overview is read-only: reuse the configured group SLA, never create
+// deadlines or approve a patch. Disabled automation still has SLA tracking.
+fn dashboard_sla_impl(c:&Connection,feed:Option<&str>,t:i64)->Result<Value,ApiError>{
+    let sql="WITH member AS (SELECT d.id,d.label,g.name,
+      CASE WHEN m.status='ok' AND m.last_revision=d.inventory_revision AND m.policy_revision=g.revision
+        AND m.feed_key=?1 AND d.inventory_at>=?2 AND m.last_evaluated>=?3
+        AND COALESCE(dr.override_role,json_extract(dr.automatic_json,'$.role'))='workstation' THEN 1 ELSE 0 END AS current,
+      g.rules FROM policy_members m JOIN policy_groups g ON g.id=m.group_id
+      JOIN devices d ON d.id=m.device_id LEFT JOIN device_roles dr ON dr.device_id=d.id
+      WHERE g.archived=0 AND d.revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=d.id),'approved')='approved'),
+      findings AS (SELECT m.id,m.label,m.name,m.current,f.cve,
+        CASE WHEN f.priority IN ('critical','high','medium','low') THEN f.first_seen+3600*json_extract(m.rules,'$.'||f.priority||'.sla_hours') ELSE NULL END AS deadline
+      FROM member m LEFT JOIN policy_findings f ON f.device_id=m.id AND f.resolved_at IS NULL)
+      SELECT id,label,name,current,count(cve),
+        COALESCE(sum(CASE WHEN deadline<=?4 THEN 1 ELSE 0 END),0),
+        COALESCE(sum(CASE WHEN cve IS NOT NULL AND deadline IS NULL THEN 1 ELSE 0 END),0),
+        min(CASE WHEN deadline<=?4 THEN deadline ELSE NULL END)
+      FROM findings GROUP BY id,label,name,current";
+    let mut q=c.prepare(sql)?;
+    let mut members=0usize;let mut evaluated=0usize;let mut open=0i64;let mut overdue=0i64;let mut no_deadline=0i64;let mut historical=0i64;
+    let mut late=Vec::<(i64,String,Value)>::new();
+    let rows=q.query_map(params![feed,t-isec_update_center::patch::MAX_INVENTORY_AGE,t-300,t],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?,r.get::<_,Option<i64>>(7)?)))?;
+    for row in rows{
+        let(id,label,group,current,total,past,unknown,oldest)=row?;
+        members+=1;
+        if !current{historical+=total;continue}
+        evaluated+=1;open+=total;overdue+=past;no_deadline+=unknown;
+        if let Some(deadline)=oldest{late.push((deadline,id.clone(),json!({"device_id":id,"label":label,"group":group,"overdue_pairs":past,"oldest_deadline":deadline})));}
+    }
+    let overdue_devices=late.len();late.sort_by(|a,b|a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let approved:i64=c.query_row("SELECT count(*) FROM devices d WHERE d.revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=d.id),'approved')='approved'",[],|r|r.get(0))?;
+    Ok(json!({"approved_devices":approved,"policy_members":members,"evaluated_members":evaluated,"unassessed_members":members-evaluated,"open_pairs":open,"overdue_pairs":overdue,"no_deadline_pairs":no_deadline,"historical_unassessed_pairs":historical,"overdue_devices":overdue_devices,"top_overdue":late.into_iter().take(8).map(|x|x.2).collect::<Vec<_>>(),"server_time":t}))
+}
+pub(super) async fn dashboard_sla(State(s):State<App>,h:HeaderMap)->Api{
+    admin(&s,&h)?;
+    Ok(Json(tokio::task::spawn_blocking(move||{let feed=registry::policy_feed_key(&s);let c=db(&s)?;dashboard_sla_impl(&c,feed.as_deref(),now())}).await.map_err(|_|bad("Dashboard SLA unavailable"))??))
+}
+
 #[derive(Deserialize)]pub(super) struct SlaFilter{#[serde(default)]offset:usize,#[serde(default)]overdue:bool}
 pub(super) async fn sla(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Query(f):Query<SlaFilter>)->Api{
     admin(&s,&h)?;let c=db(&s)?;let g=read_group(&c,&id)?.ok_or_else(missing)?;

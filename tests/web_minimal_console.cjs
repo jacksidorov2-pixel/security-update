@@ -22,7 +22,7 @@ slice('function sourceCard(','function drawSources(')+`
 const $=id=>{assert.ok(controls[id],id);return controls[id]};
 let mainSection='ws',token='test',epoch=0,detail,selected='d';
 const labels={failed:'Ошибка',succeeded:'Готово',awaiting_user:'Ожидает согласия'};
-function stopMosaic(){} function stopSocEvents(){} function stopView(){} function stopCves(){} function stopUpdates(){} function stopPolicies(){} function stopSources(){}
+function stopMosaic(){} function stopSocEvents(){} function stopSocAnalytics(){} function stopView(){} function stopCves(){} function stopUpdates(){} function stopPolicies(){} function stopSources(){}
 function refresh(){} function error(e){throw e}
 const sourceNames={test:'Источник'},sourcePhases={error:'Ошибка',ready:'Готово'},sourceDescriptions={test:'Описание'};
 function sourceAction(){}
@@ -112,3 +112,19 @@ assert.equal(socRanked(fleet,payload,90000).length,0);
 assert.equal(socRanked(fleet,null,1001).length,0);
 console.log('PASS: current operational risk ordering excludes revoked, stale and mismatched revisions');
 `,socCtx);
+
+const analyticsCtx=vm.createContext({assert,console});
+vm.runInContext(slice('function socApplications(','function renderSocApplications(')+slice('function socSourceState(','function renderSocSources(')+`
+const fleet=[{id:'a',approval:'approved',inventory_revision:2,inventory_at:1000}];
+const payload={devices:[{id:'a',revision:2,inventory_at:1000,counts:{confirmed:1}}],applications:{total_components:1,items:[]}};
+assert.equal(socApplications(fleet,payload,1001).total_components,1);
+assert.equal(socApplications(fleet,payload,90000),null);
+assert.equal(socApplications([{...fleet[0],inventory_revision:3}],payload,1001),null);
+assert.equal(socApplications(fleet,null,1001),null);
+assert.equal(socSourceState({enabled:true,fresh:false,metadata:{checked_at:10}}).kind,'stale');
+assert.equal(socSourceState({enabled:true,fresh:true,activity:{phase:'error'}}).kind,'p1');
+assert.equal(socSourceState({enabled:false,fresh:true}).kind,'unknown');
+assert.equal(socSourceState({id:'nvd:annual',enabled:true,total:10,loaded:10,indexed:9}).kind,'partial');
+assert.equal(socSourceState({id:'nvd:annual',enabled:true,total:10,loaded:10,indexed:10}).kind,'clear');
+console.log('PASS: application snapshot guard and independent feed health states');
+`,analyticsCtx);
