@@ -103,6 +103,8 @@ with tempfile.TemporaryDirectory() as work:
         assert board['summary']['approved_devices']==1 and board['devices'][0]['id']==id,board
         assert board['scope']==scoped['scope'],board
         assert next(d for d in call(ap)['devices'] if d['id']==id)['policy_group_id']==gid
+        if os.environ.get('ISEC_BROWSER_TEST')=='1':
+            subprocess.run(['node','tests/dashboard_browser.cjs'],env=dict(os.environ,ISEC_BROWSER_BASE=base,ISEC_BROWSER_ADMIN=ADMIN,ISEC_BROWSER_GROUP=gid),check=True,timeout=120)
         # Explicit enable, optimistic revision, only selected device gets a job.
         enabled=dict(body,id=gid,revision=group['revision'],enabled=True)
         group=call(pp,body=enabled)
