@@ -38,7 +38,7 @@ FPR="$(gpg --with-colons --list-secret-keys | awk -F: '$1=="fpr"{print $10;exit}
 gpg --armor --export "$FPR" >/tmp/isec-zypper-key.asc
 rpm --import /tmp/isec-zypper-key.asc
 TOP=/tmp/isec-rpmbuild
-mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS,BUILDROOT} /tmp/isec-zypper-repo /tmp/isec-old-repos
+mkdir -p "$TOP"/{BUILD,RPMS/noarch,SOURCES,SPECS,SRPMS,BUILDROOT} /tmp/isec-zypper-repo /tmp/isec-old-repos
 test -d /prebuilt-rpms
 cp /prebuilt-rpms/*.rpm "$TOP/RPMS/noarch/"
 test "$(find "$TOP/RPMS/noarch" -maxdepth 1 -name '*.rpm' | wc -l)" -eq 7
