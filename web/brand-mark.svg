@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="130 130 460 415" color="#242e35"><defs><linearGradient id="infraskop-turquoise" gradientUnits="userSpaceOnUse" x1="152" y1="365" x2="564" y2="190"><stop offset="0" stop-color="#087b83"/><stop offset=".48" stop-color="#00b6b8"/><stop offset="1" stop-color="#00ded7"/></linearGradient></defs><g class="brand-orbit" fill="url(#infraskop-turquoise)">
+  <path d="M332 148 C442 111 559 180 578 298 Q562 288 543 299 C519 213 438 159 338 172 Q341 159 332 148Z"/>
+  <path d="M260 181 Q264 190 270 197 C221 225 189 266 175 318 L162 316 C176 259 210 214 260 181Z"/>
+  <path d="M161 393 Q169 395 177 391 C195 458 251 504 325 508 Q322 520 329 531 C245 531 177 473 161 393Z"/>
+  <circle class="brand-node brand-node-one" cx="298" cy="170" r="25"/>
+  <circle class="brand-node brand-node-two" cx="560" cy="332" r="25"/>
+  <circle class="brand-node brand-node-three" cx="364" cy="512" r="25"/>
+  <circle class="brand-node brand-node-four" cx="164" cy="356" r="25"/>
+</g>
+<path class="brand-monogram" fill="currentColor" d="M259 248H322Q324 248 324 252V365L432 248H490V454H426V339L316 454H259Z"/></svg>
