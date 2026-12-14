@@ -77,7 +77,7 @@ async function loadView(background=false){
   }catch(err){if(err.name==='AbortError'||e!==epoch||generation!==viewGeneration)return;viewLoading=false;viewError=err.message;renderDetail()}
   finally{if(viewRequest===controller)viewRequest=null}
 }
-async function refresh(){if(!token||busy)return;busy=true;const e=epoch;try{const data=await api('/devices');if(e!==epoch)return;devices=data.devices;mosaicFleetTime=data.server_time;renderMetrics(data.pending_jobs,data.vulnerability_summary);renderDevices();$('connection').className='pill ok';$('connection').textContent='● Сервер доступен';clearError();if(mainSection==='overview'){renderMosaic();void refreshMosaic(true);void refreshSocEvents(true);void refreshSocAnalytics(true);}else if(mainSection==='cve')void refreshCves(true);else if(mainSection==='updates')void refreshUpdateCatalog(true);else if(mainSection==='agents')void refreshAgents(true);else if(mainSection==='policies')void refreshPolicies(true);else if(mainSection==='sources')void refreshSources(true);else if(selected)void loadView(true)}catch(err){if(e===epoch){$('connection').className='pill bad';$('connection').textContent='Ошибка связи';if(mainSection==='overview'){stopMosaic();mosaicPayload=null;mosaicFleetTime=null;mosaicError=err.message;renderMosaic();stopSocEvents();resetSocAnalytics();$('soc-event-status').textContent='Нет связи · последние полученные события'}error(err)}}finally{busy=false}}
+async function refresh(){if(!token||busy)return;busy=true;const e=epoch;try{const data=await api('/devices');if(e!==epoch)return;devices=data.devices;mosaicFleetTime=data.server_time;renderMetrics(data.pending_jobs,data.vulnerability_summary);renderDevices();$('connection').className='pill ok';$('connection').textContent='● Сервер доступен';clearError();if(mainSection==='overview'){renderMosaic();void refreshMosaic(true);void refreshSocEvents(true);void refreshSocAnalytics(true);void refreshSocHistory(true);}else if(mainSection==='cve')void refreshCves(true);else if(mainSection==='updates')void refreshUpdateCatalog(true);else if(mainSection==='agents')void refreshAgents(true);else if(mainSection==='policies')void refreshPolicies(true);else if(mainSection==='sources')void refreshSources(true);else if(selected)void loadView(true)}catch(err){if(e===epoch){$('connection').className='pill bad';$('connection').textContent='Ошибка связи';if(mainSection==='overview'){stopMosaic();mosaicPayload=null;mosaicFleetTime=null;mosaicError=err.message;renderMosaic();stopSocEvents();resetSocAnalytics();resetSocHistory();$('soc-event-status').textContent='Нет связи · последние полученные события'}error(err)}}finally{busy=false}}
 async function select(id,reset=true){stopView();selected=id;if(reset)tab='inventory';renderedView=null;detail=null;renderDevices();await loadView()}
 function switchTab(id){tab=id;void loadView()}
 async function createJob(kind){if(!selected)return;try{await api('/devices/'+selected+'/jobs','POST',{kind});await refresh()}catch(e){error(e)}}
@@ -419,7 +419,7 @@ if(tab==='inventory'||tab==='updates'){if(!inv){c.append(el('div','empty','Аг�
 if(tab==='jobs'){drawPatches(c,d,detail.patches||[]);title(c,'Очередь и история сканирований');const list=el('div','detail-list');for(const j of detail.jobs){const item=el('div','list-row');const body=add(el('div'),el('b','',j.kind==='scan'?'Сканирование':'Запрос обновления'),el('small','',time(j.created_at)),el('small','',j.message||'—'),el('small','',j.exit_code==null?'':`Код: ${j.exit_code}`));const side=add(el('div'),pill(labels[j.status]||j.status,j.status==='succeeded'?'ok':j.status==='failed'?'bad':'warning'));if(['queued','leased','awaiting_user'].includes(j.status)||(j.status==='manual_review'&&j.message.startsWith('Lease expired'))){side.append(button('Закрыть',async()=>{if(confirm('Закрыть это задание?'))try{await api(`/devices/${d.id}/jobs/${j.id}/cancel`,'POST');await refresh()}catch(e){error(e)}}))}add(item,body,side);list.append(item)}if(!detail.jobs.length)list.append(el('p','empty','Заданий нет.'));c.append(list)}
 if(tab==='changes'){title(c,'Изменения установленных версий');c.append(el('p','muted','Сравнение подтверждённых снимков; актуальная оценка CVE — на отдельной вкладке.'));for(const h of detail.changes){const block=el('div','detail-list');block.append(row(time(h.ts),'Количество изменений',h.details.total));for(const item of h.details.items){block.append(row(item.name,item.source,`${(item.before||[]).join(', ')||'—'} → ${(item.after||[]).join(', ')||'—'}`))}if(h.details.total>h.details.items.length)block.append(el('p','muted','Список сокращён.'));c.append(block)}if(!detail.changes.length)c.append(el('p','empty','Нет подтверждённых изменений.'))}}
 $('login-form').addEventListener('submit',async e=>{e.preventDefault();token=$('token').value;try{const data=await api('/devices');epoch++;devices=data.devices;mosaicFleetTime=data.server_time;$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;$('token').value='';$('login-error').textContent='';renderMetrics(data.pending_jobs,data.vulnerability_summary);setSection('overview');$('connection').className='pill ok';$('connection').textContent='● Сервер доступен'}catch(err){token='';$('login-error').textContent=err.message}});
-$('logout').addEventListener('click',()=>{disclosureState.clear();epoch++;stopView();stopCves();resetSources();resetUpdates();resetAgents();resetPolicies();cveSelected=null;cveOffset=0;$('cve-rows').replaceChildren();$('cve-detail').replaceChildren(el('div','empty','Выберите CVE'));resetMosaic();resetSocEvents();resetSocAnalytics();setSection('overview',false);viewCache.clear();renderedView=null;token='';checkedUpdates.clear();devices=[];selected=null;detail=null;$('dashboard').hidden=true;$('login').hidden=false;$('logout').hidden=true;$('connection').className='pill';$('connection').textContent='Не подключено';$('config-output').value='';$('device-rows').replaceChildren();$('detail').replaceChildren(el('div','empty','Выберите устройство'));for(const d of document.querySelectorAll('dialog[open]'))d.close()});$('refresh').addEventListener('click',refresh);for(const id of ['filter','platform-filter','status-filter','environment-filter'])$(id).addEventListener('input',renderDevices);
+$('logout').addEventListener('click',()=>{disclosureState.clear();epoch++;stopView();stopCves();resetSources();resetUpdates();resetAgents();resetPolicies();cveSelected=null;cveOffset=0;$('cve-rows').replaceChildren();$('cve-detail').replaceChildren(el('div','empty','Выберите CVE'));resetMosaic();resetSocEvents();resetSocAnalytics();resetSocHistory();setSection('overview',false);viewCache.clear();renderedView=null;token='';checkedUpdates.clear();devices=[];selected=null;detail=null;$('dashboard').hidden=true;$('login').hidden=false;$('logout').hidden=true;$('connection').className='pill';$('connection').textContent='Не подключено';$('config-output').value='';$('device-rows').replaceChildren();$('detail').replaceChildren(el('div','empty','Выберите устройство'));for(const d of document.querySelectorAll('dialog[open]'))d.close()});$('refresh').addEventListener('click',refresh);for(const id of ['filter','platform-filter','status-filter','environment-filter'])$(id).addEventListener('input',renderDevices);
 function defaultAgentOrigin(){const u=new URL(location.href);u.protocol='https:';u.port='8443';return u.origin}
 function agentOrigin(raw){const u=new URL(raw);if(u.protocol!=='https:'||u.username||u.password||u.pathname!=='/'||u.search||u.hash||!/^https:\/\/[a-zA-Z0-9.:[\]-]+$/.test(u.origin))throw Error('Введите HTTPS-адрес API без пути');return u.origin}
 function buildInstallCommand(raw,key,mode){
@@ -479,8 +479,8 @@ function setSection(section,load=true){
     $(tabId).classList.toggle('active',section===key);$(tabId).setAttribute('aria-pressed',String(section===key));$(viewId).hidden=key==='ws'?!fleet:section!==key;
   }
   for(const [key,id] of [['servers','servers-tab'],['unknown','unknown-tab']]){$(id).classList.toggle('active',section===key);$(id).setAttribute('aria-pressed',String(section===key))}
-  if(!fleet)stopView();if(section!=='overview'){stopMosaic();stopSocEvents();stopSocAnalytics();}if(section!=='cve')stopCves();if(section!=='updates')stopUpdates();if(section!=='agents')stopAgents();if(section!=='policies')stopPolicies();if(section!=='sources')stopSources();
-  if(load){if(fleet)renderDevices();if(section==='overview'){void refreshMosaic();void refreshSocEvents(true);void refreshSocAnalytics();}else if(section==='cve')void refreshCves();else if(section==='updates')void refreshUpdateCatalog();else if(section==='agents')void refreshAgents();else if(section==='policies')void refreshPolicies();else if(section==='sources')void refreshSources();else if(fleet&&selected)void loadView()}
+  if(!fleet)stopView();if(section!=='overview'){stopMosaic();stopSocEvents();stopSocAnalytics();stopSocHistory();}if(section!=='cve')stopCves();if(section!=='updates')stopUpdates();if(section!=='agents')stopAgents();if(section!=='policies')stopPolicies();if(section!=='sources')stopSources();
+  if(load){if(fleet)renderDevices();if(section==='overview'){void refreshMosaic();void refreshSocEvents(true);void refreshSocAnalytics();void refreshSocHistory();}else if(section==='cve')void refreshCves();else if(section==='updates')void refreshUpdateCatalog();else if(section==='agents')void refreshAgents();else if(section==='policies')void refreshPolicies();else if(section==='sources')void refreshSources();else if(fleet&&selected)void loadView()}
 }
 
 function priorityPill(priority){return pill(priority||'unknown',priority==='critical'||priority==='high'?'bad':'warning')}
@@ -1236,3 +1236,101 @@ async function refreshSocAnalytics(background=false){
 }
 $('soc-policy-link').addEventListener('click',()=>setSection('policies'));
 $('soc-source-link').addEventListener('click',()=>setSection('sources'));
+
+let socHistoryRequest=null,socHistoryAt=0,socHistoryKey='';
+function stopSocHistory(){socHistoryRequest?.abort();socHistoryRequest=null}
+function resetSocHistory(){stopSocHistory();socHistoryAt=0;socHistoryKey='';$('soc-history').replaceChildren();$('soc-history-status').textContent='История недоступна'}
+function historyNumber(v){return typeof v==='number'&&Number.isFinite(v)&&v>=0?v:null}
+function historySla(r){
+  const s=r.sla;
+  if(!s||!(s.evaluated_members>0))return null;
+  const total=historyNumber(s.open_pairs),unknown=historyNumber(s.no_deadline_pairs),overdue=historyNumber(s.overdue_pairs);
+  if(total===null||unknown===null||overdue===null||total<=unknown||overdue>total-unknown)return null;
+  return Math.round((total-unknown-overdue)/(total-unknown)*1000)/10;
+}
+function historyReports(r){
+  const good=historyNumber(r.events?.successful_reports),bad=historyNumber(r.events?.failed_reports);
+  return good!==null&&bad!==null&&good+bad>0?Math.round(good/(good+bad)*1000)/10:null;
+}
+function historySeries(rows){
+  const field=(group,name)=>r=>historyNumber(r[group]?.[name]);
+  return [
+    {title:'Подтверждённая экспозиция',note:'Пары устройство–CVE и уникальные CVE; изменение охвата влияет на динамику.',series:[['Пары устройство–CVE',field('risk','confirmed_pairs')],['Уникальные CVE',field('risk','unique_confirmed_cves')]]},
+    {title:'Охват оценки',note:'Оценённые устройства, неполное покрытие и отсутствие текущих данных.',series:[['Оценено',field('risk','evaluated_devices')],['Неполное покрытие',field('risk','partial_devices')],['Без оценки',field('risk','unassessed_devices')]]},
+    {title:'Обнаружение и прекращение совпадений',note:'Новые пары по первому наблюдению; прекращение совпадений только в текущих политиках Ubuntu APT.',series:[['Впервые обнаружено',field('events','first_observed_pairs')],['Не совпадают в политике',field('events','policy_no_longer_matched_pairs')]],events:true},
+    {title:'Результаты обновлений',note:'События отчётов, не количество уникальных заданий.',series:[['Успешно',field('events','successful_reports')],['Ошибка',field('events','failed_reports')],['Проверка',field('events','review_reports')],['Перезагрузка',field('events','reboot_reports')],['Прочие',field('events','other_reports')]],events:true},
+    {title:'Успешность завершённых отчётов, %',note:'Успешные / (успешные + ошибки); проверки, ожидания перезагрузки и прочие отдельно.',series:[['Успешность',historyReports]],percent:true},
+    {title:'Соблюдение SLA, %',note:'Только текущие пары с заданным сроком. Без оценённых пар с дедлайном — нет значения.',series:[['В пределах срока',historySla]],percent:true}
+  ].map(c=>({...c,series:c.series.map(([label,fn])=>({label,values:rows.map(fn)}))}));
+}
+function historyLabel(ts,step){
+  const d=new Date(ts*1000),iso=d.toISOString();
+  return step===3600?iso.slice(5,10)+' '+iso.slice(11,16):iso.slice(5,10);
+}
+function historySvg(tag,attrs={},text){
+  const node=document.createElementNS('http://www.w3.org/2000/svg',tag);
+  for(const [k,v] of Object.entries(attrs))node.setAttribute(k,String(v));
+  if(text!==undefined)node.textContent=String(text);return node;
+}
+function historySegments(values){
+  const out=[];let current=[];
+  values.forEach((v,i)=>{if(v===null){if(current.length)out.push(current);current=[]}else current.push([i,v])});
+  if(current.length)out.push(current);return out;
+}
+function renderHistoryChart(spec,rows,step){
+  const box=el('section','soc-history-chart');box.append(el('h4','',spec.title),el('p','muted',spec.note));
+  const all=spec.series.flatMap(s=>s.values.filter(v=>v!==null));
+  if(!all.length){box.append(el('p','muted','Нет наблюдений в выбранном периоде.'));return box}
+  const max=spec.percent?100:Math.max(1,...all),W=440,H=162,left=43,right=12,top=10,bottom=32;
+  const x=i=>left+(W-left-right)*(rows.length===1?.5:i/Math.max(1,rows.length-1));
+  const y=v=>top+(H-top-bottom)*(1-v/max);
+  const svg=historySvg('svg',{viewBox:'0 0 '+W+' '+H,class:'soc-history-svg',role:'img','aria-label':spec.title+'; точные значения в таблице'});
+  for(let i=0;i<=4;i++){
+    const v=max*i/4,yy=y(v);
+    svg.append(historySvg('line',{x1:left,x2:W-right,y1:yy,y2:yy,class:'soc-history-axis'}),historySvg('text',{x:left-5,y:yy+3,'text-anchor':'end',class:'soc-history-text'},String(Math.round(v*10)/10)));
+  }
+  for(const i of [...new Set([0,Math.floor((rows.length-1)/2),rows.length-1])])svg.append(historySvg('text',{x:x(i),y:H-11,'text-anchor':i===0?'start':i===rows.length-1?'end':'middle',class:'soc-history-text'},historyLabel(rows[i].from,step)));
+  const legend=el('div','soc-history-legend');
+  spec.series.forEach((s,j)=>{
+    const klass='soc-history-s'+j;legend.append(el('span',klass,s.label));
+    if(spec.events){
+      const width=Math.max(1,Math.min(7,(W-left-right)/Math.max(1,rows.length)/spec.series.length*.8));
+      for(let i=0;i<s.values.length;i++){
+        const v=s.values[i];if(v===null)continue;
+        const xx=x(i)+(j-(spec.series.length-1)/2)*width;
+        const rect=historySvg('rect',{x:xx-width/2,y:y(v),width:width*.9,height:Math.max(1,y(0)-y(v)),class:'soc-history-mark '+klass});
+        rect.append(historySvg('title',{},historyLabel(rows[i].from,step)+' · '+s.label+': '+v));svg.append(rect);
+      }
+    }else{
+      for(const segment of historySegments(s.values)){
+        if(segment.length>1)svg.append(historySvg('polyline',{points:segment.map(([i,v])=>x(i)+','+y(v)).join(' '),class:'soc-history-line '+klass,stroke:'currentColor'}));
+        for(const [i,v] of segment){const dot=historySvg('circle',{cx:x(i),cy:y(v),r:2,class:'soc-history-mark '+klass});dot.append(historySvg('title',{},historyLabel(rows[i].from,step)+' · '+s.label+': '+v));svg.append(dot)}
+      }
+    }
+  });
+  box.append(svg,legend);return box;
+}
+function renderSocHistory(data){
+  const rows=data.items||[],key=JSON.stringify([data.period,rows]);
+  $('soc-history-status').textContent='Последняя выборка: '+time(data.server_time)+' · наблюдений в периоде: '+rows.filter(r=>r.observed_at!==null).length+' / '+rows.length+' · UTC';
+  if(key===socHistoryKey)return;socHistoryKey=key;
+  const root=$('soc-history'),grid=el('div','soc-history-grid'),series=historySeries(rows);
+  for(const c of series)grid.append(renderHistoryChart(c,rows,data.bucket_seconds));
+  const details=el('details','disclosure'),table=el('table'),head=el('thead'),body=el('tbody'),tr=el('tr');
+  const columns=[['Пары CVE',r=>historyNumber(r.risk?.confirmed_pairs)],['Уникальные CVE',r=>historyNumber(r.risk?.unique_confirmed_cves)],['Оценено / всего',r=>r.risk?r.risk.evaluated_devices+' / '+r.risk.approved_devices:null],['Неполное покрытие',r=>historyNumber(r.risk?.partial_devices)],['Впервые',r=>historyNumber(r.events?.first_observed_pairs)],['Не совпадают',r=>historyNumber(r.events?.policy_no_longer_matched_pairs)],['Успешно',r=>historyNumber(r.events?.successful_reports)],['Ошибка',r=>historyNumber(r.events?.failed_reports)],['Проверка',r=>historyNumber(r.events?.review_reports)],['Перезагрузка',r=>historyNumber(r.events?.reboot_reports)],['Прочие',r=>historyNumber(r.events?.other_reports)],['Успешность, %',historyReports],['SLA, %',historySla],['Оценено SLA / в политиках',r=>r.sla?r.sla.evaluated_members+' / '+r.sla.policy_members:null]];
+  for(const label of ['Период UTC','Снимок UTC',...columns.map(x=>x[0])])tr.append(el('th','',label));
+  head.append(tr);table.append(head,body);
+  for(const r of rows){const row=el('tr');row.append(el('td','',historyLabel(r.from,data.bucket_seconds)),el('td','',r.observed_at?new Date(r.observed_at*1000).toISOString().slice(0,16).replace('T',' '):'—'));for(const [,fn] of columns)row.append(el('td','num',fn(r)??'—'));body.append(row)}
+  details.append(el('summary','','Точные значения и охват'),add(el('div','soc-history-table'),table));root.replaceChildren(grid,details);
+}
+async function refreshSocHistory(background=false){
+  if(!token||mainSection!=='overview'||(background&&(socHistoryRequest||Date.now()-socHistoryAt<60000)))return;
+  stopSocHistory();const req=new AbortController(),e=epoch,period=$('soc-history-period').value;socHistoryRequest=req;
+  try{
+    const data=await api('/dashboard/history?period='+encodeURIComponent(period),'GET',undefined,req.signal);
+    if(req!==socHistoryRequest||e!==epoch||mainSection!=='overview')return;
+    renderSocHistory(data);socHistoryAt=Date.now();
+  }catch(err){if(req===socHistoryRequest&&e===epoch&&err.name!=='AbortError'){$('soc-history').replaceChildren();socHistoryKey='';$('soc-history-status').textContent='История недоступна: '+err.message}}
+  finally{if(req===socHistoryRequest)socHistoryRequest=null}
+}
+$('soc-history-period').addEventListener('change',()=>{socHistoryAt=0;socHistoryKey='';$('soc-history').replaceChildren();$('soc-history-status').textContent='Загрузка периода';void refreshSocHistory()});
