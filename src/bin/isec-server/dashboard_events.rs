@@ -2,8 +2,8 @@
 //! Reads never produce events. Initial observation is a baseline, not history.
 use super::*;
 use axum::extract::Query;
-const ACTIONS:&str="'device.enroll','device.auto_enroll','device.approve','device.revoke','device.hostname.changed','device.role.change','device.role.detected','dashboard.offline','dashboard.online','dashboard.reboot_required','dashboard.reboot_cleared','dashboard.cve.observed','job.create','job.result','job.cancel','patch.approve','patch.extend','patch.defer','patch.claim','patch.result','patch.cancel','patch.apple.verified','patch.store.verified','release.approve','release.report','release.verified','release.version_mismatch','release.cancel','managed.remove.queue','managed.remove.claim','managed.remove.cancel','managed.remove.review','managed.remove.core_report','managed.remove.cleanup_report'";
-const CATEGORY:&str="CASE WHEN a.action='dashboard.cve.observed' THEN 'risk' WHEN a.action IN ('dashboard.offline','dashboard.online') THEN 'connection' WHEN a.action LIKE 'device.%' THEN 'device' WHEN a.action LIKE 'managed.remove.%' OR a.action LIKE 'release.%' THEN 'agent' ELSE 'updates' END";
+const ACTIONS:&str="'device.enroll','device.auto_enroll','device.approve','device.revoke','device.hostname.changed','device.role.change','device.role.detected','dashboard.offline','dashboard.online','dashboard.reboot_required','dashboard.reboot_cleared','dashboard.cve.observed','dashboard.policy.no_longer_matched','job.create','job.result','job.cancel','patch.approve','patch.extend','patch.defer','patch.claim','patch.result','patch.cancel','patch.apple.verified','patch.store.verified','release.approve','release.report','release.verified','release.version_mismatch','release.cancel','managed.remove.queue','managed.remove.claim','managed.remove.cancel','managed.remove.review','managed.remove.core_report','managed.remove.cleanup_report'";
+const CATEGORY:&str="CASE WHEN a.action IN ('dashboard.cve.observed','dashboard.policy.no_longer_matched') THEN 'risk' WHEN a.action IN ('dashboard.offline','dashboard.online') THEN 'connection' WHEN a.action LIKE 'device.%' THEN 'device' WHEN a.action LIKE 'managed.remove.%' OR a.action LIKE 'release.%' THEN 'agent' ELSE 'updates' END";
 pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
     c.execute_batch("CREATE TABLE IF NOT EXISTS dashboard_observed(device_id TEXT PRIMARY KEY REFERENCES devices(id),online INTEGER NOT NULL,reboot INTEGER);
         CREATE TABLE IF NOT EXISTS dashboard_cve_baseline(device_id TEXT PRIMARY KEY REFERENCES devices(id));
@@ -53,7 +53,7 @@ fn record_cves(c:&mut Connection,id:&str,revision:i64,ids:&BTreeSet<String>)->Re
 #[derive(Deserialize)]pub(super) struct Filter{#[serde(default)]category:String,before:Option<i64>,#[serde(default="default_limit")]limit:usize}
 fn default_limit()->usize{50}
 fn safe_detail(action:&str,raw:&str)->Value{
-    if action=="dashboard.cve.observed"{
+    if matches!(action,"dashboard.cve.observed"|"dashboard.policy.no_longer_matched"){
         let v:Value=serde_json::from_str(raw).unwrap_or(Value::Null);
         let examples:Vec<_>=v["examples"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|id|id.starts_with("CVE-")&&id.len()<=32&&id.bytes().all(|b|b.is_ascii_uppercase()||b.is_ascii_digit()||b==b'-')).take(5).collect();
         return json!({"count":v["count"].as_u64(),"examples":examples});

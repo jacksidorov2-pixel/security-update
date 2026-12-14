@@ -1,0 +1,89 @@
+'use strict';
+// Browser regression against the disposable real server from policy_smoke.py.
+// Chrome DevTools pipe needs no npm dependency, web driver or open debug port.
+const assert=require('node:assert/strict');
+const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+const {spawn,execFileSync}=require('node:child_process');
+const base=process.env.ISEC_BROWSER_BASE,admin=process.env.ISEC_BROWSER_ADMIN,group=process.env.ISEC_BROWSER_GROUP;
+assert(base&&admin&&group);
+assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(base),'test only against local disposable server');
+let chrome=process.env.CHROME_BIN;
+if(!chrome){for(const cmd of ['google-chrome','chromium','chromium-browser']){try{chrome=execFileSync('which',[cmd],{encoding:'utf8'}).trim();break}catch{}}}
+assert(chrome,'Chromium is required in CI');
+const profile=fs.mkdtempSync(path.join(os.tmpdir(),'isec-dashboard-browser-'));
+const child=spawn(chrome,['--headless=new','--no-sandbox','--disable-dev-shm-usage','--disable-background-networking','--disable-default-apps','--no-first-run','--no-default-browser-check','--remote-debugging-pipe','--user-data-dir='+profile,'about:blank'],{stdio:['ignore','ignore','pipe','pipe','pipe']});
+let stderr='',buf='',id=0,sessionId;const pending=new Map(),exceptions=[];
+child.stderr.on('data',d=>{stderr=(stderr+d.toString()).slice(-4000)});
+function rejectAll(e){for(const p of pending.values()){clearTimeout(p.timer);p.reject(e)}pending.clear()}
+child.on('error',rejectAll);child.on('exit',code=>rejectAll(Error('Chrome exited '+code+' '+stderr)));
+child.stdio[4].setEncoding('utf8');
+child.stdio[4].on('data',chunk=>{
+  buf+=chunk;
+  let end;while((end=buf.indexOf('\0'))!==-1){
+    const raw=buf.slice(0,end);buf=buf.slice(end+1);if(!raw)continue;
+    const m=JSON.parse(raw);
+    if(m.id){const p=pending.get(m.id);if(!p)continue;pending.delete(m.id);clearTimeout(p.timer);m.error?p.reject(Error(JSON.stringify(m.error))):p.resolve(m.result)}
+    else if(m.method==='Runtime.exceptionThrown'&&m.sessionId===sessionId){exceptions.push(m.params.exceptionDetails.exception?.description||m.params.exceptionDetails.text)}
+  }
+});
+function send(method,params={},session){
+  const n=++id;
+  return new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>{pending.delete(n);reject(Error('CDP timeout: '+method+' '+stderr))},15000);
+    pending.set(n,{resolve,reject,timer});
+    child.stdio[3].write(JSON.stringify({id:n,method,params,...(session?{sessionId:session}:{})})+'\0');
+  });
+}
+async function evaluate(expression){
+  const out=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true},sessionId);
+  if(out.exceptionDetails)throw Error(out.exceptionDetails.exception?.description||out.exceptionDetails.text);
+  return out.result.value;
+}
+const pause=ms=>new Promise(r=>setTimeout(r,ms));
+async function wait(expr,label){
+  for(let i=0;i<120;i++){if(await evaluate(expr))return;await pause(150)}
+  const debug=await evaluate("({risk:document.getElementById('mosaic-status')?.textContent,sla:document.getElementById('soc-sla-status')?.textContent,history:document.getElementById('soc-history-status')?.textContent,error:document.getElementById('global-error')?.textContent,login:document.getElementById('login-error')?.textContent})");
+  throw Error(label+' '+JSON.stringify(debug)+' '+exceptions.join('\n'));
+}
+async function choose(id,value){await evaluate("(()=>{const e=document.getElementById("+JSON.stringify(id)+");e.value="+JSON.stringify(value)+";if(e.value!=="+JSON.stringify(value)+")throw Error('missing option');e.dispatchEvent(new Event('change',{bubbles:true}));return true})()")}
+function kpi(label,value){return "[...document.querySelectorAll('#mosaic-kpis .soc-kpi')].some(e=>e.querySelector('span')?.textContent==="+JSON.stringify(label)+"&&e.querySelector('strong')?.textContent==="+JSON.stringify(value)+")"}
+(async()=>{
+  const {targetId}=await send('Target.createTarget',{url:'about:blank'});
+  ({sessionId}=await send('Target.attachToTarget',{targetId,flatten:true}));
+  await send('Page.enable',{},sessionId);await send('Runtime.enable',{},sessionId);
+  await send('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false},sessionId);
+  await send('Page.navigate',{url:base+'/'},sessionId);
+  await wait("document.readyState==='complete'&&!!document.getElementById('login-form')",'login page');
+  await evaluate("document.getElementById('token').value="+JSON.stringify(admin)+";document.getElementById('login-form').requestSubmit()");
+  await wait("!document.getElementById('dashboard').hidden&&"+kpi('Управляемые устройства','2'),'fleet overview');
+  await wait(kpi('Уникальные CVE','5'),'current CVEs');
+  await wait("document.getElementById('soc-sla-status').textContent.includes('В политиках: 1 / 2')",'fleet SLA');
+  await wait("[...document.getElementById('soc-scope-group').options].some(o=>o.value==="+JSON.stringify(group)+")",'group option');
+  await choose('soc-scope-group',group);
+  await wait(kpi('Управляемые устройства','1')+"&&"+kpi('Уникальные CVE','5')+"&&document.getElementById('soc-sla-status').textContent.includes('В политиках: 1 / 1')",'scoped risk and SLA');
+  assert.equal(await evaluate("document.querySelectorAll('#mosaic-groups [data-mosaic-id]').length"),1);
+  assert(await evaluate("document.getElementById('soc-distributions').textContent.includes('Оценено 1 из 1')"));
+  await choose('soc-scope-group','none');
+  await wait(kpi('Управляемые устройства','1')+"&&document.getElementById('soc-sla-status').textContent.includes('В политиках: 0 / 1')",'ungrouped scope');
+  await choose('soc-scope-role','server');
+  await wait(kpi('Управляемые устройства','0')+"&&"+kpi('Уникальные CVE','—')+"&&document.getElementById('soc-sla-status').textContent.includes('В политиках: 0 / 0')",'empty scope is not a clean fleet');
+  assert.equal(await evaluate("document.querySelectorAll('#mosaic-groups [data-mosaic-id]').length"),0);
+  await evaluate("document.getElementById('soc-scope-reset').click()");
+  await wait(kpi('Управляемые устройства','2')+"&&"+kpi('Уникальные CVE','5'),'reset scope');
+  await choose('soc-history-period','24h');
+  await wait("document.querySelectorAll('#soc-history tbody tr').length===24",'hourly history');
+  await choose('soc-history-period','90d');
+  await wait("document.querySelectorAll('#soc-history tbody tr').length===90",'daily history');
+  await send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:false},sessionId);
+  await pause(250);
+  const widths=await evaluate("(()=>{const e=document.getElementById('overview-view');return {client:e.clientWidth,scroll:e.scrollWidth,viewport:document.documentElement.clientWidth}})()");
+  assert(widths.client>0&&widths.client<=widths.viewport+2&&widths.scroll<=widths.client+4,JSON.stringify(widths));
+  await evaluate("document.getElementById('logout').click()");
+  await wait("document.getElementById('dashboard').hidden&&document.getElementById('mosaic-kpis').childElementCount===0&&document.getElementById('soc-history').childElementCount===0",'logout clears dashboard');
+  assert.equal(await evaluate("document.getElementById('soc-scope-group').options.length"),2);
+  assert.deepEqual(exceptions,[]);
+  console.log('PASS: real Chromium login, role/group scope, CVE/SLA coherence, null empty states, history periods, mobile overview and logout');
+})().catch(err=>{console.error(err.message);process.exitCode=1}).finally(async()=>{
+  try{child.kill('SIGTERM');await Promise.race([new Promise(r=>child.once('exit',r)),pause(1500)]);if(child.exitCode===null)child.kill('SIGKILL')}catch{}
+  fs.rmSync(profile,{recursive:true,force:true,maxRetries:3,retryDelay:100});
+});

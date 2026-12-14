@@ -92,6 +92,19 @@ with tempfile.TemporaryDirectory() as work:
         assert sla['approved_devices']==2 and sla['policy_members']==1 and sla['evaluated_members']==1,sla
         assert sla['open_pairs']==5 and sla['overdue_pairs']==1 and sla['no_deadline_pairs']==1,sla
         assert sla['overdue_devices']==1 and sla['top_overdue'][0]['device_id']==id,sla
+        # The same exact scope drives both the current risk overview and SLA.
+        scope='?group='+gid+'&role=workstation&platform=linux&environment=test'
+        scoped=call(dashboard+scope)
+        assert scoped['approved_devices']==1 and scoped['policy_members']==1 and scoped['overdue_pairs']==1,scoped
+        assert call(dashboard+'?group=none')['policy_members']==0
+        assert call(dashboard+'?role=server')['approved_devices']==0
+        call(dashboard+'?group=invalid',status=400)
+        board=call('/api/v1/admin/dashboard'+scope)
+        assert board['summary']['approved_devices']==1 and board['devices'][0]['id']==id,board
+        assert board['scope']==scoped['scope'],board
+        assert next(d for d in call(ap)['devices'] if d['id']==id)['policy_group_id']==gid
+        if os.environ.get('ISEC_BROWSER_TEST')=='1':
+            subprocess.run(['node','tests/dashboard_browser.cjs'],env=dict(os.environ,ISEC_BROWSER_BASE=base,ISEC_BROWSER_ADMIN=ADMIN,ISEC_BROWSER_GROUP=gid),check=True,timeout=120)
         # Explicit enable, optimistic revision, only selected device gets a job.
         enabled=dict(body,id=gid,revision=group['revision'],enabled=True)
         group=call(pp,body=enabled)
@@ -152,8 +165,8 @@ with tempfile.TemporaryDirectory() as work:
         call(history,None,status=401);call(history,key,status=401);call(history+'?period=1y',status=400)
         for period,buckets in [('24h',24),('7d',7),('30d',30),('90d',90)]:
             chart=call(history+'?period='+period);assert chart['timezone']=='UTC' and len(chart['items'])==buckets,chart
-        assert sum((r['events'] or {}).get('policy_no_longer_matched_pairs',0) for r in chart['items'])==1,chart
-        assert sum((r['events'] or {}).get('review_reports',0) for r in chart['items'])>=1,chart
+        assert sum(((r['events'] or {}).get('policy_no_longer_matched_pairs') or 0) for r in chart['items'])==1,chart
+        assert sum(((r['events'] or {}).get('review_reports') or 0) for r in chart['items'])>=1,chart
 
         # Manual update remains possible for protected packages.
         manual=call(devpatch,body={'updates':[{'name':'openvpn:amd64','installed':'1.0','target':'2.0'}]})

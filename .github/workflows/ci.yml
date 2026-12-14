@@ -57,7 +57,9 @@ jobs:
       - name: Verify actual unprivileged Linux headless systemd service
         run: python3 tests/headless_service_smoke.py
         timeout-minutes: 6
-      - run: python3 tests/policy_smoke.py
+      - name: Verify policy, SLA and real Chromium Dashboard
+        run: ISEC_BROWSER_TEST=1 python3 tests/policy_smoke.py
+        timeout-minutes: 5
       - run: python3 tests/risk_smoke.py
       - name: Verify live public exploit metadata catalog
         run: python3 tests/exploitdb_live.py

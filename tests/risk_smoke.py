@@ -105,6 +105,9 @@ with tempfile.TemporaryDirectory() as work:
         call(rp,None,status=401);call(rp,body={},status=409)
         reg=call(ap,body={'label':'Risk Linux','platform':'linux'});id=reg['device_id'];key=reg['token'];agent='/api/v1/agent/'+id
         call(rp,key,status=401)
+        empty=call('/api/v1/admin/dashboard')
+        assert empty['summary']['approved_devices']==1 and empty['summary']['evaluated_devices']==0,empty
+        assert empty['summary']['confirmed_pairs'] is None and empty['applications'] is None,empty
         snap={'protocol':1,'agent_version':'0.5.0','platform':'linux','hostname':'Risk Linux','os_version':'Ubuntu 24.04','arch':'x86_64','distro_id':'ubuntu','distro_version':'24.04','native_apt':True,
               'packages':[{'source':'apt','name':n+':amd64','version':'1.0','source_package':n,'source_version':'1.0'} for n in names],
               'available':[{'source':'apt','name':n+':amd64','target':'2.0'} for n in names],
@@ -130,7 +133,13 @@ with tempfile.TemporaryDirectory() as work:
         assert older['events'][0]['id']<page['events'][0]['id'],older
         assert not call(events+'?category=risk')['events'] # first assessment is baseline
         board=call(dashboard)
-        assert board['summary']=={'approved_devices':1,'affected_devices':1,'confirmed_pairs':5,'unique_confirmed_cves':5,'incomplete_devices':0},board
+        assert board['summary']=={'approved_devices':1,'evaluated_devices':1,'partial_devices':0,'affected_devices':1,'confirmed_pairs':5,'unique_confirmed_cves':5,'review_pairs':0,'severity_pairs':{'critical':0,'high':1,'medium':1,'low':2,'unknown':1},'incomplete_devices':0},board
+        assert call(dashboard+'?role=workstation&platform=linux&environment=test&group=none')['summary']==board['summary']
+        for query in ['role=server','platform=macos','environment=prod']:
+            excluded=call(dashboard+'?'+query)
+            assert excluded['summary']['approved_devices']==0 and excluded['summary']['confirmed_pairs'] is None and not excluded['devices'],excluded
+        for query in ['role=bogus','platform=windows','group=bogus','unexpected=1']:
+            call(dashboard+'?'+query,status=400)
         apps=board['applications'];assert apps['total_components']==5,apps
         assert all(x['confirmed_pairs']==1 and x['confirmed_devices']==1 and x['review_pairs']==0 for x in apps['items']),apps
         tile=board['devices'][0]
