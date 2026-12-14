@@ -309,7 +309,7 @@ fn application_summary(apps:BTreeMap<(String,String),ApplicationRisk>)->Value{
 // Lightweight history sampler: no risk enrichment, app ranking or UI request.
 pub(super) fn dashboard_history_summary(s:&App)->Result<Value,ApiError>{
     let(snap,feed,devices)=current(s)?;
-    let t=now();let approved=devices.len();let mut evaluated=0usize;let mut partial=0usize;let mut affected=0usize;let mut pairs=0usize;let mut unique=BTreeSet::new();
+    let t=now();let approved=devices.len();let mut evaluated=0usize;let mut partial=0usize;let mut affected=0usize;let mut pairs=0usize;let mut unique=BTreeSet::new();let mut severity=[0usize;5];
     for m in &devices{
         if !m.inventory_at.is_some_and(|ts|t.saturating_sub(ts)<=MOSAIC_MAX_AGE){continue}
         let Some(e)=matching(&snap,m,&feed)else{continue};
@@ -317,10 +317,14 @@ pub(super) fn dashboard_history_summary(s:&App)->Result<Value,ApiError>{
         evaluated+=1;
         if e.status=="partial"||e.assessment["supplemental"].is_object(){partial+=1}
         let mut count=0usize;
-        for(id,items)in &e.findings{if items.iter().any(mosaic_confirmed){count+=1;unique.insert(id);}}
+        for(id,items)in &e.findings{
+            if let Some(level)=items.iter().filter(|v|mosaic_confirmed(v)).map(|v|v["priority"].as_str().unwrap_or("unknown")).max_by_key(|p|rank(p)){
+                count+=1;unique.insert(id);severity[rank(level)]+=1;
+            }
+        }
         if count>0{affected+=1;pairs+=count;}
     }
-    Ok(json!({"approved_devices":approved,"evaluated_devices":evaluated,"partial_devices":partial,"unassessed_devices":approved-evaluated,"affected_devices":if evaluated>0{Some(affected)}else{None},"confirmed_pairs":if evaluated>0{Some(pairs)}else{None},"unique_confirmed_cves":if evaluated>0{Some(unique.len())}else{None},"observed_at":t}))
+    Ok(json!({"approved_devices":approved,"evaluated_devices":evaluated,"partial_devices":partial,"unassessed_devices":approved-evaluated,"affected_devices":if evaluated>0{Some(affected)}else{None},"confirmed_pairs":if evaluated>0{Some(pairs)}else{None},"unique_confirmed_cves":if evaluated>0{Some(unique.len())}else{None},"severity_pairs":if evaluated>0{json!({"critical":severity[4],"high":severity[3],"medium":severity[2],"low":severity[1],"unknown":severity[0]})}else{Value::Null},"observed_at":t}))
 }
 fn dashboard_impl(s:&App,scope:&dashboard_scope::Scope)->Result<Value,ApiError>{
     // Read scope and device revisions together. Keep the existing shared
