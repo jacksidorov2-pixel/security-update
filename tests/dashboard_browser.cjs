@@ -75,7 +75,7 @@ function kpi(label,value){return "[...document.querySelectorAll('#mosaic-kpis .s
   assert.equal(await evaluate("document.querySelectorAll('.primary-tabs button').length"),6);
   await evaluate("document.getElementById('devices-tab').click()");
   await wait("!document.getElementById('workstations-view').hidden&&location.hash==='#devices/workstations'",'devices default');
-  await evaluate("document.getElementById('filter').value='Policy';document.getElementById('filter').dispatchEvent(new Event('input'))");
+  await evaluate("document.getElementById('filter').value='Manual';document.getElementById('filter').dispatchEvent(new Event('input'))");
   await wait("document.querySelectorAll('#device-rows tr').length===1",'workstation filter');
   await evaluate("document.querySelector('#device-rows tr').click()");
   await wait("document.querySelectorAll('#detail .registration-fields dt').length===4",'visible registration');
@@ -85,7 +85,7 @@ function kpi(label,value){return "[...document.querySelectorAll('#mosaic-kpis .s
   assert.equal(await evaluate("document.getElementById('filter').value"),'');
   await evaluate("document.getElementById('filter').value='server-filter';document.getElementById('filter').dispatchEvent(new Event('input'))");
   await evaluate("document.getElementById('ws-tab').click()");
-  await wait("document.getElementById('filter').value==='Policy'&&document.querySelectorAll('#detail .registration-fields dt').length===4",'restored workstation filter and card');
+  await wait("document.getElementById('filter').value==='Manual'&&document.querySelectorAll('#detail .registration-fields dt').length===4",'restored workstation filter and card');
   await evaluate("document.getElementById('software-tab').click()");
   await wait("location.hash==='#software/updates'&&!document.getElementById('updates-view').hidden",'software default');
   await evaluate("document.getElementById('update-search').value='git';document.getElementById('update-search').dispatchEvent(new Event('input'))");
