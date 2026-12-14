@@ -132,6 +132,11 @@ fn persist_findings(c:&Connection,d:&registry::PolicyDevice,g:&Group)->Result<()
         let (fixes,protected)=eligible_fixes(f,g);active.remove(&f.cve);
         c.execute("INSERT INTO policy_findings(device_id,cve,priority,first_seen,last_seen,fixable,excluded) VALUES(?1,?2,?3,?4,?4,?5,?6) ON CONFLICT(device_id,cve) DO UPDATE SET priority=excluded.priority,first_seen=CASE WHEN policy_findings.resolved_at IS NULL THEN policy_findings.first_seen ELSE excluded.first_seen END,last_seen=excluded.last_seen,resolved_at=NULL,fixable=excluded.fixable,excluded=excluded.excluded",params![d.id,f.cve,f.priority,t,!fixes.is_empty(),protected])?;
     }
+    // Count only cessation of a match after a new inventory under the same feed and policy.
+    // This is not a proof of successful patching (package removal is possible).
+    if !active.is_empty()&&prior.as_ref().is_some_and(|(revision,feed,policy)|revision.is_some_and(|r|r!=d.revision)&&feed.is_some()&&feed==&d.feed_key&&*policy==Some(g.revision)){
+        audit(c,"server","dashboard.policy.no_longer_matched",&d.id,&json!({"count":active.len()}).to_string())?;
+    }
     for cve in active{c.execute("UPDATE policy_findings SET resolved_at=?3 WHERE device_id=?1 AND cve=?2 AND resolved_at IS NULL",params![d.id,cve,t])?;}
     c.execute("UPDATE policy_members SET last_revision=?2,feed_key=?3,policy_revision=?4 WHERE device_id=?1",params![d.id,d.revision,d.feed_key,g.revision])?;Ok(())
 }
@@ -233,7 +238,7 @@ pub(super) async fn list(State(s):State<App>,h:HeaderMap)->Api{
 }
 // Fleet overview is read-only: reuse the configured group SLA, never create
 // deadlines or approve a patch. Disabled automation still has SLA tracking.
-fn dashboard_sla_impl(c:&Connection,feed:Option<&str>,t:i64)->Result<Value,ApiError>{
+pub(super) fn dashboard_sla_impl(c:&Connection,feed:Option<&str>,t:i64)->Result<Value,ApiError>{
     let sql="WITH member AS (SELECT d.id,d.label,g.name,
       CASE WHEN m.status='ok' AND m.last_revision=d.inventory_revision AND m.policy_revision=g.revision
         AND m.feed_key=?1 AND d.inventory_at>=?2 AND m.last_evaluated>=?3
