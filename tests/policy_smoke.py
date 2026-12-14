@@ -123,6 +123,8 @@ with tempfile.TemporaryDirectory() as work:
         oldjobs=call(ap+'/'+id+'/view/jobs')['patches']
         assert any(x['id']==pending2['id'] and x['status']=='cancelled' for x in oldjobs)
         assert any(x['id']==aid and x['status']=='manual_review' for x in oldjobs)
+        # Establish the new disabled policy revision before observing a closure.
+        wait_for(lambda:run()['status']=='disabled')
         # Fresh complete inventory proving the source version changed closes
         # the matching CVE; stale/incomplete inventory must not close it.
         stale=dict(snap,packages=[dict(x) for x in snap['packages']])
