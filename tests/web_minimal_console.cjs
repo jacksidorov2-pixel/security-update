@@ -22,7 +22,7 @@ slice('function sourceCard(','function drawSources(')+`
 const $=id=>{assert.ok(controls[id],id);return controls[id]};
 let mainSection='ws',token='test',epoch=0,detail,selected='d';
 const labels={failed:'Ошибка',succeeded:'Готово',awaiting_user:'Ожидает согласия'};
-function stopMosaic(){} function stopSocEvents(){} function stopSocAnalytics(){} function stopView(){} function stopCves(){} function stopUpdates(){} function stopPolicies(){} function stopSources(){}
+function stopMosaic(){} function stopSocEvents(){} function stopSocAnalytics(){} function stopSocHistory(){} function stopView(){} function stopCves(){} function stopUpdates(){} function stopPolicies(){} function stopSources(){}
 function refresh(){} function error(e){throw e}
 const sourceNames={test:'Источник'},sourcePhases={error:'Ошибка',ready:'Готово'},sourceDescriptions={test:'Описание'};
 function sourceAction(){}
@@ -128,3 +128,16 @@ assert.equal(socSourceState({id:'nvd:annual',enabled:true,total:10,loaded:10,ind
 assert.equal(socSourceState({id:'nvd:annual',enabled:true,total:10,loaded:10,indexed:10}).kind,'clear');
 console.log('PASS: application snapshot guard and independent feed health states');
 `,analyticsCtx);
+
+const historyCtx=vm.createContext({assert,console});
+vm.runInContext(slice('function historyNumber(','function historyLabel(')+slice('function historySegments(','function renderHistoryChart(')+`
+const rows=[{risk:{confirmed_pairs:4},sla:{evaluated_members:1,open_pairs:4,no_deadline_pairs:1,overdue_pairs:1},events:{successful_reports:3,failed_reports:1}},{risk:null,sla:null,events:null},{risk:{confirmed_pairs:0},sla:{evaluated_members:1,open_pairs:0,no_deadline_pairs:0,overdue_pairs:0},events:{successful_reports:0,failed_reports:0}}];
+const charts=historySeries(rows);
+assert.equal(charts.length,6);
+assert.deepEqual(charts[0].series[0].values,[4,null,0]);
+assert.deepEqual(charts[4].series[0].values,[75,null,null]);
+assert.deepEqual(charts[5].series[0].values,[66.7,null,null]);
+assert.deepEqual(historySegments([4,null,0,2,null]),[[[0,4]],[[2,0],[3,2]]]);
+assert.equal(historySla({sla:{evaluated_members:0,open_pairs:9,no_deadline_pairs:0,overdue_pairs:1}}),null);
+console.log('PASS: history preserves gaps, zero counts, explicit denominators and separate report/SLA metrics');
+`,historyCtx);
