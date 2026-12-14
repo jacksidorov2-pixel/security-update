@@ -448,6 +448,73 @@ with tempfile.TemporaryDirectory() as work:
         call(rp,ADMIN,{'sha256':m['sha256']},status=409) # no same-version reinstall/downgrade
         assert len(call('/api/v1/admin/audit',ADMIN)['events'])>=5
         call(ap+'/'+id+'/revoke',ADMIN,{});call(agent+'/poll',key,{},status=401);call(ap+'/'+id+'/jobs',ADMIN,{'kind':'scan'},status=404)
+        # Restoration is server-only and requires an explicit, exact device confirmation.
+        restored=call(ap,ADMIN,{'label':'RESTORE-PILOT','platform':'linux'})
+        rid=restored['device_id'];rt=restored['token'];route=ap+'/'+rid;ra='/api/v1/agent/'+rid
+        call(ra+'/inventory',rt,snap)
+        confirm_station(rid)
+        before=call(route,ADMIN)['device']
+        queued=call(route+'/jobs',ADMIN,{'kind':'scan'})['id']
+        call(route+'/revoke',ADMIN,{})
+        call(ra+'/status',rt,status=401)
+        call(route+'/restore',rt,{'confirmation':rid,'credentials_safe':True},status=401)
+        call(route+'/restore',ADMIN,{'confirmation':'wrong','credentials_safe':True},status=400)
+        call(route+'/restore',ADMIN,{'confirmation':rid,'credentials_safe':False},status=400)
+        assert call(route+'/restore',ADMIN,{'confirmation':rid,'credentials_safe':True})['approval']=='approved'
+        after=call(route,ADMIN)
+        assert after['device']['id']==rid and not after['device']['revoked'] and not after['device']['online']
+        assert after['device']['last_seen'] is None and after['device']['inventory_at'] is None
+        assert after['device']['restore_pending_inventory'] is True and after['device']['package_count'] is None
+        assert after['device']['inventory_revision']>before['inventory_revision']
+        assert after['device']['classification']==before['classification']
+        assert after['inventory']['hostname']==snap['hostname']  # historical raw snapshot retained
+        assert next(j for j in after['jobs'] if j['id']==queued)['status']=='cancelled'
+        assert call(route+'/view/updates',ADMIN)['eligible_updates']==[]
+        assert call(ra+'/status',rt)['has_inventory'] is False
+        assert call(ra+'/poll',rt,{}) is None
+        call(ra+'/status',other,status=401)
+        call(ra+'/inventory',rt,snap)
+        assert call(route,ADMIN)['device']['online']
+        assert call(route,ADMIN)['device']['inventory_at'] is not None
+        assert call(route,ADMIN)['device']['restore_pending_inventory'] is False
+        call(route+'/restore',ADMIN,{'confirmation':rid,'credentials_safe':True},status=409)
+        # Revoke while an unresolved local operation is recorded: fail closed.
+        active=call(route+'/jobs',ADMIN,{'kind':'scan'})['id']
+        with sqlite3.connect(Path(work)/'test.db') as db:
+            db.execute("UPDATE jobs SET status='manual_review' WHERE id=?",(active,))
+        call(route+'/revoke',ADMIN,{})
+        call(route+'/restore',ADMIN,{'confirmation':rid,'credentials_safe':True},status=409)
+        call(ra+'/status',rt,status=401)
+        # Marking compromised survives a subsequent ordinary revoke.
+        compromised=call(ap,ADMIN,{'label':'COMPROMISED-PILOT','platform':'linux'})
+        cid=compromised['device_id'];cr=ap+'/'+cid;ca='/api/v1/agent/'+cid
+        call(cr+'/revoke-compromised',compromised['token'],{'confirmation':cid},status=401)
+        call(cr+'/revoke-compromised',ADMIN,{'confirmation':'wrong'},status=400)
+        call(cr+'/revoke-compromised',ADMIN,{'confirmation':cid})
+        call(cr+'/revoke',ADMIN,{})
+        call(cr+'/restore',ADMIN,{'confirmation':cid,'credentials_safe':True},status=409)
+        call(ca+'/status',compromised['token'],status=401)
+        # Pending approval cannot be elevated through restoration.
+        pk=call(kp,ADMIN,{'label':'Pending restore','ttl_minutes':60,'max_uses':1})
+        pid=str(uuid.uuid4());pt=uuid.uuid4().hex+uuid.uuid4().hex
+        pp={'device_id':pid,'token':pt,'platform':'linux','hostname':'PENDING-RESTORE','os_version':'Ubuntu','arch':'x86_64','agent_version':'0.2.0','username':'employee','hardware_uuid':None}
+        call('/api/v1/enroll',pk['key'],pp)
+        pr=ap+'/'+pid;pa='/api/v1/agent/'+pid
+        call(pr+'/revoke',ADMIN,{})
+        assert call(pr+'/restore',ADMIN,{'confirmation':pid,'credentials_safe':True})['approval']=='pending'
+        assert call(pa+'/status',pt)['approval']=='pending'
+        call(pa+'/inventory',pt,snap,status=403)
+        # Completed removal receipt is a permanent block even on a legacy revoke.
+        removed=call(ap,ADMIN,{'label':'REMOVED-PILOT','platform':'macos'})
+        did=removed['device_id'];dr=ap+'/'+did
+        with sqlite3.connect(Path(work)/'test.db') as db:
+            ts=int(time.time())
+            db.execute("INSERT INTO managed_removals(id,device_id,layout,status,created_at,updated_at,expires_at) VALUES(?,?,?,'removed',?,?,?)",(str(uuid.uuid4()),did,'macos',ts,ts,ts+100))
+        call(dr+'/revoke',ADMIN,{})
+        call(dr+'/restore',ADMIN,{'confirmation':did,'credentials_safe':True},status=409)
+        call('/api/v1/agent/'+did+'/status',removed['token'],status=401)
+        assert any(e['action']=='device.restore' and e['device_id']==pid for e in call('/api/v1/admin/audit',ADMIN)['events'])
+        print('PASS: explicit restoration, preserved identity, pending approval, cancelled assignments, fresh evidence, compromise and removal blocks',flush=True)
         print('PASS: enrollment keys, automatic registration, approval, CLI configuration, portal, authorization boundaries, isolated device credentials, inventory deltas, Ubuntu OSV, typed APT/Snap patch assignment, silent managed signed agent release flow, package reminders and consent, exact reports, audit and revocation')
     finally:
         p.terminate();p.wait(timeout=10)
