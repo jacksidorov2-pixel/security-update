@@ -11,6 +11,12 @@ pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
     if !names.iter().any(|name|name=="archived_reason"){
         c.execute("ALTER TABLE devices ADD COLUMN archived_reason TEXT",[])?;
     }
+    c.execute_batch("CREATE TABLE IF NOT EXISTS deleted_devices(
+        device_id TEXT PRIMARY KEY,
+        token_hash BLOB UNIQUE NOT NULL,
+        deleted_at INTEGER NOT NULL,
+        reason TEXT NOT NULL
+    );")?;
     Ok(())
 }
 
@@ -21,6 +27,10 @@ pub(super) struct ArchiveInput{confirmation:String,reason:String,stop_management
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UnarchiveInput{confirmation:String}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DeleteInput{confirmation:String,reason:String,stop_management:bool,agent_may_remain:bool}
 
 fn unresolved(c:&Connection,id:&str)->Result<bool,ApiError>{
     Ok(c.query_row("SELECT
@@ -66,4 +76,46 @@ pub(super) async fn unarchive(State(s):State<App>,h:HeaderMap,Path(id):Path<Stri
     audit(&tx,"admin","device.unarchive",&id,"Record returned from archive; registration remains revoked")?;
     tx.commit()?;drop(c);s.registry.wake.notify_one();
     Ok(Json(json!({"ok":true,"device_id":id,"revoked":true,"archived":false})))
+}
+
+pub(super) async fn delete(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(input):Json<DeleteInput>)->Api{
+    admin(&s,&h)?;
+    let reason=input.reason.trim();
+    if input.confirmation!=id||!input.agent_may_remain||!valid_text(reason,500)||reason.len()<3{
+        return Err(bad("Exact device ID, deletion reason and installed-agent acknowledgement required"))
+    }
+    let revoked={
+        let c=db(&s)?;
+        let row:Option<bool>=c.query_row("SELECT revoked FROM devices WHERE id=?1",[&id],|r|r.get(0)).optional()?;
+        let revoked=row.ok_or_else(missing)?;
+        if unresolved(&c,&id)?{return Err(conflict("Unresolved device operation; review before permanent deletion"))}
+        revoked
+    };
+    if !revoked&&!input.stop_management{return Err(conflict("Explicit management stop confirmation required"))}
+    if !revoked{registration::revoke(&s,&id,false)?;}
+
+    let mut c=db(&s)?;let tx=c.transaction()?;
+    let row:Option<(Vec<u8>,bool)>=tx.query_row("SELECT token_hash,archived_at IS NOT NULL FROM devices WHERE id=?1 AND revoked=1",[&id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let (token_hash,archived)=row.ok_or_else(||conflict("Device deletion state changed"))?;
+    tx.execute("INSERT INTO deleted_devices(device_id,token_hash,deleted_at,reason) VALUES(?1,?2,?3,?4)",params![id,token_hash,now(),reason])?;
+
+    tx.execute("DELETE FROM policy_attempts WHERE device_id=?1",[&id])?;
+    tx.execute("DELETE FROM policy_jobs WHERE assignment_id IN (SELECT id FROM patch_assignments WHERE device_id=?1)",[&id])?;
+    for sql in [
+        "DELETE FROM policy_findings WHERE device_id=?1","DELETE FROM policy_members WHERE device_id=?1",
+        "DELETE FROM server_review_plans WHERE device_id=?1","DELETE FROM removal_preflights WHERE device_id=?1",
+        "DELETE FROM removal_capabilities WHERE device_id=?1","DELETE FROM headless_removals WHERE device_id=?1",
+        "DELETE FROM managed_removals WHERE device_id=?1","DELETE FROM managed_removal_workers WHERE device_id=?1",
+        "DELETE FROM agent_releases WHERE device_id=?1","DELETE FROM managed_updaters WHERE device_id=?1",
+        "DELETE FROM patch_assignments WHERE device_id=?1","DELETE FROM jobs WHERE device_id=?1",
+        "DELETE FROM changes WHERE device_id=?1","DELETE FROM dashboard_seen_cve WHERE device_id=?1",
+        "DELETE FROM dashboard_cve_baseline WHERE device_id=?1","DELETE FROM dashboard_observed WHERE device_id=?1",
+        "DELETE FROM device_roles WHERE device_id=?1","DELETE FROM device_inventory_summary WHERE device_id=?1",
+        "DELETE FROM device_credential_blocks WHERE device_id=?1","DELETE FROM enrollments WHERE device_id=?1"
+    ]{tx.execute(sql,[&id])?;}
+    tx.execute("DELETE FROM audit WHERE device_id=?1",[&id])?;
+    if tx.execute("DELETE FROM devices WHERE id=?1",[&id])?!=1{return Err(conflict("Device deletion state changed"))}
+    audit(&tx,"admin","device.delete",&id,&json!({"reason":reason,"was_archived":archived,"agent_may_remain":true}).to_string())?;
+    tx.commit()?;drop(c);s.registry.wake.notify_one();
+    Ok(Json(json!({"ok":true,"device_id":id,"deleted":true})))
 }
