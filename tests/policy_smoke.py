@@ -107,6 +107,22 @@ with tempfile.TemporaryDirectory() as work:
         assert board['scope']==scoped['scope'],board
         assert next(d for d in call(ap)['devices'] if d['id']==id)['policy_group_id']==gid
         if os.environ.get('ISEC_BROWSER_TEST')=='1':
+            # Exercise old and new snapshot schemas in the disposable test DB only.
+            # The actual sampler was independently checked at startup above.
+            def ready_board():
+                risk=call('/api/v1/admin/dashboard')['summary']
+                return risk if risk['evaluated_devices']==2 and risk['confirmed_pairs']==10 else None
+            current=wait_for(ready_board)
+            assert sum(current['severity_pairs'].values())==10,current
+            current=dict(current,unassessed_devices=0)
+            previous=dict(current);previous.pop('severity_pairs')
+            ts=int(time.time());hour=ts//3600*3600
+            with sqlite3.connect(dbpath) as db:
+                for slot,data in [(hour-3*3600,previous),(hour-2*3600,current),(hour,current)]:
+                    db.execute('INSERT OR REPLACE INTO dashboard_history(hour,observed_at,risk,sla) VALUES(?,?,?,?)',(slot,ts if slot==hour else slot+10,json.dumps(data),json.dumps(sla)))
+            pulse=call('/api/v1/admin/dashboard/history?period=24h')['items']
+            assert pulse[-4]['risk'].get('severity_pairs') is None and pulse[-2]['risk'] is None,pulse
+            assert pulse[-1]['risk']['severity_pairs']==current['severity_pairs'],pulse
             subprocess.run(['node','tests/dashboard_browser.cjs'],env=dict(os.environ,ISEC_BROWSER_BASE=base,ISEC_BROWSER_ADMIN=ADMIN,ISEC_BROWSER_GROUP=gid),check=True,timeout=120)
         # Explicit enable, optimistic revision, only selected device gets a job.
         enabled=dict(body,id=gid,revision=group['revision'],enabled=True)
