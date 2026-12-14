@@ -116,3 +116,5 @@ body{background:var(--bg)}.top{height:auto;min-height:60px;padding:10px 24px}.lo
 @media(max-width:820px){.pulse-stage{grid-template-columns:1fr;gap:8px}.pulse-side{border-right:0;border-bottom:1px solid var(--soc-line);padding:0 0 10px}.pulse-side>strong{font-size:38px}.risk-pulse{padding:14px}.pulse-svg{min-width:440px}}
 @media(max-width:680px){.top{flex-wrap:wrap}.infraskop-logo{width:180px}.brand-wordmark{flex:1;min-width:130px;max-width:220px}.top-actions{flex:1;justify-content:flex-end;gap:5px}.pulse-controls{gap:6px}.pulse-controls label{min-width:0}.pulse-controls select{max-width:100%}.pulse-heading{gap:6px}#overview-view:fullscreen{padding:10px}}
 @media(prefers-reduced-motion:reduce){.brand-node,.pulse-line{animation:none!important;opacity:1!important}.soc-spectrum-segment{transition:none!important}}
+
+:root[data-page-hidden="true"] .soc-spectrum-segment{transition:none!important}
