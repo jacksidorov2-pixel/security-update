@@ -1,4 +1,4 @@
-use axum::{Router, Json, extract::{State,Path,DefaultBodyLimit}, http::{HeaderMap,StatusCode,header,HeaderValue,Request}, middleware::{self,Next}, response::{IntoResponse,Response,Html}, routing::{get,post}};
+use axum::{Router, Json, extract::{State,Path,Query,DefaultBodyLimit}, http::{HeaderMap,StatusCode,header,HeaderValue,Request}, middleware::{self,Next}, response::{IntoResponse,Response,Html}, routing::{get,post}};
 use isec_update_center::{Inventory,Platform,JobKind,NewJob,Lease,JobResult,Outcome,now,valid_text,valid_inventory,EnrollmentRequest,vulnerability,debian,rhel_vex,rpm_feed,apple_advisory,vendor_evidence,release};
 use rusqlite::{Connection,params,OptionalExtension};
 use serde::Deserialize;
@@ -167,6 +167,45 @@ async fn agent_status(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Ap
 async fn create_device(State(s):State<App>,h:HeaderMap,Json(input):Json<NewDevice>)->Api{admin(&s,&h)?;if !valid_text(input.label.trim(),160){return Err(bad("invalid label"))}let mut c=db(&s)?;let tx=c.transaction()?;let id=Uuid::new_v4().to_string();let token=random_token();tx.execute("INSERT INTO devices(id,label,platform,token_hash,created_at) VALUES(?1,?2,?3,?4,?5)",params![id,input.label.trim(),input.platform.as_str(),digest(&token).as_slice(),now()])?;roles::observe(&tx,&id,input.platform.as_str(),None,None)?;audit(&tx,"admin","device.enroll",&id,"Individual device credentials issued")?;tx.commit()?;Ok(Json(json!({"device_id":id,"token":token,"platform":input.platform}))) }
 async fn list_devices(State(s):State<App>,h:HeaderMap)->Api{admin(&s,&h)?;Ok(Json(tokio::task::spawn_blocking(move||list_devices_impl(&s)).await.map_err(|_|bad("device list unavailable"))??))}
 fn list_devices_impl(s:&App)->Result<Value,ApiError>{let c=db(s)?;expire(&c)?;let mut q=c.prepare(&format!("SELECT {DEVICE_COLS} FROM devices ORDER BY revoked,label"))?;let mut rows=q.query_map([],device_row)?.collect::<Result<Vec<_>,_>>()?;let pending:i64=c.query_row("SELECT (SELECT count(*) FROM jobs WHERE status IN ('queued','leased','awaiting_user','running'))+(SELECT count(*) FROM patch_assignments WHERE status IN ('awaiting_user','awaiting_operator','running','awaiting_store'))+(SELECT count(*) FROM agent_releases WHERE status IN ('queued','running','installed_pending_restart'))",[],|r|r.get(0))?;drop(q);drop(c);let summary=registry::decorate(s,&mut rows);Ok(json!({"devices":rows,"pending_jobs":pending,"server_time":now(),"vulnerability_summary":summary})) }
+// Existing /devices stays compatible with integrations. The operator UI uses
+// bounded pages and requests a single selected record outside the page.
+#[derive(Deserialize)]
+#[serde(default,deny_unknown_fields)]
+struct DevicePage{role:String,platform:String,environment:String,status:String,q:String,group:String,offset:usize,limit:usize,selected:Option<String>}
+impl Default for DevicePage{fn default()->Self{Self{role:String::new(),platform:String::new(),environment:String::new(),status:String::new(),q:String::new(),group:String::new(),offset:0,limit:100,selected:None}}}
+impl DevicePage{
+    fn validate(&self)->Result<(),ApiError>{
+        dashboard_scope::Scope{role:self.role.clone(),platform:self.platform.clone(),environment:self.environment.clone(),group:self.group.clone()}.validate()?;
+        if !matches!(self.status.as_str(),""|"pending"|"online"|"offline"|"revoked")||self.limit==0||self.limit>100||self.offset>1_000_000||(!self.q.is_empty()&&!valid_text(&self.q,160))||self.selected.as_ref().is_some_and(|id|Uuid::parse_str(id).is_err()){return Err(bad("invalid device page filters"))}Ok(())
+    }
+}
+const PAGE_FROM:&str=" FROM devices d LEFT JOIN device_roles r ON r.device_id=d.id LEFT JOIN enrollments e ON e.device_id=d.id LEFT JOIN device_inventory_summary v ON v.device_id=d.id LEFT JOIN policy_members m ON m.device_id=d.id LEFT JOIN policy_groups g ON g.id=m.group_id AND g.archived=0 ";
+const PAGE_ROLE:&str="COALESCE(r.override_role,json_extract(r.automatic_json,'$.role'),'unknown')";
+fn device_page_impl(s:&App,f:&DevicePage)->Result<Value,ApiError>{
+    let t=now();let c=db(s)?;
+    let mut q=c.prepare(&format!("SELECT d.id,d.label,json_extract(v.summary_json,'$.hostname'),json_extract(v.summary_json,'$.os_version'),COALESCE(json_extract(r.automatic_json,'$.arch'),json_extract(v.summary_json,'$.arch'),json_extract(e.metadata_json,'$.arch')),r.environment,d.platform,d.revoked,COALESCE(e.state,'approved'),d.last_seen,g.id {PAGE_FROM} WHERE (?1='' OR {PAGE_ROLE}=?1) ORDER BY d.revoked,d.label,d.id"))?;
+    let query=f.q.trim().to_lowercase();
+    let mut all=0usize;let mut total=0usize;let mut ids=Vec::with_capacity(f.limit);let mut env=BTreeSet::<String>::new();
+    for row in q.query_map([&f.role],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,String>(6)?,r.get::<_,bool>(7)?,r.get::<_,String>(8)?,r.get::<_,Option<i64>>(9)?,r.get::<_,Option<String>>(10)?)))?{
+        let(id,label,host,os,arch,environment,platform,revoked,approval,last,group)=row?;
+        all+=1;if let Some(e)=environment.as_ref().filter(|v|!v.is_empty()){if env.len()<200{env.insert(e.clone());}}
+        let online=!revoked&&last.is_some_and(|v|t.saturating_sub(v)<=360);
+        let status=match f.status.as_str(){""=>true,"revoked"=>revoked,"pending"=>!revoked&&approval=="pending","online"=>online&&approval!="pending","offline"=>!revoked&&!online&&approval!="pending",_=>false};
+        if !status||(!f.platform.is_empty()&&platform!=f.platform)||(!f.environment.is_empty()&&environment.as_deref()!=Some(f.environment.as_str()))||(!f.group.is_empty()&&if f.group=="none"{group.is_some()}else{group.as_deref()!=Some(f.group.as_str())}){continue}
+        if !query.is_empty()&&![Some(label.as_str()),host.as_deref(),os.as_deref(),arch.as_deref(),environment.as_deref()].into_iter().flatten().any(|v|v.to_lowercase().contains(&query)){continue}
+        if total>=f.offset&&ids.len()<f.limit{ids.push(id)}total+=1;
+    }
+    drop(q);
+    let mut rows=Vec::with_capacity(ids.len());let sql=format!("SELECT {DEVICE_COLS} FROM devices WHERE id=?1");
+    let mut q=c.prepare(&sql)?;
+    for id in ids{rows.push(q.query_row([id],device_row)?)}
+    let mut selected=if let Some(id)=&f.selected{q.query_row([id],device_row).optional()?.filter(|d|f.role.is_empty()||d["classification"]["role"]==f.role.as_str())}else{None};
+    drop(q);drop(c);
+    registry::decorate(s,&mut rows);if let Some(d)=selected.as_mut(){registry::decorate(s,std::slice::from_mut(d));}
+    Ok(json!({"devices":rows,"selected_device":selected,"total":total,"role_total":all,"offset":f.offset,"limit":f.limit,"environments":env,"server_time":t}))
+}
+async fn device_page(State(s):State<App>,h:HeaderMap,Query(f):Query<DevicePage>)->Api{admin(&s,&h)?;f.validate()?;Ok(Json(tokio::task::spawn_blocking(move||device_page_impl(&s,&f)).await.map_err(|_|bad("device page unavailable"))??))}
+async fn device_summary(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api{admin(&s,&h)?;Ok(Json(tokio::task::spawn_blocking(move||->Result<Value,ApiError>{let c=db(&s)?;let mut d=c.query_row(&format!("SELECT {DEVICE_COLS} FROM devices WHERE id=?1"),[id],device_row).optional()?.ok_or_else(missing)?;drop(c);registry::decorate(&s,std::slice::from_mut(&mut d));Ok(json!({"device":d}))}).await.map_err(|_|bad("device summary unavailable"))??))}
 async fn device_detail(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api{admin(&s,&h)?;let (d,inv,jobs,changes,patches,releases,release_catalog)={let c=db(&s)?;expire(&c)?;let d=c.query_row(&format!("SELECT {DEVICE_COLS} FROM devices WHERE id=?1"),[&id],device_row).optional()?.ok_or_else(missing)?;let inv:Option<String>=c.query_row("SELECT inventory_json FROM devices WHERE id=?1",[&id],|r|r.get(0))?;let mut q=c.prepare(&format!("SELECT {JOB_COLS} FROM jobs WHERE device_id=?1 ORDER BY created_at DESC LIMIT 100"))?;let jobs=q.query_map([&id],job_row)?.collect::<Result<Vec<_>,_>>()?;let mut q=c.prepare("SELECT ts,details FROM changes WHERE device_id=?1 ORDER BY id DESC LIMIT 30")?;let changes=q.query_map([&id],|r|Ok(json!({"ts":r.get::<_,i64>(0)?,"details":parse_value(Some(r.get(1)?))})))?.collect::<Result<Vec<_>,_>>()?;let patches=patch_api::list(&c,&id)?;let releases=release_api::list(&c,&id)?;let catalog=release_api::catalog(&s,&c,&id)?;(d,inv,jobs,changes,patches,releases,catalog)};let inventory=inv.as_ref().and_then(|v|serde_json::from_str::<Inventory>(v).ok());let copy=s.clone();let risk_path=s.risk.path.clone();let assessment=tokio::task::spawn_blocking(move||{let mut a=vendor_assessment(&copy,inventory.as_ref(),false);risk::enrich_assessment(&risk_path,&mut a,copy.risk.exploit_epss_threshold);a}).await.unwrap_or_else(|_|json!({"status":"feed_unavailable","items":[]}));Ok(Json(json!({"device":d,"inventory":parse_value(inv),"jobs":jobs,"changes":changes,"patches":patches,"assessment":assessment,"feed_sync":assessment_sync(&s,&assessment),"agent_releases":releases,"release_catalog":release_catalog}))) }
 async fn revoke(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api{admin(&s,&h)?;let mut c=db(&s)?;let tx=c.transaction()?;if tx.execute("UPDATE devices SET revoked=1 WHERE id=?1",[&id])?==0{return Err(missing())}tx.execute("UPDATE jobs SET status='cancelled',message='Device revoked',updated_at=?2 WHERE device_id=?1 AND status IN ('queued','leased','awaiting_user')",params![id,now()])?;patch_api::cancel_device(&tx,&id)?;release_api::cancel_device(&tx,&id)?;server_plans::cancel_device(&tx,&id)?;removal_api::cancel_device(&tx,&id)?;headless_removal::cancel_device(&tx,&id)?;managed_removal::cancel_device(&tx,&id)?;audit(&tx,"admin","device.revoke",&id,"Credentials revoked; running local work is not interrupted")?;tx.commit()?;Ok(Json(json!({"ok":true}))) }
 async fn create_job(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(j):Json<NewJob>)->Api{admin(&s,&h)?;if j.kind!=JobKind::Scan{return Err(conflict("legacy updater retired; approve exact package versions instead"))}let mut c=db(&s)?;let tx=c.transaction()?;expire(&tx)?;let active:Option<i64>=tx.query_row("SELECT revoked FROM devices WHERE id=?1",[&id],|r|r.get(0)).optional()?;if active!=Some(0){return Err(missing())}let approval:String=tx.query_row("SELECT COALESCE((SELECT state FROM enrollments WHERE device_id=?1),'approved')",[&id],|r|r.get(0))?;if approval!="approved"{return Err(conflict("device awaiting approval"))}if headless_removal::active(&tx,&id)?||managed_removal::active(&tx,&id)?{return Err(conflict("Agent removal pending"))}let n:i64=tx.query_row("SELECT count(*) FROM jobs WHERE device_id=?1 AND kind=?2 AND status IN ('queued','leased','awaiting_user','running')",params![id,j.kind.as_str()],|r|r.get(0))?;if n>0{return Err(conflict("active task of this kind already exists"))}if j.kind==JobKind::RequestUpdate{let n:i64=tx.query_row("SELECT count(*) FROM jobs WHERE device_id=?1 AND kind='request_update' AND status='manual_review' AND message LIKE 'Lease expired%'",[&id],|r|r.get(0))?;if n>0{return Err(conflict("unresolved expired local update; review and close it first"))}}
@@ -260,6 +299,8 @@ fn operator_routes()->Router<App>{
         .route("/api/v1/admin/enrollment-keys/{id}/revoke",post(revoke_enrollment_key))
         .route("/api/v1/admin/devices/{id}/approve",post(approve))
         .route("/api/v1/admin/devices",get(list_devices).post(create_device))
+        .route("/api/v1/admin/devices/page",get(device_page))
+        .route("/api/v1/admin/devices/{id}/summary",get(device_summary))
         .route("/api/v1/admin/devices/{id}",get(device_detail))
         .route("/api/v1/admin/devices/{id}/view/{section}",get(view_api::section))
         .route("/api/v1/admin/devices/{id}/revoke",post(revoke))
@@ -301,6 +342,7 @@ fn operator_routes()->Router<App>{
         .route("/api/v1/admin/updates/approve-all",post(registry::approve_all_updates))
         .route("/api/v1/admin/vulnerabilities",get(registry::list))
         .route("/api/v1/admin/dashboard",get(registry::dashboard))
+        .route("/api/v1/admin/dashboard/overview",get(registry::overview))
         .route("/api/v1/admin/dashboard/events",get(dashboard_events::events))
         .route("/api/v1/admin/dashboard/sla",get(policy::dashboard_sla))
         .route("/api/v1/admin/dashboard/history",get(dashboard_history::history))
