@@ -48,6 +48,9 @@ pub(super) async fn restore(State(s):State<App>,h:HeaderMap,Path(id):Path<String
         [&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
     let (revoked,last_seen,inventory_at,approval)=old.ok_or_else(missing)?;
     if !revoked{return Err(conflict("Registration is not revoked"))}
+    if tx.query_row("SELECT archived_at IS NOT NULL FROM devices WHERE id=?1",[&id],|r|r.get::<_,bool>(0))?{
+        return Err(conflict("Return the device from archive before restoring registration"))
+    }
     if tx.query_row("SELECT EXISTS(SELECT 1 FROM device_credential_blocks WHERE device_id=?1)",[&id],|r|r.get::<_,bool>(0))?{
         return Err(conflict("Compromised credentials cannot be restored; secure rebind required"))
     }

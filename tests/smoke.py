@@ -515,6 +515,45 @@ with tempfile.TemporaryDirectory() as work:
         call('/api/v1/agent/'+did+'/status',removed['token'],status=401)
         assert any(e['action']=='device.restore' and e['device_id']==pid for e in call('/api/v1/admin/audit',ADMIN)['events'])
         print('PASS: explicit restoration, preserved identity, pending approval, cancelled assignments, fresh evidence, compromise and removal blocks',flush=True)
+        # Archive is a separate reversible record state. It revokes active
+        # access, preserves history, and never reactivates credentials on return.
+        archived=call(ap,ADMIN,{'label':'ARCHIVE-PILOT','platform':'linux'})
+        aid=archived['device_id'];at=archived['token'];ar=ap+'/'+aid;aa='/api/v1/agent/'+aid
+        call(aa+'/inventory',at,snap);queued=call(ar+'/jobs',ADMIN,{'kind':'scan'})['id']
+        archive_body={'confirmation':aid,'reason':'Device retired from pilot','stop_management':True}
+        call(ar+'/archive',at,archive_body,status=401)
+        call(ar+'/archive',ADMIN,{**archive_body,'confirmation':'wrong'},status=400)
+        call(ar+'/archive',ADMIN,{**archive_body,'stop_management':False},status=409)
+        call(ar+'/archive',ADMIN,archive_body)
+        archived_detail=call(ar,ADMIN)
+        assert archived_detail['device']['archived_at'] is not None
+        assert archived_detail['device']['archived_reason']=='Device retired from pilot'
+        assert archived_detail['device']['revoked'] and not archived_detail['device']['online']
+        assert archived_detail['inventory']['hostname']==snap['hostname']
+        assert next(j for j in archived_detail['jobs'] if j['id']==queued)['status']=='cancelled'
+        call(aa+'/status',at,status=401)
+        call(ar+'/restore',ADMIN,{'confirmation':aid,'credentials_safe':True},status=409)
+        call(ar+'/archive',ADMIN,archive_body,status=409)
+        call(ar+'/unarchive',at,{'confirmation':aid},status=401)
+        call(ar+'/unarchive',ADMIN,{'confirmation':'wrong'},status=400)
+        call(ar+'/unarchive',ADMIN,{'confirmation':aid})
+        returned=call(ar,ADMIN)['device']
+        assert returned['archived_at'] is None and returned['archived_reason'] is None and returned['revoked']
+        call(aa+'/status',at,status=401)
+        call(ar+'/restore',ADMIN,{'confirmation':aid,'credentials_safe':True})
+        call(aa+'/inventory',at,snap)
+        assert call(ar,ADMIN)['device']['online']
+        # A local operation with an uncertain result blocks archival.
+        blocked=call(ap,ADMIN,{'label':'ARCHIVE-BLOCKED','platform':'linux'})
+        bid=blocked['device_id'];br=ap+'/'+bid
+        running=call(br+'/jobs',ADMIN,{'kind':'scan'})['id']
+        with sqlite3.connect(Path(work)/'test.db') as db:
+            db.execute("UPDATE jobs SET status='manual_review' WHERE id=?",(running,))
+        call(br+'/archive',ADMIN,{'confirmation':bid,'reason':'Must review local work first','stop_management':True},status=409)
+        events=call('/api/v1/admin/audit',ADMIN)['events']
+        assert any(e['action']=='device.archive' and e['device_id']==aid for e in events)
+        assert any(e['action']=='device.unarchive' and e['device_id']==aid for e in events)
+        print('PASS: reversible archive, explicit active stop, preserved history, revoked return and unresolved-operation block',flush=True)
         print('PASS: enrollment keys, automatic registration, approval, CLI configuration, portal, authorization boundaries, isolated device credentials, inventory deltas, Ubuntu OSV, typed APT/Snap patch assignment, silent managed signed agent release flow, package reminders and consent, exact reports, audit and revocation')
     finally:
         p.terminate();p.wait(timeout=10)
