@@ -238,11 +238,14 @@ pub(super) async fn list(State(s):State<App>,h:HeaderMap)->Api{
 }
 // Fleet overview is read-only: reuse the configured group SLA, never create
 // deadlines or approve a patch. Disabled automation still has SLA tracking.
-pub(super) fn dashboard_sla_impl(c:&Connection,feed:Option<&str>,t:i64)->Result<Value,ApiError>{
+pub(super) fn dashboard_sla_impl(c:&Connection,feed:Option<&str>,t:i64)->Result<Value,ApiError>{dashboard_sla_scoped(c,feed,t,&dashboard_scope::Scope::default())}
+fn dashboard_sla_scoped(c:&Connection,feed:Option<&str>,t:i64,scope:&dashboard_scope::Scope)->Result<Value,ApiError>{
+    let selected=scope.ids(c)?;
     let sql="WITH member AS (SELECT d.id,d.label,g.name,
       CASE WHEN m.status='ok' AND m.last_revision=d.inventory_revision AND m.policy_revision=g.revision
         AND m.feed_key=?1 AND d.inventory_at>=?2 AND m.last_evaluated>=?3
-        AND COALESCE(dr.override_role,json_extract(dr.automatic_json,'$.role'))='workstation' THEN 1 ELSE 0 END AS current,
+        AND COALESCE(dr.override_role,json_extract(dr.automatic_json,'$.role'))='workstation'
+        AND COALESCE(json_extract(dr.automatic_json,'$.headless_inventory_only'),0)<>1 THEN 1 ELSE 0 END AS current,
       g.rules FROM policy_members m JOIN policy_groups g ON g.id=m.group_id
       JOIN devices d ON d.id=m.device_id LEFT JOIN device_roles dr ON dr.device_id=d.id
       WHERE g.archived=0 AND d.revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=d.id),'approved')='approved'),
@@ -260,18 +263,19 @@ pub(super) fn dashboard_sla_impl(c:&Connection,feed:Option<&str>,t:i64)->Result<
     let rows=q.query_map(params![feed,t-isec_update_center::patch::MAX_INVENTORY_AGE,t-300,t],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?,r.get::<_,Option<i64>>(7)?)))?;
     for row in rows{
         let(id,label,group,current,total,past,unknown,oldest)=row?;
+        if !selected.contains(&id){continue}
         members+=1;
         if !current{historical+=total;continue}
         evaluated+=1;open+=total;overdue+=past;no_deadline+=unknown;
         if let Some(deadline)=oldest{late.push((deadline,id.clone(),json!({"device_id":id,"label":label,"group":group,"overdue_pairs":past,"oldest_deadline":deadline})));}
     }
     let overdue_devices=late.len();late.sort_by(|a,b|a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    let approved:i64=c.query_row("SELECT count(*) FROM devices d WHERE d.revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=d.id),'approved')='approved'",[],|r|r.get(0))?;
-    Ok(json!({"approved_devices":approved,"policy_members":members,"evaluated_members":evaluated,"unassessed_members":members-evaluated,"open_pairs":open,"overdue_pairs":overdue,"no_deadline_pairs":no_deadline,"historical_unassessed_pairs":historical,"overdue_devices":overdue_devices,"top_overdue":late.into_iter().take(8).map(|x|x.2).collect::<Vec<_>>(),"server_time":t}))
+    let approved=selected.len();
+    Ok(json!({"scope":scope,"approved_devices":approved,"policy_members":members,"evaluated_members":evaluated,"unassessed_members":members-evaluated,"open_pairs":open,"overdue_pairs":overdue,"no_deadline_pairs":no_deadline,"historical_unassessed_pairs":historical,"overdue_devices":overdue_devices,"top_overdue":late.into_iter().take(8).map(|x|x.2).collect::<Vec<_>>(),"server_time":t}))
 }
-pub(super) async fn dashboard_sla(State(s):State<App>,h:HeaderMap)->Api{
-    admin(&s,&h)?;
-    Ok(Json(tokio::task::spawn_blocking(move||{let feed=registry::policy_feed_key(&s);let c=db(&s)?;dashboard_sla_impl(&c,feed.as_deref(),now())}).await.map_err(|_|bad("Dashboard SLA unavailable"))??))
+pub(super) async fn dashboard_sla(State(s):State<App>,h:HeaderMap,Query(scope):Query<dashboard_scope::Scope>)->Api{
+    admin(&s,&h)?;scope.validate()?;
+    Ok(Json(tokio::task::spawn_blocking(move||{let feed=registry::policy_feed_key(&s);let c=db(&s)?;dashboard_sla_scoped(&c,feed.as_deref(),now(),&scope)}).await.map_err(|_|bad("Dashboard SLA unavailable"))??))
 }
 
 #[derive(Deserialize)]pub(super) struct SlaFilter{#[serde(default)]offset:usize,#[serde(default)]overdue:bool}
