@@ -34,8 +34,8 @@ function send(method,params={},session){
     child.stdio[3].write(JSON.stringify({id:n,method,params,...(session?{sessionId:session}:{})})+'\0');
   });
 }
-async function evaluate(expression){
-  const out=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true},sessionId);
+async function evaluate(expression,userGesture=false){
+  const out=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true,userGesture},sessionId);
   if(out.exceptionDetails)throw Error(out.exceptionDetails.exception?.description||out.exceptionDetails.text);
   return out.result.value;
 }
@@ -123,6 +123,12 @@ function kpi(label,value){return "[...document.querySelectorAll('#mosaic-kpis .s
   assert.equal(await evaluate("getComputedStyle(document.querySelector('.infraskop-logo')).color"),'rgb(233, 241, 251)');
   await evaluate("document.getElementById('overview-tab').click()");
   await wait(kpi('Управляемые устройства','2'),'return overview');
+  if(await evaluate("document.fullscreenEnabled&&typeof document.getElementById('overview-view').requestFullscreen==='function'")){
+    await evaluate("document.getElementById('soc-fullscreen').click()",true);
+    await wait("document.fullscreenElement===document.getElementById('overview-view')&&document.getElementById('soc-fullscreen').getAttribute('aria-pressed')==='true'",'SOC fullscreen');
+    await evaluate("document.getElementById('soc-fullscreen').click()",true);
+    await wait("document.fullscreenElement===null&&document.getElementById('soc-fullscreen').getAttribute('aria-pressed')==='false'",'exit SOC fullscreen');
+  }else assert.equal(await evaluate("document.getElementById('soc-fullscreen').disabled"),true);
   await choose('soc-history-period','24h');
   await wait("document.querySelectorAll('#soc-history tbody tr').length===24",'hourly history');
   await choose('soc-history-period','90d');
