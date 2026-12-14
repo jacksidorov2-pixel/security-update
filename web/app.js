@@ -1025,7 +1025,7 @@ function syncSocScopeOptions(){
   }
 }
 function stopMosaic(){mosaicRequest?.abort();mosaicRequest=null}
-function resetMosaic(){stopMosaic();mosaicPayload=null;mosaicOffset=0;mosaicError='';mosaicRenderKey='';mosaicFleetTime=null;$('mosaic-kpis').replaceChildren();$('mosaic-groups').replaceChildren();$('soc-distributions').replaceChildren();$('mosaic-status').textContent='Ожидание данных';for(const id of Object.values(socScopeControls))$(id).value='';$('mosaic-priority').value='';$('mosaic-signal').value='';syncSocScopeOptions()}
+function resetMosaic(){stopMosaic();mosaicPayload=null;mosaicOffset=0;mosaicError='';mosaicRenderKey='';mosaicFleetTime=null;$('mosaic-kpis').replaceChildren();$('mosaic-groups').replaceChildren();$('soc-distributions').replaceChildren();$('mosaic-status').textContent='Ожидание данных';for(const id of Object.values(socScopeControls))$(id).value='';$('mosaic-priority').value='';$('mosaic-signal').value='';for(const [id,base] of [['soc-scope-env',[['','Все окружения']]],['soc-scope-group',[['','Все группы'],['none','Без группы']]]]){const select=$(id);delete select.dataset.options;select.replaceChildren(...base.map(([k,label])=>{const o=el('option','',label);o.value=k;return o}));}}
 function mosaicModel(fleet,payload,mode,os,signal,serverTime){
   const evidence=new Map((payload?.devices||[]).map(x=>[x.id,x]));
   return fleet.filter(d=>!d.revoked&&(!os||d.platform===os)).map(d=>{
@@ -1144,7 +1144,7 @@ $('mosaic-next').addEventListener('click',()=>{mosaicOffset+=MOSAIC_PAGE;renderM
 
 const socActions={
 'device.enroll':'Регистрация устройства','device.auto_enroll':'Автоматическая регистрация','device.approve':'Регистрация одобрена','device.revoke':'Регистрация отозвана','device.hostname.changed':'Имя устройства изменено','device.role.change':'Роль изменена','device.role.detected':'Роль определена',
-'dashboard.offline':'Потеря связи','dashboard.online':'Связь восстановлена','dashboard.reboot_required':'Требуется перезагрузка','dashboard.reboot_cleared':'Признак перезагрузки снят','dashboard.cve.observed':'Впервые обнаружены подтверждённые CVE',
+'dashboard.offline':'Потеря связи','dashboard.online':'Связь восстановлена','dashboard.reboot_required':'Требуется перезагрузка','dashboard.reboot_cleared':'Признак перезагрузки снят','dashboard.cve.observed':'Впервые обнаружены подтверждённые CVE','dashboard.policy.no_longer_matched':'CVE перестали совпадать в текущей политике',
 'job.create':'Задание создано','job.result':'Результат сканирования','job.cancel':'Задание отменено','patch.approve':'Обновление одобрено','patch.extend':'Поручение расширено','patch.defer':'Ответ сотрудника','patch.claim':'Установка начата','patch.result':'Результат обновления','patch.cancel':'Обновление отменено','patch.apple.verified':'Обновление Apple подтверждено','patch.store.verified':'Версия App Store проверена',
 'release.approve':'Обновление агента назначено','release.report':'Результат обновления агента','release.verified':'Версия агента подтверждена','release.version_mismatch':'Несовпадение версии агента','release.cancel':'Обновление агента отменено',
 'managed.remove.queue':'Удаление агента назначено','managed.remove.claim':'Удаление начато','managed.remove.cancel':'Удаление отменено','managed.remove.review':'Удаление требует проверки','managed.remove.core_report':'Основные компоненты удалены','managed.remove.cleanup_report':'Удаление подтверждено'
@@ -1188,7 +1188,7 @@ function renderSocEvents(data){
     const t=el('time','',time(ev.ts)),body=el('div'),status=labels[ev.data?.status]||socStatuses[ev.data?.status]||'';
     body.append(el('strong','',socActions[ev.action]||'Событие'),el('small','',ev.label||ev.device_id));
     if(status)body.append(el('small','',status));
-    if(ev.action==='dashboard.cve.observed')body.append(el('small','',String(ev.data?.count??'—')+' CVE'+(ev.data?.examples?.length?' · '+ev.data.examples.join(', '):'')));
+    if(['dashboard.cve.observed','dashboard.policy.no_longer_matched'].includes(ev.action))body.append(el('small','',String(ev.data?.count??'—')+' CVE'+(ev.data?.examples?.length?' · '+ev.data.examples.join(', '):'')));
     const target=socEventTarget(ev);
     if(target)body.append(button('Открыть устройство',()=>{setSection(roleSection(target.d),false);tab=target.section;void select(target.d.id,false)}));
     root.append(add(el('article','soc-event'),t,body));
