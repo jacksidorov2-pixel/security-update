@@ -141,7 +141,7 @@ async fn enroll(State(s):State<App>,h:HeaderMap,Json(r):Json<EnrollmentRequest>)
         !valid_text(&r.hostname,253)||!valid_text(&r.os_version,200)||!valid_text(&r.arch,32)||!valid_text(&r.agent_version,40)||
         r.username.as_ref().is_some_and(|x|!valid_text(x,160))||r.hardware_uuid.as_ref().is_some_and(|x|Uuid::parse_str(x).is_err()){return Err(bad("invalid enrollment request"))}
     let mut c=db(&s)?;let tx=c.transaction()?;
-    if tx.query_row("SELECT EXISTS(SELECT 1 FROM deleted_devices WHERE device_id=?1 OR token_hash=?2)",params![r.device_id,token.as_slice()],|row|row.get::<_,bool>(0))?{
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM deleted_devices WHERE device_id=?1 OR token_hash=?2) OR EXISTS(SELECT 1 FROM retired_device_credentials WHERE token_hash=?2)",params![r.device_id,token.as_slice()],|row|row.get::<_,bool>(0))?{
         return Err(conflict("deleted device identity cannot be reused"))
     }
     let existing:Option<(Vec<u8>,i64,Option<String>)>=tx.query_row("SELECT token_hash,revoked,(SELECT state FROM enrollments WHERE device_id=devices.id) FROM devices WHERE id=?1",[&r.device_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
@@ -220,6 +220,7 @@ fn agent_routes()->Router<App>{
         .route("/install/binary/{sha}",get(install_api::binary))
         .route("/install/binary/{sha}/xz",get(install_api::compressed))
         .route("/api/v1/enroll",post(enroll).layer(DefaultBodyLimit::max(16*1024)))
+        .route("/api/v1/rebind",post(registration::rebind).layer(DefaultBodyLimit::max(16*1024)))
         .route("/api/v1/agent/{id}/status",get(agent_status))
         .route("/api/v1/agent/{id}/inventory",post(submit_inventory))
         .route("/api/v1/agent/{id}/poll",post(poll))
@@ -271,6 +272,7 @@ fn operator_routes()->Router<App>{
         .route("/api/v1/admin/devices/{id}/revoke",post(revoke))
         .route("/api/v1/admin/devices/{id}/revoke-compromised",post(registration::revoke_compromised))
         .route("/api/v1/admin/devices/{id}/restore",post(registration::restore))
+        .route("/api/v1/admin/devices/{id}/rebind-permits",post(registration::issue_rebind))
         .route("/api/v1/admin/devices/{id}/archive",post(device_lifecycle::archive))
         .route("/api/v1/admin/devices/{id}/unarchive",post(device_lifecycle::unarchive))
         .route("/api/v1/admin/devices/{id}/delete",post(device_lifecycle::delete))

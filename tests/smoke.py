@@ -494,6 +494,47 @@ with tempfile.TemporaryDirectory() as work:
         call(cr+'/revoke',ADMIN,{})
         call(cr+'/restore',ADMIN,{'confirmation':cid,'credentials_safe':True},status=409)
         call(ca+'/status',compromised['token'],status=401)
+        # A scoped, short-lived permit replaces compromised credentials on the
+        # existing record. It never authorizes inventory, jobs or a new ID.
+        old_token=compromised['token'];new_token=uuid.uuid4().hex+uuid.uuid4().hex
+        rebind_payload={'device_id':cid,'token':new_token,'platform':'linux','hostname':'COMPROMISED-REBIND','os_version':'Ubuntu','arch':'x86_64','agent_version':'0.8.33','username':'employee','hardware_uuid':None}
+        permit_body={'confirmation':cid,'reason':'Verified recovery after credential compromise','ttl_minutes':15}
+        call(cr+'/rebind-permits',old_token,permit_body,status=401)
+        call(cr+'/rebind-permits',ADMIN,{**permit_body,'confirmation':'wrong'},status=400)
+        first=call(cr+'/rebind-permits',ADMIN,permit_body)['permit']
+        second=call(cr+'/rebind-permits',ADMIN,permit_body)['permit']
+        call('/api/v1/rebind',first,rebind_payload,status=403)
+        call('/api/v1/rebind',second,{**rebind_payload,'platform':'macos'},status=409)
+        rebound=call('/api/v1/rebind',second,rebind_payload)
+        assert rebound['device_id']==cid and rebound['approval']=='approved' and rebound['awaiting_inventory']
+        assert call('/api/v1/rebind',second,rebind_payload)['duplicate']
+        call('/api/v1/rebind',second,{**rebind_payload,'token':uuid.uuid4().hex+uuid.uuid4().hex},status=409)
+        call(ca+'/status',old_token,status=401)
+        assert call(ca+'/status',new_token)['approval']=='approved'
+        rebound_detail=call(cr,ADMIN)
+        assert rebound_detail['device']['id']==cid and rebound_detail['device']['restore_pending_inventory']
+        retired_key=call(kp,ADMIN,{'label':'Retired credential guard','ttl_minutes':60,'max_uses':1})['key']
+        call('/api/v1/enroll',retired_key,{**rebind_payload,'device_id':str(uuid.uuid4()),'token':old_token},status=409)
+        with sqlite3.connect(Path(work)/'test.db') as db:
+            assert db.execute('SELECT count(*) FROM retired_device_credentials WHERE device_id=?',(cid,)).fetchone()[0]==1
+            assert db.execute('PRAGMA foreign_key_check').fetchall()==[]
+        assert any(e['action']=='device.rebind' and e['device_id']==cid for e in call('/api/v1/admin/audit',ADMIN)['events'])
+        print('PASS: one-time secure rebind, atomic token rotation, retired credential guard, replay idempotence and preserved identity',flush=True)
+        if os.getuid()!=0:
+            cli_record=call(ap,ADMIN,{'label':'REBIND-CLI','platform':'linux'})
+            cli_id=cli_record['device_id'];cli_old=cli_record['token'];cli_route=ap+'/'+cli_id
+            cli_cfg=Path(work)/'rebind-agent.json';cli_permit=Path(work)/'rebind-permit'
+            cli_cfg.write_text(json.dumps({'server':base,'device_id':cli_id,'token':cli_old,'interval_seconds':60,'inventory_interval_seconds':3600,'allow_local_http':True,'updater_path':None,'ca_certificate':None,'updater_public_key':None,'macos_app_store_catalog':True}));cli_cfg.chmod(0o600)
+            call(cli_route+'/revoke-compromised',ADMIN,{'confirmation':cli_id})
+            cli_secret=call(cli_route+'/rebind-permits',ADMIN,{'confirmation':cli_id,'reason':'CLI atomic replacement test','ttl_minutes':15})['permit']
+            cli_permit.write_text(cli_secret);cli_permit.chmod(0o600)
+            cli_args=['target/debug/isec-agent','rebind','--server',base,'--allow-local-http','--device-id',cli_id,'--config',str(cli_cfg),'--permit-file',str(cli_permit),'--replace-existing',cli_id,'--defer-inventory']
+            subprocess.run(cli_args,check=True,timeout=60)
+            replaced=json.loads(cli_cfg.read_text())
+            assert replaced['device_id']==cli_id and replaced['token']!=cli_old and not Path(str(cli_cfg)+'.rebind-pending').exists()
+            call('/api/v1/agent/'+cli_id+'/status',cli_old,status=401)
+            assert call('/api/v1/agent/'+cli_id+'/status',replaced['token'])['approval']=='approved'
+            cli_permit.unlink()
         # Pending approval cannot be elevated through restoration.
         pk=call(kp,ADMIN,{'label':'Pending restore','ttl_minutes':60,'max_uses':1})
         pid=str(uuid.uuid4());pt=uuid.uuid4().hex+uuid.uuid4().hex
