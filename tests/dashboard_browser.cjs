@@ -76,7 +76,7 @@ function kpi(label,value){return "[...document.querySelectorAll('#mosaic-kpis .s
   await evaluate("document.getElementById('devices-tab').click()");
   await wait("!document.getElementById('workstations-view').hidden&&location.hash==='#devices/workstations'",'devices default');
   await evaluate("document.getElementById('filter').value='Manual';document.getElementById('filter').dispatchEvent(new Event('input'))");
-  await wait("document.querySelectorAll('#device-rows tr').length===1",'workstation filter');
+  await wait("document.querySelectorAll('#device-rows tr').length===1&&document.querySelector('#device-rows tr .device-name')?.textContent==='Manual Linux'",'workstation filter selects the distinct reported hostname');
   await evaluate("document.querySelector('#device-rows tr').click()");
   await wait("document.querySelectorAll('#detail .registration-fields dt').length===4",'visible registration');
   assert.equal(await evaluate("document.querySelector('#detail .registration-summary').closest('details')===null"),true);
@@ -120,8 +120,8 @@ function kpi(label,value){return "[...document.querySelectorAll('#mosaic-kpis .s
   await wait("document.getElementById('dashboard').hidden&&document.getElementById('mosaic-kpis').childElementCount===0&&document.getElementById('soc-history').childElementCount===0",'logout clears dashboard');
   assert.equal(await evaluate("document.getElementById('soc-scope-group').options.length"),2);
   assert.deepEqual(exceptions,[]);
-  await send('Page.navigate',{url:base+'/#software/vulnerabilities'},sessionId);
-  await wait("document.readyState==='complete'&&document.getElementById('login-form')",'direct-link login');
+  await send('Page.navigate',{url:base+'/?navigation-test=1#software/vulnerabilities'},sessionId);
+  await wait("location.search==='?navigation-test=1'&&document.readyState==='complete'&&document.getElementById('login-form')&&!document.getElementById('login').hidden",'direct-link login after full navigation');
   assert.equal(await evaluate("document.documentElement.dataset.theme"),'light');
   await evaluate("document.getElementById('token').value="+JSON.stringify(admin)+";document.getElementById('login-form').requestSubmit()");
   await wait("!document.getElementById('vulnerabilities-view').hidden&&location.hash==='#software/vulnerabilities'",'direct link after login');
