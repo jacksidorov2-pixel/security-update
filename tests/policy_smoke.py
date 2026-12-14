@@ -139,6 +139,13 @@ with tempfile.TemporaryDirectory() as work:
         wait_for(remaining)
         assert call(gp+'/sla?overdue=true')['total']==0
         sla=call(dashboard);assert sla['open_pairs']==4 and sla['overdue_pairs']==0,sla
+        history='/api/v1/admin/dashboard/history'
+        call(history,None,status=401);call(history,key,status=401);call(history+'?period=1y',status=400)
+        for period,buckets in [('24h',24),('7d',7),('30d',30),('90d',90)]:
+            chart=call(history+'?period='+period);assert chart['timezone']=='UTC' and len(chart['items'])==buckets,chart
+        assert sum((r['events'] or {}).get('policy_no_longer_matched_pairs',0) for r in chart['items'])==1,chart
+        assert sum((r['events'] or {}).get('review_reports',0) for r in chart['items'])>=1,chart
+
         # Manual update remains possible for protected packages.
         manual=call(devpatch,body={'updates':[{'name':'openvpn:amd64','installed':'1.0','target':'2.0'}]})
         assert manual['status']=='awaiting_user'
