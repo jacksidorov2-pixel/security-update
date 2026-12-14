@@ -39,38 +39,13 @@ gpg --armor --export "$FPR" >/tmp/isec-zypper-key.asc
 rpm --import /tmp/isec-zypper-key.asc
 TOP=/tmp/isec-rpmbuild
 mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS,BUILDROOT} /tmp/isec-zypper-repo /tmp/isec-old-repos
-build_rpm() {
-  local name="$1" version="$2" requirements="${3:-}"
-  cat >"$TOP/SPECS/demo.spec" <<SPEC
-Name: $name
-Version: $version
-Release: 1
-Epoch: 1
-Vendor: ISEC CI
-Summary: Disposable Zypper catalogue fixture
-License: MIT
-BuildArch: noarch
-$requirements
-%description
-Test data only; never shipped.
-%install
-mkdir -p %{buildroot}/usr/share/$name
-echo $version > %{buildroot}/usr/share/$name/version
-%files
-/usr/share/$name/version
-SPEC
-  rpmbuild -bb --define "_topdir $TOP" "$TOP/SPECS/demo.spec"
-  local rpmfile="$TOP/RPMS/noarch/$name-$version-1.noarch.rpm"
+test -d /prebuilt-rpms
+cp /prebuilt-rpms/*.rpm "$TOP/RPMS/noarch/"
+test "$(find "$TOP/RPMS/noarch" -maxdepth 1 -name '*.rpm' | wc -l)" -eq 7
+for rpmfile in "$TOP"/RPMS/noarch/*.rpm; do
   rpmsign --define "_openpgp_sign gpg" --define "_openpgp_sign_id $FPR" --define "_gpg_name $FPR" --addsign "$rpmfile"
   rpm -K "$rpmfile"
-}
-build_rpm isec-ci-zypper 1.9
-build_rpm isec-ci-zypper 1.10 $'Requires: isec-ci-zypper-dep >= 1:2.0-1\nRequires: isec-ci-zypper-new = 1:1.0-1'
-build_rpm isec-ci-zypper-dep 1.0
-build_rpm isec-ci-zypper-dep 2.0
-build_rpm isec-ci-zypper-new 1.0
-build_rpm isec-ci-zypper-unrelated 1.0
-build_rpm isec-ci-zypper-unrelated 2.0
+done
 rpm -i "$TOP/RPMS/noarch/isec-ci-zypper-1.9-1.noarch.rpm" "$TOP/RPMS/noarch/isec-ci-zypper-dep-1.0-1.noarch.rpm" "$TOP/RPMS/noarch/isec-ci-zypper-unrelated-1.0-1.noarch.rpm"
 cp "$TOP/RPMS/noarch/isec-ci-zypper-1.10-1.noarch.rpm" "$TOP/RPMS/noarch/isec-ci-zypper-dep-2.0-1.noarch.rpm" "$TOP/RPMS/noarch/isec-ci-zypper-new-1.0-1.noarch.rpm" "$TOP/RPMS/noarch/isec-ci-zypper-unrelated-2.0-1.noarch.rpm" /tmp/isec-zypper-repo/
 createrepo_c /tmp/isec-zypper-repo
