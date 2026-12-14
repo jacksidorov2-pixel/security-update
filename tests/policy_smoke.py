@@ -38,6 +38,13 @@ with tempfile.TemporaryDirectory() as work:
                 if call('/healthz')['status']=='ok':break
             except OSError:time.sleep(.1)
         else:raise AssertionError('server did not start')
+        # The sampler must persist independently of an operator visiting Dashboard.
+        def history_saved():
+            with sqlite3.connect(dbpath) as db:
+                return db.execute('SELECT count(*) FROM dashboard_history').fetchone()[0]
+        wait_for(history_saved)
+        initial=call('/api/v1/admin/dashboard/history?period=24h')
+        assert any(r['observed_at'] is not None for r in initial['items']),initial
         ap='/api/v1/admin/devices';pp='/api/v1/admin/policies'
         a=call(ap,body={'label':'Policy Linux','platform':'linux'});b=call(ap,body={'label':'Manual Linux','platform':'linux'})
         id=a['device_id'];key=a['token'];agent='/api/v1/agent/'+id
