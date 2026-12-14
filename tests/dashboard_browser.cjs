@@ -133,6 +133,19 @@ function kpi(label,value){return "[...document.querySelectorAll('#mosaic-kpis .s
   await wait("document.querySelectorAll('#soc-history tbody tr').length===24",'hourly history');
   await choose('soc-history-period','90d');
   await wait("document.querySelectorAll('#soc-history tbody tr').length===90",'daily history');
+  // Customize real existing widgets without changing data, then persist only layout.
+  await evaluate("document.getElementById('layout-configure').click()");
+  assert.equal(await evaluate("document.querySelectorAll('#layout-grid .layout-widget').length"),10);
+  await evaluate("document.querySelector('[data-widget=events] button[aria-label^=Выше]').click()");
+  assert.equal(await evaluate("[...document.getElementById('layout-grid').children].map(x=>x.dataset.widget).indexOf('events')"),4);
+  await evaluate("(()=>{const w=document.querySelector('[data-widget=apps]');const s=w.querySelector('select');s.value='half';s.dispatchEvent(new Event('change'));w.querySelector('.layout-tools button:last-child').click()})()");
+  assert.equal(await evaluate("document.querySelector('[data-widget=apps]').dataset.suppressed"),'true');
+  await evaluate("document.getElementById('layout-cancel').click()");
+  assert.equal(await evaluate("document.getElementById('layout-grid').hidden"),true);
+  await evaluate("document.getElementById('layout-configure').click();document.querySelector('[data-widget=events] button[aria-label^=Выше]').click();document.querySelector('[data-widget=apps] .layout-tools button:last-child').click();document.getElementById('layout-save').click()");
+  assert.equal(await evaluate("document.querySelector('[data-widget=apps]').hidden"),true);
+  assert.equal(await evaluate("JSON.parse(localStorage.getItem('infraskop.dashboard.layout.v1')).widgets.find(x=>x.id==='apps').hidden"),true);
+  assert.equal(await evaluate("Object.keys(JSON.parse(localStorage.getItem('infraskop.dashboard.layout.v1'))).sort().join(',')"),'version,widgets');
   await send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:false},sessionId);
   await pause(250);
   const widths=await evaluate("(()=>{const e=document.getElementById('overview-view');return {client:e.clientWidth,scroll:e.scrollWidth,viewport:document.documentElement.clientWidth}})()");
@@ -151,9 +164,14 @@ function kpi(label,value){return "[...document.querySelectorAll('#mosaic-kpis .s
   await wait("location.search==='?navigation-test=1'&&document.readyState==='complete'&&document.getElementById('login-form')&&!document.getElementById('login').hidden",'direct-link login after full navigation');
   assert.equal(await evaluate("document.documentElement.dataset.theme"),'light');
   assert.equal(await evaluate("document.documentElement.dataset.motion"),'off');
+  assert.equal(await evaluate("document.querySelector('[data-widget=apps]').hidden"),true);
+  assert.equal(await evaluate("[...document.getElementById('layout-grid').children].map(x=>x.dataset.widget).indexOf('events')"),4);
   await evaluate("document.getElementById('token').value="+JSON.stringify(admin)+";document.getElementById('login-form').requestSubmit()");
   await wait("!document.getElementById('vulnerabilities-view').hidden&&location.hash==='#software/vulnerabilities'",'direct link after login');
   assert.equal(await evaluate("document.getElementById('cve-search').value"),'');
+  await evaluate("document.getElementById('overview-tab').click();document.getElementById('layout-configure').click();document.getElementById('layout-reset').click();document.getElementById('layout-save').click()");
+  assert.equal(await evaluate("document.getElementById('layout-grid').hidden"),true);
+  assert.equal(await evaluate("document.getElementById('mosaic-kpis').parentElement.id"),'overview-view');
   assert.deepEqual(exceptions,[]);
   console.log('PASS: real Chromium login, scope, grouped navigation, registration, theme persistence, direct links, history, pulse, approved brand motion, mobile and logout');
 })().catch(err=>{console.error(err.message);process.exitCode=1}).finally(async()=>{

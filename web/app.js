@@ -1544,3 +1544,106 @@ function syncFullscreen(){const on=document.fullscreenElement===fullscreenView;f
 fullscreenButton.disabled=!document.fullscreenEnabled||typeof fullscreenView.requestFullscreen!=='function';
 fullscreenButton.addEventListener('click',async()=>{try{if(document.fullscreenElement===fullscreenView)await document.exitFullscreen();else await fullscreenView.requestFullscreen()}catch(err){error(err)}});
 document.addEventListener('fullscreenchange',syncFullscreen);syncFullscreen();
+
+
+// Versioned local dashboard preferences. Only fixed widget identifiers, sizes
+// and visibility are persisted; neither credentials nor operational data.
+function initDashboardLayout(){
+  const root=$('overview-view'),key='infraskop.dashboard.layout.v1';
+  const catalog=[
+    ['kpi','Показатели', '#mosaic-kpis','full'],
+    ['pulse','Пульс инфраструктуры','#risk-pulse','full',true],
+    ['coverage','Покрытие и критичность','.soc-distribution','full'],
+    ['states','Состояние инфраструктуры','[aria-label="Распределение состояний"]','full'],
+    ['priority','Оперативные приоритеты','[aria-label="Приоритеты"]','half'],
+    ['events','Лента событий','[aria-label="Лента событий"]','half'],
+    ['sla','Сроки устранения · SLA','[aria-label="SLA"]','third'],
+    ['apps','Затронутое ПО','[aria-label="Приложения и пакеты"]','third'],
+    ['sources','Источники данных','.soc-source-panel','third'],
+    ['history','Динамика безопасности','.soc-history-panel','full']
+  ];
+  const sizes=['full','half','third'],defaults=()=>catalog.map(([id,,,size])=>({id,size,hidden:false}));
+  function normalize(raw){
+    const baseline=defaults(),known=new Map(baseline.map(x=>[x.id,x]));
+    if(raw?.version!==1||!Array.isArray(raw.widgets)||raw.widgets.length>64)return baseline;
+    const out=[],seen=new Set();
+    for(const entry of raw.widgets){
+      if(!entry||!known.has(entry.id)||seen.has(entry.id))continue;
+      const base=known.get(entry.id);seen.add(entry.id);
+      out.push({id:base.id,size:sizes.includes(entry.size)?entry.size:base.size,hidden:entry.id!=='pulse'&&entry.hidden===true});
+    }
+    return out.concat(baseline.filter(x=>!seen.has(x.id)));
+  }
+  function load(){try{return normalize(JSON.parse(localStorage.getItem(key)))}catch{return defaults()}}
+  let saved=load(),draft=null,dragged=null;
+  const widgets=new Map(),rows=[...root.querySelectorAll('.soc-operational')];
+  const grid=el('div','layout-grid');grid.id='layout-grid';grid.hidden=true;
+  const first=$('mosaic-kpis');first.before(grid);
+  const status=$('layout-status'),editor=$('layout-editor'),configure=$('layout-configure');
+  function announce(s){status.textContent=s}
+  function move(id,to){
+    if(!draft)return;
+    const from=draft.findIndex(x=>x.id===id);
+    if(from<0||to<0||to>=draft.length||from===to)return;
+    const [item]=draft.splice(from,1);draft.splice(to,0,item);apply();
+    announce(widgets.get(id).label+' · позиция '+(to+1)+' из '+draft.length);
+  }
+  for(const [id,label,selector,,required] of catalog){
+    const node=root.querySelector(selector);
+    if(!node)throw Error('Missing dashboard widget '+id);
+    const anchor=document.createComment('layout:'+id);node.before(anchor);
+    const wrap=el('div','layout-widget');wrap.dataset.widget=id;
+    const tools=el('div','layout-tools');tools.hidden=true;
+    const handle=button('⠿ '+label,()=>{},'ghost layout-handle');
+    handle.draggable=true;handle.setAttribute('aria-label','Перетащить '+label);
+    handle.title='Перетащите блок мышью или используйте стрелки';
+    handle.addEventListener('dragstart',e=>{if(!draft){e.preventDefault();return}dragged=id;e.dataTransfer.setData('text/plain',id);e.dataTransfer.effectAllowed='move'});
+    handle.addEventListener('dragend',()=>{dragged=null;for(const w of widgets.values())w.wrap.classList.remove('layout-target')});
+    wrap.addEventListener('dragover',e=>{if(draft&&dragged&&dragged!==id){e.preventDefault();e.dataTransfer.dropEffect='move';wrap.classList.add('layout-target')}});
+    wrap.addEventListener('dragleave',e=>{if(!wrap.contains(e.relatedTarget))wrap.classList.remove('layout-target')});
+    wrap.addEventListener('drop',e=>{wrap.classList.remove('layout-target');if(!draft||!dragged)return;e.preventDefault();const source=dragged;dragged=null;move(source,draft.findIndex(x=>x.id===id))});
+    const up=button('↑',()=>{move(id,draft.findIndex(x=>x.id===id)-1);(up.disabled?down:up).focus()}),
+      down=button('↓',()=>{move(id,draft.findIndex(x=>x.id===id)+1);(down.disabled?up:down).focus()});
+    up.setAttribute('aria-label','Выше: '+label);down.setAttribute('aria-label','Ниже: '+label);
+    const size=el('select');size.setAttribute('aria-label','Ширина: '+label);
+    for(const [value,name] of [['full','На всю ширину'],['half','Половина'],['third','Треть']]){const opt=el('option','',name);opt.value=value;size.append(opt)}
+    size.addEventListener('change',()=>{if(draft){draft.find(x=>x.id===id).size=size.value;apply();size.focus()}});
+    const visibility=button('Скрыть',()=>{if(draft&&!required){const x=draft.find(x=>x.id===id);x.hidden=!x.hidden;apply();visibility.focus()}});
+    visibility.disabled=!!required;visibility.title=required?'Пульс содержит общие настройки периода и полноэкранного режима':'';
+    tools.append(handle,up,down,size,visibility);wrap.append(tools);
+    widgets.set(id,{label,node,anchor,wrap,tools,up,down,size,visibility});
+  }
+  function apply(){
+    const layout=draft||saved,editing=!!draft,standard=!editing&&JSON.stringify(saved)===JSON.stringify(defaults());
+    editor.hidden=!editing;configure.hidden=editing;configure.setAttribute('aria-expanded',String(editing));
+    grid.hidden=standard;
+    for(const row of rows){row.classList.add('layout-original');row.hidden=!standard}
+    if(standard){
+      for(const w of widgets.values()){w.anchor.after(w.node);w.node.hidden=false;w.tools.hidden=true;w.wrap.hidden=true}
+      return;
+    }
+    for(const [i,item] of layout.entries()){
+      const w=widgets.get(item.id);
+      w.wrap.dataset.size=item.size;w.wrap.dataset.suppressed=String(item.hidden);
+      w.wrap.hidden=!editing&&item.hidden;w.node.hidden=item.hidden;
+      w.tools.hidden=!editing;w.up.disabled=i===0;w.down.disabled=i===layout.length-1;
+      w.size.value=item.size;w.visibility.textContent=item.hidden?'Вернуть':'Скрыть';
+      if(w.node.parentNode!==w.wrap)w.wrap.append(w.node);
+      // Avoid moving a focused block unless its position actually changes.
+      if(grid.children[i]!==w.wrap)grid.insertBefore(w.wrap,grid.children[i]||null);
+    }
+  }
+  configure.addEventListener('click',()=>{draft=saved.map(x=>({...x}));apply();announce('Режим настройки. Изменения ещё не сохранены.');$('layout-save').focus()});
+  $('layout-save').addEventListener('click',()=>{
+    if(!draft)return;
+    try{localStorage.setItem(key,JSON.stringify({version:1,widgets:draft}))}
+    catch{announce('Не удалось сохранить раскладку в браузере. Изменения остаются в редакторе.');return}
+    saved=draft;draft=null;dragged=null;apply();announce('Раскладка сохранена в этом профиле браузера.');configure.focus();
+  });
+  function cancel(){if(!draft)return;draft=null;dragged=null;apply();announce('Несохранённые изменения отменены.')}
+  $('layout-cancel').addEventListener('click',()=>{cancel();configure.focus()});
+  $('layout-reset').addEventListener('click',()=>{if(draft){draft=defaults();apply();announce('Исходный макет выбран. Нажмите «Сохранить» для применения.')}});
+  $('logout').addEventListener('click',()=>{cancel();announce('')});
+  apply();
+}
+initDashboardLayout();

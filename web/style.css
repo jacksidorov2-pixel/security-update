@@ -118,3 +118,26 @@ body{background:var(--bg)}.top{height:auto;min-height:60px;padding:10px 24px}.lo
 @media(prefers-reduced-motion:reduce){.brand-node,.pulse-line{animation:none!important;opacity:1!important}.soc-spectrum-segment{transition:none!important}}
 
 :root[data-page-hidden="true"] .soc-spectrum-segment{transition:none!important}
+
+
+/* The stock dashboard remains unchanged until a layout is customized.
+   Only user-selected blocks participate in the adaptive 12-column grid. */
+.layout-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 16px}
+.layout-actions #layout-editor{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;width:100%}
+.layout-actions #layout-status{margin:0;font-size:12px}
+.layout-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:16px;align-items:start;margin-bottom:16px}
+.layout-grid[hidden],.layout-original[hidden],.layout-widget[hidden],.layout-tools[hidden],#layout-editor[hidden],#layout-configure[hidden],.layout-widget>[hidden]{display:none!important}
+.layout-widget{min-width:0;grid-column:span 12}
+.layout-widget[data-size="half"]{grid-column:span 6}
+.layout-widget[data-size="third"]{grid-column:span 4}
+.layout-widget>.soc-kpis,.layout-widget>.soc-panel,.layout-widget>.risk-pulse{margin:0;min-width:0}
+.layout-widget[data-size="third"]>.soc-kpis,.layout-widget[data-size="half"]>.soc-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+.layout-widget[data-size="third"] .soc-distribution-grid,.layout-widget[data-size="half"] .soc-distribution-grid{grid-template-columns:1fr}
+.layout-widget[data-size="third"] .pulse-stage,.layout-widget[data-size="half"] .pulse-stage{grid-template-columns:1fr}
+.layout-tools{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:6px;border:1px dashed var(--soc-line);border-radius:8px;margin-bottom:7px}
+.layout-tools .layout-handle{cursor:grab;flex:1 1 125px;text-align:left;overflow-wrap:anywhere;white-space:normal}
+.layout-tools select{max-width:100%;min-width:0}
+.layout-widget[data-suppressed="true"] .layout-tools{opacity:.8}
+.layout-target .layout-tools{outline:2px solid currentColor;outline-offset:2px}
+@media(max-width:1050px){.layout-widget[data-size="third"]{grid-column:span 6}}
+@media(max-width:720px){.layout-widget[data-size="half"],.layout-widget[data-size="third"]{grid-column:span 12}}
