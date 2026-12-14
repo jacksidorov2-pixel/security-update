@@ -554,6 +554,30 @@ with tempfile.TemporaryDirectory() as work:
         assert any(e['action']=='device.archive' and e['device_id']==aid for e in events)
         assert any(e['action']=='device.unarchive' and e['device_id']==aid for e in events)
         print('PASS: reversible archive, explicit active stop, preserved history, revoked return and unresolved-operation block',flush=True)
+        # Permanent record deletion is transactional and keeps a credential
+        # tombstone, so neither the old ID nor token can enroll again.
+        deleted=call(ap,ADMIN,{'label':'DELETE-PILOT','platform':'linux'})
+        xid=deleted['device_id'];xt=deleted['token'];xr=ap+'/'+xid;xa='/api/v1/agent/'+xid
+        call(xa+'/inventory',xt,snap);call(xr+'/jobs',ADMIN,{'kind':'scan'})
+        delete_body={'confirmation':xid,'reason':'Pilot record retired','stop_management':True,'agent_may_remain':True}
+        call(xr+'/delete',xt,delete_body,status=401)
+        call(xr+'/delete',ADMIN,{**delete_body,'confirmation':'wrong'},status=400)
+        call(xr+'/delete',ADMIN,{**delete_body,'agent_may_remain':False},status=400)
+        call(xr+'/delete',ADMIN,{**delete_body,'stop_management':False},status=409)
+        call(xr+'/delete',ADMIN,delete_body)
+        call(xr,ADMIN,status=404);call(xa+'/status',xt,status=401)
+        reuse_key=call(kp,ADMIN,{'label':'Deleted identity guard','ttl_minutes':60,'max_uses':3})['key']
+        reuse={'device_id':xid,'token':xt,'platform':'linux','hostname':'DELETED-REUSE','os_version':'Ubuntu','arch':'x86_64','agent_version':'0.8.32','username':'employee','hardware_uuid':None}
+        call('/api/v1/enroll',reuse_key,reuse,status=409)
+        call('/api/v1/enroll',reuse_key,{**reuse,'device_id':str(uuid.uuid4())},status=409)
+        call(br+'/delete',ADMIN,{'confirmation':bid,'reason':'Must review local work first','stop_management':True,'agent_may_remain':True},status=409)
+        events=call('/api/v1/admin/audit',ADMIN)['events']
+        deleted_events=[e for e in events if e['device_id']==xid]
+        assert len(deleted_events)==1 and deleted_events[0]['action']=='device.delete'
+        with sqlite3.connect(Path(work)/'test.db') as db:
+            assert db.execute('PRAGMA foreign_key_check').fetchall()==[]
+            assert db.execute('SELECT count(*) FROM deleted_devices WHERE device_id=?',(xid,)).fetchone()[0]==1
+        print('PASS: permanent transactional deletion, minimal audit, referential integrity and deleted credential tombstone',flush=True)
         print('PASS: enrollment keys, automatic registration, approval, CLI configuration, portal, authorization boundaries, isolated device credentials, inventory deltas, Ubuntu OSV, typed APT/Snap patch assignment, silent managed signed agent release flow, package reminders and consent, exact reports, audit and revocation')
     finally:
         p.terminate();p.wait(timeout=10)

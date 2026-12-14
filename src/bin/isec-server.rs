@@ -141,6 +141,9 @@ async fn enroll(State(s):State<App>,h:HeaderMap,Json(r):Json<EnrollmentRequest>)
         !valid_text(&r.hostname,253)||!valid_text(&r.os_version,200)||!valid_text(&r.arch,32)||!valid_text(&r.agent_version,40)||
         r.username.as_ref().is_some_and(|x|!valid_text(x,160))||r.hardware_uuid.as_ref().is_some_and(|x|Uuid::parse_str(x).is_err()){return Err(bad("invalid enrollment request"))}
     let mut c=db(&s)?;let tx=c.transaction()?;
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM deleted_devices WHERE device_id=?1 OR token_hash=?2)",params![r.device_id,token.as_slice()],|row|row.get::<_,bool>(0))?{
+        return Err(conflict("deleted device identity cannot be reused"))
+    }
     let existing:Option<(Vec<u8>,i64,Option<String>)>=tx.query_row("SELECT token_hash,revoked,(SELECT state FROM enrollments WHERE device_id=devices.id) FROM devices WHERE id=?1",[&r.device_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
     if let Some((hash,revoked,state))=existing{
         if revoked==0&&bool::from(token.as_slice().ct_eq(hash.as_slice())){if let Some(state)=state{return Ok(Json(json!({"device_id":r.device_id,"approval":state})))}}
@@ -269,6 +272,7 @@ fn operator_routes()->Router<App>{
         .route("/api/v1/admin/devices/{id}/restore",post(registration::restore))
         .route("/api/v1/admin/devices/{id}/archive",post(device_lifecycle::archive))
         .route("/api/v1/admin/devices/{id}/unarchive",post(device_lifecycle::unarchive))
+        .route("/api/v1/admin/devices/{id}/delete",post(device_lifecycle::delete))
         .route("/api/v1/admin/devices/{id}/role",post(roles::change))
         .route("/api/v1/admin/devices/{id}/server-plans",get(server_plans::list).post(server_plans::create))
         .route("/api/v1/admin/devices/{id}/server-plans/{job}/cancel",post(server_plans::cancel))
