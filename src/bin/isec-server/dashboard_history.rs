@@ -35,13 +35,14 @@ pub(super) async fn maintain(s:App){loop{
 #[derive(Deserialize)]pub(super) struct Filter{#[serde(default="default_period")]period:String}
 fn default_period()->String{"7d".into()}
 fn period(p:&str)->Option<(i64,i64)>{match p{"24h"=>Some((24,HOUR)),"7d"=>Some((7,DAY)),"30d"=>Some((30,DAY)),"90d"=>Some((90,DAY)),_=>None}}
-#[derive(Default)]struct Events{discovered:i64,no_longer_matched:i64,success:i64,failed:i64,review:i64,reboot:i64,other:i64}
+#[derive(Default)]struct Events{discovered:i64,no_longer_matched:i64,success:i64,failed:i64,review:i64,reboot:i64,other:i64,has_discovery:bool,has_cessation:bool,has_reports:bool}
 fn add_event(e:&mut Events,action:&str,detail:&str){
     if matches!(action,"dashboard.cve.observed"|"dashboard.policy.no_longer_matched"){
         let n=serde_json::from_str::<Value>(detail).ok().and_then(|v|v["count"].as_i64()).filter(|n|*n>0).unwrap_or(0);
-        if action=="dashboard.cve.observed"{e.discovered=e.discovered.saturating_add(n)}else{e.no_longer_matched=e.no_longer_matched.saturating_add(n)}
+        if action=="dashboard.cve.observed"{e.has_discovery=true;e.discovered=e.discovered.saturating_add(n)}else{e.has_cessation=true;e.no_longer_matched=e.no_longer_matched.saturating_add(n)}
         return
     }
+    e.has_reports=true;
     let status=if action=="patch.apple.verified"{"succeeded"}else{detail.rsplit_once(": ").map(|(_,status)|status).unwrap_or("")};
     match status{"succeeded"=>e.success+=1,"failed"=>e.failed+=1,"manual_review"=>e.review+=1,"reboot_required"|"installed_pending_restart"=>e.reboot+=1,_=>e.other+=1}
 }
@@ -49,12 +50,14 @@ fn list(c:&Connection,p:&str,t:i64)->Result<Value,ApiError>{
     let (n,step)=period(p).ok_or_else(||bad("invalid history period"))?;
     let start=bucket(t,step)-(n-1)*step;
     let mut snapshots=BTreeMap::<i64,(i64,Value,Value)>::new();
+    let mut sampled_hours=BTreeMap::<i64,usize>::new();
     {let mut q=c.prepare("SELECT observed_at,risk,sla FROM dashboard_history WHERE hour>=?1 AND observed_at<=?2 ORDER BY observed_at")?;
     for row in q.query_map(params![start,t],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?{
         let (ts,risk,sla)=row?;
         let risk:Value=serde_json::from_str(&risk).map_err(|_|bad("invalid stored risk history"))?;
         let sla:Value=serde_json::from_str(&sla).map_err(|_|bad("invalid stored SLA history"))?;
-        snapshots.insert(bucket(ts,step),(ts,risk,sla));
+        let slot=bucket(ts,step);*sampled_hours.entry(slot).or_default()+=1;
+        snapshots.insert(slot,(ts,risk,sla));
     }}
     let mut events=BTreeMap::<i64,Events>::new();
     {let mut q=c.prepare("SELECT ts,action,detail FROM audit WHERE ts>=?1 AND ts<=?2 AND action IN ('dashboard.cve.observed','dashboard.policy.no_longer_matched','patch.result','patch.apple.verified','patch.store.verified') ORDER BY ts,id")?;
@@ -70,8 +73,16 @@ fn list(c:&Connection,p:&str,t:i64)->Result<Value,ApiError>{
         let (observed_at,risk,sla)=snap.map_or((None,Value::Null,Value::Null),|(t,r,s)|(Some(t),r,s));
         // Audit event counts are observed lower bounds, not downtime coverage.
         // No events plus no actual sample is an unknown bucket, not zero.
-        let counts=if observed_at.is_some()||event.is_some(){let e=event.unwrap_or_default();json!({"first_observed_pairs":e.discovered,"policy_no_longer_matched_pairs":e.no_longer_matched,"successful_reports":e.success,"failed_reports":e.failed,"review_reports":e.review,"reboot_reports":e.reboot,"other_reports":e.other})}else{Value::Null};
-        rows.push(json!({"from":from,"to":(from+step).min(t),"observed_at":observed_at,"risk":risk,"sla":sla,"events":counts}));
+        let sampled=observed_at.is_some();
+        let counts=if sampled||event.is_some(){
+            let e=event.unwrap_or_default();
+            // An audit-only bucket with a report must not imply zero CVE
+            // observations, and vice versa. A sampled zero still means
+            // "no recorded event", not uninterrupted coverage.
+            json!({"first_observed_pairs":(sampled||e.has_discovery).then_some(e.discovered),"policy_no_longer_matched_pairs":(sampled||e.has_cessation).then_some(e.no_longer_matched),"successful_reports":(sampled||e.has_reports).then_some(e.success),"failed_reports":(sampled||e.has_reports).then_some(e.failed),"review_reports":(sampled||e.has_reports).then_some(e.review),"reboot_reports":(sampled||e.has_reports).then_some(e.reboot),"other_reports":(sampled||e.has_reports).then_some(e.other)})
+        }else{Value::Null};
+        let expected_hours=(bucket(t.min(from+step-1),HOUR)-from)/HOUR+1;
+        rows.push(json!({"from":from,"to":(from+step).min(t),"observed_at":observed_at,"observed_hours":sampled_hours.remove(&from).unwrap_or(0),"expected_hours":expected_hours,"risk":risk,"sla":sla,"events":counts}));
     }
     Ok(json!({"period":p,"bucket_seconds":step,"timezone":"UTC","first_retained_observation":first_observed,"server_time":t,"items":rows}))
 }
@@ -93,9 +104,9 @@ pub(super) async fn history(State(s):State<App>,h:HeaderMap,Query(f):Query<Filte
         c.execute("INSERT INTO audit(ts,actor,action,device_id,detail) VALUES(?1,'agent','patch.result','d','job: reboot_required'),(?1,'agent','patch.apple.verified','d','job'),(?1,'agent','patch.result','d','job2: failed'),(?1,'server','dashboard.cve.observed','d','{\"count\":3}')",[t-HOUR]).unwrap();
         let v=list(&c,"24h",t).unwrap();let rows=v["items"].as_array().unwrap();assert_eq!(rows.len(),24);
         assert_eq!(rows[21]["risk"]["confirmed_pairs"],7);assert!(rows[20]["risk"].is_null());assert!(rows[20]["events"].is_null());
-        assert!(rows[22]["risk"].is_null());assert_eq!(rows[22]["events"]["first_observed_pairs"],3);assert_eq!(rows[22]["events"]["successful_reports"],1);assert_eq!(rows[22]["events"]["failed_reports"],1);assert_eq!(rows[22]["events"]["reboot_reports"],1);
+        assert!(rows[22]["risk"].is_null());assert_eq!(rows[22]["events"]["first_observed_pairs"],3);assert_eq!(rows[22]["events"]["successful_reports"],1);assert_eq!(rows[22]["events"]["failed_reports"],1);assert_eq!(rows[22]["events"]["reboot_reports"],1);assert!(rows[22]["events"]["policy_no_longer_matched_pairs"].is_null());assert_eq!(rows[22]["observed_hours"],0);
         assert_eq!(rows[23]["risk"]["confirmed_pairs"],4);
-        let days=list(&c,"7d",t).unwrap();assert_eq!(days["items"][6]["risk"]["confirmed_pairs"],4);assert_eq!(days["items"][6]["events"]["successful_reports"],1);
+        let days=list(&c,"7d",t).unwrap();assert_eq!(days["items"][6]["risk"]["confirmed_pairs"],4);assert_eq!(days["items"][6]["events"]["successful_reports"],1);assert_eq!(days["items"][6]["observed_hours"],2);assert_eq!(days["items"][6]["expected_hours"],13);
         assert!(list(&c,"1y",t).is_err());
     }
     #[test]fn retention_prunes_only_samples(){
