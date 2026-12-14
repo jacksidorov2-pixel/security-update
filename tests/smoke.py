@@ -497,7 +497,7 @@ with tempfile.TemporaryDirectory() as work:
         # Pending approval cannot be elevated through restoration.
         pk=call(kp,ADMIN,{'label':'Pending restore','ttl_minutes':60,'max_uses':1})
         pid=str(uuid.uuid4());pt=uuid.uuid4().hex+uuid.uuid4().hex
-        pp=dict(payload,device_id=pid,token=pt)
+        pp={'device_id':pid,'token':pt,'platform':'linux','hostname':'PENDING-RESTORE','os_version':'Ubuntu','arch':'x86_64','agent_version':'0.2.0','username':'employee','hardware_uuid':None}
         call('/api/v1/enroll',pk['key'],pp)
         pr=ap+'/'+pid;pa='/api/v1/agent/'+pid
         call(pr+'/revoke',ADMIN,{})
