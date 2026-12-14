@@ -88,7 +88,14 @@ assert.equal(mosaicModel(fleet,payload,'risk','linux','kev',1001).map(x=>x.d.id)
 assert.equal(mosaicModel(fleet,payload,'risk','macos','kev',1001).length,0);
 const u=Object.fromEntries(mosaicModel(fleet,payload,'updates','','',1001).map(x=>[x.d.id,x.state]));
 assert.deepEqual(u,{a:'updates',b:'no_updates',c:'pending',e:'unknown'});
-assert.equal(mosaicModel(fleet,payload,'updates','linux','kev',90000)[0].state,'stale');
+assert.equal(mosaicModel(fleet,payload,'updates','linux','',90000)[0].state,'stale');
+assert.equal(mosaicModel(fleet,payload,'risk','linux','kev',90000).length,0);
+assert.equal(mosaicModel(fleet,payload,'risk','linux','',90000).find(x=>x.d.id==='a').state,'stale');
+assert.equal(scopeFleet(fleet,{role:'server',platform:'linux'}).map(x=>x.id).join(','),'a');
+assert.equal(scopeFleet([{...fleet[0],policy_group_id:'g',classification:{role:'server',environment:'prod'}}],{group:'g',environment:'prod'}).length,1);
+assert.equal(scopeFleet([{...fleet[0],policy_group_id:'g'}],{group:'none'}).length,0);
+assert.equal(sameScope({role:'server'},{role:'server',platform:''}),true);
+assert.equal(sameScope({role:'server'},{role:'workstation'}),false);
 assert.equal(mosaicModel(fleet,null,'risk','linux','',1001).find(x=>x.d.id==='a').state,'indexing');
 console.log('PASS: actual Risk Mosaic model, exact revision, pending/revoked, review, risk signals, stale and update mode');
 `,mosaicCtx);
@@ -114,7 +121,7 @@ console.log('PASS: current operational risk ordering excludes revoked, stale and
 `,socCtx);
 
 const analyticsCtx=vm.createContext({assert,console});
-vm.runInContext(slice('function socApplications(','function renderSocApplications(')+slice('function socSourceState(','function renderSocSources(')+`
+vm.runInContext(slice('function scopeCoherent(','function syncSocScopeOptions(')+slice('function socApplications(','function renderSocApplications(')+slice('function socSourceState(,'function renderSocSources(')+`
 const fleet=[{id:'a',approval:'approved',inventory_revision:2,inventory_at:1000}];
 const payload={devices:[{id:'a',revision:2,inventory_at:1000,counts:{confirmed:1}}],applications:{total_components:1,items:[]}};
 assert.equal(socApplications(fleet,payload,1001).total_components,1);
