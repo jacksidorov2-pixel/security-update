@@ -330,10 +330,14 @@ pub(super) fn dashboard_history_summary(s:&App)->Result<Value,ApiError>{
 fn dashboard_impl(s:&App,scope:&dashboard_scope::Scope)->Result<Value,ApiError>{
     // Read scope and device revisions together. Keep the existing shared
     // risk cache independent of the selected view.
-    let(devices,selected)={let c=db(s)?;(active_devices(&c)?,scope.ids(&c)?)};
+    let(devices,selected)={let mut c=db(s)?;let tx=c.transaction()?;let result=(active_devices(&tx)?,scope.ids(&tx)?);tx.commit()?;result};
+    dashboard_for_devices(s,scope,devices,selected,now())
+}
+// Shared calculation for legacy per-device API and compact overview. The
+// caller obtains membership and inventory metadata in the same DB snapshot.
+fn dashboard_for_devices(s:&App,scope:&dashboard_scope::Scope,devices:Vec<DeviceMeta>,selected:BTreeSet<String>,t:i64)->Result<Value,ApiError>{
     let snap=snapshot(s);let feed=stamp(s);
     let aggregate=list_aggregate(s,&snap,list_key(s,&snap,feed,devices));
-    let t=now();
     let mut rows=Vec::with_capacity(selected.len());
     let mut confirmed_unique=BTreeSet::new();let mut apps=BTreeMap::new();
     let mut pairs=0usize;let mut review=0u64;let mut affected=0usize;let mut incomplete=0usize;let mut evaluated=0usize;let mut partial_devices=0usize;
@@ -363,6 +367,95 @@ fn dashboard_impl(s:&App,scope:&dashboard_scope::Scope)->Result<Value,ApiError>{
     let known=evaluated>0;
     let severity_pairs=if known{json!({"critical":severity[0],"high":severity[1],"medium":severity[2],"low":severity[3],"unknown":severity[4]})}else{Value::Null};
     Ok(json!({"scope":scope,"devices":rows,"summary":{"approved_devices":selected.len(),"evaluated_devices":evaluated,"partial_devices":partial_devices,"affected_devices":known.then_some(affected),"confirmed_pairs":known.then_some(pairs),"unique_confirmed_cves":known.then_some(confirmed_unique.len()),"review_pairs":known.then_some(review),"severity_pairs":severity_pairs,"incomplete_devices":incomplete},"indexed_at":aggregate.indexed_at,"inventory_max_age_seconds":MOSAIC_MAX_AGE,"applications":if known{application_summary(apps)}else{Value::Null},"server_time":t}))
+}
+// Compact overview reads only the lightweight inventory summary and metadata.
+// No full inventory, enrollment JSON, CVE list or per-device risk row is sent.
+#[derive(Default,Deserialize)]
+#[serde(default,deny_unknown_fields)]
+pub(super) struct OverviewFilter{role:String,platform:String,environment:String,group:String,mode:String,priority:String,signal:String}
+impl OverviewFilter{
+    fn scope(&self)->dashboard_scope::Scope{dashboard_scope::Scope{role:self.role.clone(),platform:self.platform.clone(),environment:self.environment.clone(),group:self.group.clone()}}
+    fn validate(&self)->Result<(),ApiError>{
+        self.scope().validate()?;
+        if !matches!(self.mode.as_str(),""|"risk"|"updates")||!matches!(self.priority.as_str(),""|"p1"|"p2"|"p3"|"p4"|"unknown")||!matches!(self.signal.as_str(),""|"kev"|"exploit_epss"){return Err(bad("invalid overview display filter"))}Ok(())
+    }
+    fn mode(&self)->&str{if self.mode=="updates"{"updates"}else{"risk"}}
+}
+#[derive(Clone)]
+struct OverviewDevice{id:String,label:String,platform:String,role:String,approved:bool,inventory_at:Option<i64>,last_seen:Option<i64>,available:Option<u64>,active:bool,reboot:Option<bool>}
+fn overview_devices(c:&Connection,scope:&dashboard_scope::Scope)->Result<Vec<OverviewDevice>,ApiError>{
+    let mut q=c.prepare("SELECT d.id,COALESCE(json_extract(v.summary_json,'$.hostname'),d.label),d.platform,COALESCE(r.override_role,json_extract(r.automatic_json,'$.role'),'unknown'),COALESCE(e.state,'approved')='approved',d.inventory_at,d.last_seen,json_extract(v.summary_json,'$.available_count'),
+        (EXISTS(SELECT 1 FROM jobs WHERE device_id=d.id AND status IN ('queued','leased','running','awaiting_user')) OR EXISTS(SELECT 1 FROM patch_assignments WHERE device_id=d.id AND status IN ('awaiting_user','awaiting_operator','running','awaiting_store','reboot_required'))),
+        json_extract(v.summary_json,'$.reboot_required')
+        FROM devices d LEFT JOIN device_roles r ON r.device_id=d.id LEFT JOIN enrollments e ON e.device_id=d.id LEFT JOIN device_inventory_summary v ON v.device_id=d.id LEFT JOIN policy_members m ON m.device_id=d.id LEFT JOIN policy_groups g ON g.id=m.group_id AND g.archived=0
+        WHERE d.revoked=0 AND (?1='' OR COALESCE(r.override_role,json_extract(r.automatic_json,'$.role'),'unknown')=?1) AND (?2='' OR d.platform=?2) AND (?3='' OR COALESCE(r.environment,'')=?3) AND (?4='' OR (?4='none' AND g.id IS NULL) OR g.id=?4) ORDER BY d.id")?;
+    let rows=q.query_map(params![scope.role,scope.platform,scope.environment,scope.group],|r|Ok(OverviewDevice{id:r.get(0)?,label:r.get(1)?,platform:r.get(2)?,role:r.get(3)?,approved:r.get(4)?,inventory_at:r.get(5)?,last_seen:r.get(6)?,available:r.get(7)?,active:r.get(8)?,reboot:r.get(9)?}))?.collect::<Result<Vec<_>,_>>()?;
+    Ok(rows)
+}
+const OVERVIEW_OPTIONS_MAX:usize=200;
+fn overview_options(c:&Connection)->Result<Value,ApiError>{
+    let mut q=c.prepare("SELECT DISTINCT r.environment FROM device_roles r JOIN devices d ON d.id=r.device_id WHERE d.revoked=0 AND r.environment IS NOT NULL AND r.environment<>'' ORDER BY r.environment LIMIT ?1")?;
+    let mut env=q.query_map([(OVERVIEW_OPTIONS_MAX+1) as i64],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;drop(q);
+    let mut q=c.prepare("SELECT DISTINCT g.id,g.name FROM policy_groups g JOIN policy_members m ON m.group_id=g.id JOIN devices d ON d.id=m.device_id WHERE d.revoked=0 AND g.archived=0 ORDER BY g.name,g.id LIMIT ?1")?;
+    let mut groups=q.query_map([(OVERVIEW_OPTIONS_MAX+1) as i64],|r|Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?})))?.collect::<Result<Vec<_>,_>>()?;
+    let truncated=env.len()>OVERVIEW_OPTIONS_MAX||groups.len()>OVERVIEW_OPTIONS_MAX;env.truncate(OVERVIEW_OPTIONS_MAX);groups.truncate(OVERVIEW_OPTIONS_MAX);
+    Ok(json!({"environments":env,"groups":groups,"truncated":truncated}))
+}
+fn compact_overview(devices:&[OverviewDevice],mut board:Value,f:&OverviewFilter,options:Value,t:i64)->Value{
+    let rows=board.get_mut("devices").and_then(|v|v.as_array_mut()).map(std::mem::take).unwrap_or_default();
+    let evidence:BTreeMap<&str,&Value>=rows.iter().filter_map(|r|Some((r["id"].as_str()?,r))).collect();
+    let(mut approved,mut online,mut stale,mut missing,mut update_known,mut update_devices,mut active)=(0usize,0usize,0usize,0usize,0usize,0usize,0usize);
+    let mut roles=BTreeMap::<&str,usize>::new();let mut platforms=BTreeMap::<&str,usize>::new();
+    let mut groups=BTreeMap::<(&str,&str),BTreeMap<&str,usize>>::new();
+    let mut priorities=[0usize;4];let mut top=Vec::<(u8,u64,u64,Value)>::new();
+    for d in devices{
+        let role=match d.role.as_str(){"workstation"=>"ws","server"=>"servers",_=>"unknown"};
+        let platform=match d.platform.as_str(){"linux"=>"linux","macos"=>"macos",_=>"other"};
+        let fresh=d.inventory_at.is_some_and(|ts|t.saturating_sub(ts)<=MOSAIC_MAX_AGE);
+        let row=evidence.get(d.id.as_str()).copied().filter(|r|d.approved);
+        let counts=row.map(|r|&r["counts"]).filter(|v|v.is_object());
+        let risk_state=row.and_then(|r|r["state"].as_str()).unwrap_or("indexing");
+        let risk_state=match risk_state{"p1"=>"p1","p2"=>"p2","p3"=>"p3","p4"=>"p4","review"=>"review","partial"=>"partial","clear"=>"clear","stale"=>"stale","indexing"=>"indexing","no_inventory"=>"no_inventory","unavailable"=>"unavailable",_=>"unknown"};
+        if d.approved{
+            approved+=1;*roles.entry(role).or_default()+=1;*platforms.entry(platform).or_default()+=1;
+            if d.last_seen.is_some_and(|ts|t.saturating_sub(ts)<=360){online+=1}
+            if d.inventory_at.is_none(){missing+=1}else if !fresh{stale+=1}
+            if fresh{if let Some(n)=d.available{update_known+=1;if n>0{update_devices+=1}}}
+            if d.active{active+=1}
+            if let Some(c)=counts{
+                let kev=c["kev"].as_u64().unwrap_or(0);let n=c["confirmed"].as_u64().unwrap_or(0);
+                if risk_state=="p1"{priorities[0]+=1}if risk_state=="p2"{priorities[1]+=1}if kev>0{priorities[2]+=1}if c["exploit_epss"].as_u64().unwrap_or(0)>0{priorities[3]+=1}
+                if matches!(risk_state,"p1"|"p2"){
+                    top.push((if risk_state=="p1"{1}else{2},kev,n,json!({"id":d.id,"label":d.label,"role":d.role,"state":risk_state,"confirmed":n})));
+                }
+            }
+        }
+        let included=(f.signal.is_empty()||counts.and_then(|c|c[&f.signal].as_u64()).unwrap_or(0)>0)&&(f.priority.is_empty()||counts.is_some_and(|c|c["priority"]==f.priority.as_str()&&c["confirmed"].as_u64().unwrap_or(0)>0));
+        if !included{continue}
+        let state=if !d.approved{"pending"}else if d.inventory_at.is_none(){"no_inventory"}else if !fresh{"stale"}else if f.mode()=="updates"{if d.reboot==Some(true){"reboot"}else if d.active{"active"}else{match d.available{None=>"unknown",Some(0)=>"no_updates",Some(_)=>"updates"}}}else{risk_state};
+        *groups.entry((role,platform)).or_default().entry(state).or_default()+=1;
+    }
+    top.sort_by(|a,b|a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)).then(a.3["label"].as_str().cmp(&b.3["label"].as_str())).then(a.3["id"].as_str().cmp(&b.3["id"].as_str())));
+    let evaluated=board["summary"]["evaluated_devices"].as_u64().unwrap_or(0)>0;
+    let group_rows:Vec<_>=groups.into_iter().map(|((role,platform),counts)|json!({"role":role,"platform":platform,"total":counts.values().sum::<usize>(),"counts":counts})).collect();
+    board.as_object_mut().expect("board object").remove("devices");
+    board["fleet"]=json!({"approved":approved,"pending":devices.len().saturating_sub(approved),"online":online,"stale":stale,"missing":missing,"update_known":update_known,"update_devices":update_devices,"active":active,"roles":roles,"platforms":platforms});
+    board["distribution"]=json!({"mode":f.mode(),"priority":f.priority,"signal":f.signal,"groups":group_rows});
+    board["priorities"]=if evaluated{json!({"p1":priorities[0],"p2":priorities[1],"kev":priorities[2],"exploit_epss":priorities[3]})}else{Value::Null};
+    board["top_risk"]=json!(top.into_iter().take(8).map(|x|x.3).collect::<Vec<_>>());
+    board["options"]=options;
+    board
+}
+fn overview_impl(s:&App,f:&OverviewFilter)->Result<Value,ApiError>{
+    let scope=f.scope();let t=now();
+    let (meta,devices,options)={let mut c=db(s)?;let tx=c.transaction()?;let result=(active_devices(&tx)?,overview_devices(&tx,&scope)?,overview_options(&tx)?);tx.commit()?;result};
+    let selected=devices.iter().filter(|d|d.approved).map(|d|d.id.clone()).collect::<BTreeSet<_>>();
+    let board=dashboard_for_devices(s,&scope,meta,selected,t)?;
+    Ok(compact_overview(&devices,board,f,options,t))
+}
+pub(super) async fn overview(State(s):State<App>,h:HeaderMap,Query(f):Query<OverviewFilter>)->Api{
+    admin(&s,&h)?;f.validate()?;
+    Ok(Json(tokio::task::spawn_blocking(move||overview_impl(&s,&f)).await.map_err(|_|bad("Dashboard overview unavailable"))??))
 }
 fn mosaic_confirmed(v:&Value)->bool{
     matches!(v["state"].as_str(),Some("affected_version"|"repository_advisory"))&&!app_cve::is_review(v)&&!matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"))
