@@ -17,6 +17,7 @@ use uuid::Uuid;
 #[path="isec-server/view_api.rs"] mod view_api;
 #[path="isec-server/registry.rs"] mod registry;
 #[path="isec-server/dashboard_events.rs"] mod dashboard_events;
+#[path="isec-server/dashboard_history.rs"] mod dashboard_history;
 #[path="isec-server/policy.rs"] mod policy;
 #[path="isec-server/risk.rs"] mod risk;
 #[path="isec-server/app_cve.rs"] mod app_cve;
@@ -81,7 +82,7 @@ CREATE TABLE IF NOT EXISTS enrollments(device_id TEXT PRIMARY KEY REFERENCES dev
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,device_id TEXT NOT NULL REFERENCES devices(id),kind TEXT NOT NULL,status TEXT NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,lease_until INTEGER,nonce TEXT,message TEXT NOT NULL DEFAULT '',exit_code INTEGER);
 CREATE INDEX IF NOT EXISTS jobs_device_status ON jobs(device_id,status,created_at);
 CREATE TABLE IF NOT EXISTS changes(id INTEGER PRIMARY KEY,device_id TEXT NOT NULL REFERENCES devices(id),ts INTEGER NOT NULL,details TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,ts INTEGER NOT NULL,actor TEXT NOT NULL,action TEXT NOT NULL,device_id TEXT NOT NULL,detail TEXT NOT NULL);")?;patch_api::initialize(c)?;release_api::initialize(c)?;registry::initialize(c)?;initialize_device_projection(c)?;policy::initialize(c)?;roles::initialize(c)?;server_plans::initialize(c)?;removal_api::initialize(c)?;headless_removal::initialize(c)?;managed_removal::initialize(c)?;sources::initialize(c)?;dashboard_events::initialize(c)}
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,ts INTEGER NOT NULL,actor TEXT NOT NULL,action TEXT NOT NULL,device_id TEXT NOT NULL,detail TEXT NOT NULL);")?;patch_api::initialize(c)?;release_api::initialize(c)?;registry::initialize(c)?;initialize_device_projection(c)?;policy::initialize(c)?;roles::initialize(c)?;server_plans::initialize(c)?;removal_api::initialize(c)?;headless_removal::initialize(c)?;managed_removal::initialize(c)?;sources::initialize(c)?;dashboard_events::initialize(c)?;dashboard_history::initialize(c)}
 // Keep the device list independent of the size of the full inventory blob.
 // Triggers also maintain the projection if a compatible older server writes
 // inventory_json after a rollback. Full inventory remains authoritative.
@@ -300,6 +301,7 @@ fn operator_routes()->Router<App>{
         .route("/api/v1/admin/dashboard",get(registry::dashboard))
         .route("/api/v1/admin/dashboard/events",get(dashboard_events::events))
         .route("/api/v1/admin/dashboard/sla",get(policy::dashboard_sla))
+        .route("/api/v1/admin/dashboard/history",get(dashboard_history::history))
         .route("/api/v1/admin/vulnerabilities/approve-all",post(registry::approve_all_cves))
         .route("/api/v1/admin/vulnerabilities/{cve}",get(registry::detail))
         .route("/api/v1/admin/vulnerabilities/{cve}/approve",post(registry::approve_cve))
@@ -413,6 +415,7 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     }));}
     tokio::spawn(registry::maintain(s.clone()));
     tokio::spawn(dashboard_events::maintain(s.clone()));
+    tokio::spawn(dashboard_history::maintain(s.clone()));
     tokio::spawn(policy::maintain(s.clone()));
     let listener=tokio::net::TcpListener::bind(listen).await?;
     let (agent_tls,portal_tls)=https_listeners().await?;
