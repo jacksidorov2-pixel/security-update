@@ -34,8 +34,8 @@ function send(method,params={},session){
     child.stdio[3].write(JSON.stringify({id:n,method,params,...(session?{sessionId:session}:{})})+'\0');
   });
 }
-async function evaluate(expression){
-  const out=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true},sessionId);
+async function evaluate(expression,userGesture=false){
+  const out=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true,userGesture},sessionId);
   if(out.exceptionDetails)throw Error(out.exceptionDetails.exception?.description||out.exceptionDetails.text);
   return out.result.value;
 }
@@ -57,6 +57,23 @@ function kpi(label,value){return "[...document.querySelectorAll('#mosaic-kpis .s
   await evaluate("document.getElementById('token').value="+JSON.stringify(admin)+";document.getElementById('login-form').requestSubmit()");
   await wait("!document.getElementById('dashboard').hidden&&"+kpi('Управляемые устройства','2'),'fleet overview');
   await wait(kpi('Уникальные CVE','5'),'current CVEs');
+  assert.equal(await evaluate("document.querySelectorAll('.infraskop-logo .brand-node').length"),4);
+  assert.equal(await evaluate("document.querySelector('.infraskop-logo').getAttribute('aria-label')"),'Инфраскоп');
+  await choose('soc-history-period','24h');
+  await wait("document.getElementById('pulse-total').textContent==='10'&&document.querySelector('#pulse-chart .pulse-stroke')",'real historical pulse');
+  await choose('pulse-mode','severity');
+  await wait("document.querySelectorAll('#pulse-chart .pulse-line').length===5",'five severity layers');
+  assert.equal(await evaluate("document.querySelectorAll('#pulse-chart .pulse-stroke').length"),0,'severity series must not bridge missing hour');
+  await choose('pulse-mode','total');
+  await evaluate("document.getElementById('motion-toggle').click()");
+  assert.equal(await evaluate("document.documentElement.dataset.motion"),'off');
+  assert.equal(await evaluate("getComputedStyle(document.querySelector('.brand-node')).animationName"),'none');
+  await evaluate("document.getElementById('motion-toggle').click()");
+  await send('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'reduce'}]},sessionId);
+  assert.equal(await evaluate("getComputedStyle(document.querySelector('.brand-node')).animationName"),'none');
+  await send('Emulation.setEmulatedMedia',{features:[]},sessionId);
+  await evaluate("document.getElementById('motion-toggle').click()");
+  assert.equal(await evaluate("document.documentElement.dataset.motion"),'off');
   await wait("document.getElementById('soc-sla-status').textContent.includes('В политиках: 1 / 2')",'fleet SLA');
   await wait("[...document.getElementById('soc-scope-group').options].some(o=>o.value==="+JSON.stringify(group)+")",'group option');
   await choose('soc-scope-group',group);
@@ -100,10 +117,18 @@ function kpi(label,value){return "[...document.querySelectorAll('#mosaic-kpis .s
   await wait("!document.getElementById('device-subnav').hidden&&document.getElementById('servers-tab').getAttribute('aria-pressed')==='true'&&document.getElementById('filter').value==='server-filter'",'legacy deep link');
   await choose('theme-choice','light');assert.equal(await evaluate("document.documentElement.dataset.theme"),'light');
   assert.equal(await evaluate("getComputedStyle(document.body).backgroundColor"),'rgb(243, 245, 246)');
+  assert.equal(await evaluate("getComputedStyle(document.querySelector('.infraskop-logo')).color"),'rgb(36, 46, 53)');
   await choose('theme-choice','dark');assert.equal(await evaluate("document.documentElement.dataset.theme"),'dark');
   assert.equal(await evaluate("getComputedStyle(document.body).backgroundColor"),'rgb(11, 18, 32)');
+  assert.equal(await evaluate("getComputedStyle(document.querySelector('.infraskop-logo')).color"),'rgb(233, 241, 251)');
   await evaluate("document.getElementById('overview-tab').click()");
   await wait(kpi('Управляемые устройства','2'),'return overview');
+  if(await evaluate("document.fullscreenEnabled&&typeof document.getElementById('overview-view').requestFullscreen==='function'")){
+    await evaluate("document.getElementById('soc-fullscreen').click()",true);
+    await wait("document.fullscreenElement===document.getElementById('overview-view')&&document.getElementById('soc-fullscreen').getAttribute('aria-pressed')==='true'",'SOC fullscreen');
+    await evaluate("document.getElementById('soc-fullscreen').click()",true);
+    await wait("document.fullscreenElement===null&&document.getElementById('soc-fullscreen').getAttribute('aria-pressed')==='false'",'exit SOC fullscreen');
+  }else assert.equal(await evaluate("document.getElementById('soc-fullscreen').disabled"),true);
   await choose('soc-history-period','24h');
   await wait("document.querySelectorAll('#soc-history tbody tr').length===24",'hourly history');
   await choose('soc-history-period','90d');
@@ -119,15 +144,18 @@ function kpi(label,value){return "[...document.querySelectorAll('#mosaic-kpis .s
   await evaluate("document.getElementById('logout').click()");
   await wait("document.getElementById('dashboard').hidden&&document.getElementById('mosaic-kpis').childElementCount===0&&document.getElementById('soc-history').childElementCount===0",'logout clears dashboard');
   assert.equal(await evaluate("document.getElementById('soc-scope-group').options.length"),2);
+  assert.equal(await evaluate("document.getElementById('pulse-total').textContent"),'—');
+  assert.equal(await evaluate("document.getElementById('pulse-table').childElementCount"),0);
   assert.deepEqual(exceptions,[]);
   await send('Page.navigate',{url:base+'/?navigation-test=1#software/vulnerabilities'},sessionId);
   await wait("location.search==='?navigation-test=1'&&document.readyState==='complete'&&document.getElementById('login-form')&&!document.getElementById('login').hidden",'direct-link login after full navigation');
   assert.equal(await evaluate("document.documentElement.dataset.theme"),'light');
+  assert.equal(await evaluate("document.documentElement.dataset.motion"),'off');
   await evaluate("document.getElementById('token').value="+JSON.stringify(admin)+";document.getElementById('login-form').requestSubmit()");
   await wait("!document.getElementById('vulnerabilities-view').hidden&&location.hash==='#software/vulnerabilities'",'direct link after login');
   assert.equal(await evaluate("document.getElementById('cve-search').value"),'');
   assert.deepEqual(exceptions,[]);
-  console.log('PASS: real Chromium login, scope, grouped navigation, registration, theme persistence, direct links, history, mobile and logout');
+  console.log('PASS: real Chromium login, scope, grouped navigation, registration, theme persistence, direct links, history, pulse, approved brand motion, mobile and logout');
 })().catch(err=>{console.error(err.message);process.exitCode=1}).finally(async()=>{
   try{child.kill('SIGTERM');await Promise.race([new Promise(r=>child.once('exit',r)),pause(1500)]);if(child.exitCode===null)child.kill('SIGKILL')}catch{}
   fs.rmSync(profile,{recursive:true,force:true,maxRetries:3,retryDelay:100});

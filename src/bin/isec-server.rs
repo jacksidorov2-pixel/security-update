@@ -252,9 +252,10 @@ fn portal_router(s:App)->Router{finalize_routes(operator_routes(),s)}
 fn router(s:App)->Router{finalize_routes(agent_routes().merge(operator_routes()),s)}
 fn operator_routes()->Router<App>{
     Router::new()
-        .route("/",get(||async{Html(include_str!("../../web/index.html").replace("{{ISEC_VERSION}}",isec_update_center::SERVER_VERSION))}))
+        .route("/",get(||async{Html(include_str!("../../web/index.html").replace("{{ISEC_VERSION}}",isec_update_center::SERVER_VERSION).replace("{{INFRASKOP_LOGO}}",include_str!("../../web/brand.svg")))}))
         .route("/app.js",get(||async{([(header::CONTENT_TYPE,"application/javascript; charset=utf-8")],include_str!("../../web/app.js"))}))
         .route("/style.css",get(||async{([(header::CONTENT_TYPE,"text/css; charset=utf-8")],include_str!("../../web/style.css"))}))
+        .route("/brand-mark.svg",get(||async{([(header::CONTENT_TYPE,"image/svg+xml")],include_str!("../../web/brand-mark.svg"))}))
         .route("/api/v1/admin/enrollment-keys",get(list_enrollment_keys).post(create_enrollment_key))
         .route("/api/v1/admin/enrollment-keys/{id}/revoke",post(revoke_enrollment_key))
         .route("/api/v1/admin/devices/{id}/approve",post(approve))
