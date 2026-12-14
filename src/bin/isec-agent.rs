@@ -163,6 +163,53 @@ async fn enroll(mut args:impl Iterator<Item=String>)->Result<(),Error>{
     if state=="pending"{println!("Ожидает одобрения в портале. Запустите агент в фоновом режиме.")}else{println!("Устройство одобрено. Конфигурация сохранена.");if !defer_inventory{if let Err(e)=agent.send_inventory(false).await{eprintln!("Первая инвентаризация не отправлена; повторится при запуске агента: {e}")}}}
     Ok(())
 }
+async fn rebind(mut args:impl Iterator<Item=String>)->Result<(),Error>{
+    let mut config=None;let mut server=None;let mut permit_file=None;let mut device_id=None;let mut ca=None;let mut local=false;let mut replace=None;let mut defer_inventory=false;
+    while let Some(flag)=args.next(){match flag.as_str(){
+        "--config"=>config=Some(PathBuf::from(args.next().ok_or("missing configuration path")?)),
+        "--server"=>server=Some(args.next().ok_or("missing server URL")?),
+        "--permit-file"=>permit_file=Some(PathBuf::from(args.next().ok_or("missing permit file")?)),
+        "--device-id"=>device_id=Some(args.next().ok_or("missing device ID")?),
+        "--ca-certificate"=>ca=Some(args.next().ok_or("missing CA certificate path")?),
+        "--allow-local-http"=>local=true,
+        "--replace-existing"=>replace=Some(args.next().ok_or("missing exact device ID confirmation")?),
+        "--defer-inventory"=>defer_inventory=true,
+        _=>return Err("unknown secure rebind option".into())
+    }}
+    let path=config.ok_or("--config is required")?;let server=server.ok_or("--server is required")?;
+    let id=device_id.ok_or("--device-id is required")?;Uuid::parse_str(&id)?;private_parent(&path)?;
+    let mut pending_name=path.as_os_str().to_os_string();pending_name.push(".rebind-pending");let pending=PathBuf::from(pending_name);
+    let existing=std::fs::symlink_metadata(&path).is_ok();
+    if existing&&replace.as_deref()!=Some(id.as_str()){return Err("existing configuration requires --replace-existing with the exact device ID".into())}
+    if !existing&&replace.is_some(){return Err("--replace-existing was supplied but no configuration exists".into())}
+    let has_pending=std::fs::symlink_metadata(&pending).is_ok();
+    let cfg=if has_pending{
+        let c=read_config(&pending)?;
+        if c.server!=server||c.device_id!=id||c.allow_local_http!=local||c.ca_certificate!=ca{return Err("retry with the original secure rebind options (pending replacement exists)".into())}c
+    }else{
+        let mut c=if existing{let c=read_config(&path)?;if c.device_id!=id{return Err("existing configuration belongs to a different device ID".into())}c}else{
+            AgentConfig{server:server.clone(),device_id:id.clone(),token:String::new(),interval_seconds:60,inventory_interval_seconds:3600,allow_local_http:local,updater_path:None,ca_certificate:ca.clone(),updater_public_key:None,macos_app_store_catalog:true}
+        };
+        if c.server.trim_end_matches('/')!=server.trim_end_matches('/')||c.allow_local_http!=local{return Err("existing configuration server does not match secure rebind options".into())}
+        c.server=server;c.ca_certificate=ca;c.token=format!("{}{}",Uuid::new_v4().simple(),Uuid::new_v4().simple());
+        write_pending(&pending,&c)?;c
+    };
+    let permit_path=permit_file.ok_or("--permit-file is required")?;let m=std::fs::symlink_metadata(&permit_path)?;
+    if !m.is_file()||m.mode()&0o077!=0||m.len()>1024{return Err("rebind permit file must be regular, private (0600) and <=1024 bytes".into())}
+    let permit=std::fs::read_to_string(permit_path)?.trim().to_owned();
+    if permit.len()!=64||!permit.bytes().all(|b|b.is_ascii_hexdigit()){return Err("invalid secure rebind permit".into())}
+    let agent=Agent::new(cfg.clone())?;let identity=inventory::identity().await;
+    let username=command_text("/usr/bin/id",&["-un"]).await.filter(|s|valid_text(s,160));
+    let payload=EnrollmentRequest{device_id:cfg.device_id.clone(),token:cfg.token.clone(),platform:identity.platform,hostname:identity.hostname,os_version:identity.os_version,arch:identity.arch,agent_version:identity.agent_version,username,hardware_uuid:hardware_uuid(identity.platform).await};
+    let response=agent.client.post(format!("{}/api/v1/rebind",cfg.server.trim_end_matches('/'))).bearer_auth(permit).json(&payload).send().await?;
+    if !response.status().is_success(){return Err(format!("secure rebind failed (HTTP {}); the pending replacement is retained for an exact retry",response.status()).into())}
+    let answer:Value=response.json().await?;let state=answer.get("approval").and_then(Value::as_str).ok_or("missing approval status")?;
+    if answer.get("device_id").and_then(Value::as_str)!=Some(cfg.device_id.as_str())||!matches!(state,"approved"|"pending"){return Err("invalid secure rebind response".into())}
+    std::fs::rename(&pending,&path)?;
+    println!("Безопасная повторная привязка завершена: {}",cfg.device_id);
+    if state=="pending"{println!("Сохранён прежний статус ожидания одобрения.")}else if !defer_inventory{if let Err(e)=agent.send_inventory(false).await{eprintln!("Новый снимок не отправлен; повторится при запуске агента: {e}")}}
+    Ok(())
+}
 fn unprivileged()->Result<(),Error>{if !cfg!(any(target_os="linux",target_os="macos")){return Err("only Linux and macOS are supported".into())}let id=if Path::new("/usr/bin/id").is_file(){"/usr/bin/id"}else{"/bin/id"};let r=std::process::Command::new(id).arg("-u").output()?;if !r.status.success()||String::from_utf8_lossy(&r.stdout).trim()=="0"{return Err("do not start the agent as root; run under the employee or a dedicated unprivileged account".into())}Ok(())}
 // Old macOS installers mutated an array element in the LaunchAgent plist.
 // Accept ONLY the known template placeholder duplicated next to the real
@@ -199,7 +246,7 @@ fn config_arg(command:&str,mut args:impl Iterator<Item=String>,mac:bool)->Result
  if args.next().is_some(){return Err("No arguments accepted".into())}
  #[cfg(any(target_os="linux",target_os="macos"))]{return managed_remove::run(command=="resume-managed-removal").await}
  #[cfg(not(any(target_os="linux",target_os="macos")))]{return Err("Unsupported platform".into())}
- }if command=="remove-headless"{if args.next().is_some(){return Err("remove-headless accepts no arguments".into())}#[cfg(target_os="linux")]{return headless_remove::run().await}#[cfg(not(target_os="linux"))]{return Err("Headless removal requires Linux".into())}}if command=="help"||command=="--help"{println!("isec-agent enroll --server https://updates.example.internal --config /path/to/agent.json\nisec-agent run|once|pending|update|refresh|macos-policy --config /path/to/agent.json\nisec-agent run-headless|once-headless --config /path/to/agent.json (Linux inventory and scan only)\nisec-agent server-plans --config /path/to/agent.json (Linux server review only)\ninventory-json [--no-store-catalog]\nmanaged-update (root system service only)\nremove-headless (Linux root TTY, explicit console permit)\nenable-managed-removal --owner ACCOUNT (local root provisioning)\nmanaged-removal-worker (dedicated system worker only)\nplan-native-zypper --stdin-plan (local root, dry-run only)\nAPT/Snap/RPM/Flatpak/Apple softwareupdate installation requires explicit local consent and native authentication.");return Ok(())}if command=="apply-native-apple"{return macos_native::apply(args).await}if command=="apply-native-apt"{return native::apply_native(args).await}if command=="plan-native-rpm"{return native::plan_rpm(args).await}if command=="plan-native-zypper"{return native::plan_zypper(args).await}if command=="plan-native-flatpak"{return native::plan_flatpak(args).await}if command=="enroll"{unprivileged()?;return enroll(args).await}if !matches!(command.as_str(),"run"|"once"|"pending"|"update"|"refresh"|"macos-policy"|"run-headless"|"once-headless"|"server-plans"){return Err("unknown command".into())}
+ }if command=="remove-headless"{if args.next().is_some(){return Err("remove-headless accepts no arguments".into())}#[cfg(target_os="linux")]{return headless_remove::run().await}#[cfg(not(target_os="linux"))]{return Err("Headless removal requires Linux".into())}}if command=="help"||command=="--help"{println!("isec-agent enroll --server https://updates.example.internal --config /path/to/agent.json\nisec-agent rebind --server https://updates.example.internal --device-id UUID --config /path/to/agent.json --permit-file /private/permit\nisec-agent run|once|pending|update|refresh|macos-policy --config /path/to/agent.json\nisec-agent run-headless|once-headless --config /path/to/agent.json (Linux inventory and scan only)\nisec-agent server-plans --config /path/to/agent.json (Linux server review only)\ninventory-json [--no-store-catalog]\nmanaged-update (root system service only)\nremove-headless (Linux root TTY, explicit console permit)\nenable-managed-removal --owner ACCOUNT (local root provisioning)\nmanaged-removal-worker (dedicated system worker only)\nplan-native-zypper --stdin-plan (local root, dry-run only)\nAPT/Snap/RPM/Flatpak/Apple softwareupdate installation requires explicit local consent and native authentication.");return Ok(())}if command=="apply-native-apple"{return macos_native::apply(args).await}if command=="apply-native-apt"{return native::apply_native(args).await}if command=="plan-native-rpm"{return native::plan_rpm(args).await}if command=="plan-native-zypper"{return native::plan_zypper(args).await}if command=="plan-native-flatpak"{return native::plan_flatpak(args).await}if command=="enroll"{unprivileged()?;return enroll(args).await}if command=="rebind"{unprivileged()?;return rebind(args).await}if !matches!(command.as_str(),"run"|"once"|"pending"|"update"|"refresh"|"macos-policy"|"run-headless"|"once-headless"|"server-plans"){return Err("unknown command".into())}
     let headless=matches!(command.as_str(),"run-headless"|"once-headless"|"server-plans");
     if headless&&!cfg!(target_os="linux"){return Err("headless service is Linux only".into())}
     let p=config_arg(&command,args,cfg!(target_os="macos"))?;unprivileged()?;
