@@ -16,11 +16,11 @@ slice('const disclosureState=','function appleAdvisoryUrl(')+
 slice('function title(','function renderDetail(')+
 slice('function drawAgentReleases(','const deliveryLabels=')+
 slice('const deliveryLabels=','function title(')+
-slice('function setSection(','function priorityPill(')+
+slice('const fleetSections=','function priorityPill(')+
 slice('const agentReasonLabels=','async function assignAgents(')+
 slice('function sourceCard(','function drawSources(')+`
 const $=id=>{assert.ok(controls[id],id);return controls[id]};
-let mainSection='ws',token='test',epoch=0,detail,selected='d';
+let mainSection='ws',token='test',epoch=0,detail,selected='d',tab='inventory',renderedView=null;
 const labels={failed:'Ошибка',succeeded:'Готово',awaiting_user:'Ожидает согласия'};
 function stopMosaic(){} function stopSocEvents(){} function stopSocAnalytics(){} function stopSocHistory(){} function stopView(){} function stopCves(){} function stopUpdates(){} function stopPolicies(){} function stopSources(){}
 function refresh(){} function error(e){throw e}
@@ -33,6 +33,22 @@ for(const section of ['overview','ws','servers','unknown','cve','updates','agent
   assert.ok(controls['section-heading'].textContent);
   assert.equal(['overview-view','workstations-view','vulnerabilities-view','updates-view','agents-view','policies-view','sources-view'].filter(id=>!controls[id].hidden).length,1);
 }
+assert.equal(sectionFromHash('#devices/servers'),'servers');
+assert.equal(sectionFromHash('#servers'),'servers');
+assert.equal(sectionFromHash('#software/vulnerabilities'),'cve');
+assert.equal(sectionFromHash('#unknown'),'unknown');
+assert.equal(sectionFromHash('#__proto__'),null);
+setSection('ws',false);controls.filter.value='station';selected='w';tab='jobs';
+setSection('servers',false);assert.equal(controls.filter.value,'');controls.filter.value='srv';selected='s';tab='agent';
+setSection('overview',false);setSection('ws',false);
+assert.equal(controls.filter.value,'station');assert.equal(selected,'w');assert.equal(tab,'jobs');
+setSection('servers',false);assert.equal(controls.filter.value,'srv');assert.equal(selected,'s');assert.equal(tab,'agent');
+assert.equal(controls['device-subnav'].hidden,false);assert.equal(controls['software-subnav'].hidden,true);
+setSection('cve',false);assert.equal(softwareView,'cve');assert.equal(controls['device-subnav'].hidden,true);assert.equal(controls['software-subnav'].hidden,false);
+const uuid='ab'.repeat(32),reg=renderRegistration({enrollment:{hostname:'registered-host',username:'operator',arch:'aarch64',hardware_uuid:uuid}});
+assert.equal(reg.tag,'section');assert.ok(contents(reg,true).includes(uuid));assert.ok(!contents(reg,true).includes('Hardware UUID'));assert.equal(flatten(reg).filter(x=>x.tag==='dt').length,4);
+assert.ok(contents(renderRegistration({}),true).includes('Недоступно'));
+resetNavigation();assert.equal(fleetView,'ws');assert.equal(softwareView,'updates');
 const secret='LONG-TECHNICAL-TLS-ERROR';
 const sc=sourceCard({id:'test',enabled:true,queued:false,interval_hours:24,min_hours:1,max_hours:72,fresh:false,activity:{phase:'error',error:secret},metadata:{records:19}});
 assert.ok(contents(sc,true).includes('Ошибка синхронизации'));
@@ -65,11 +81,12 @@ console.log('PASS: contextual section chrome, compact sources and agents, retain
 // HTML retains all operational controls and all six section targets.
 for(const id of ['servers-tab','unknown-tab','environment-filter','approve-fleet','approve-all-cves','approve-update-fleet','approve-update-os','enroll-open','enroll-keys-open','audit-open','agents-approve','policy-save','policy-member-status','cve-rows','update-rows','source-cards'])assert.ok(controls[id],id);
 assert.ok(html.includes('<summary>Массовые действия</summary>'));
+const primary=html.match(/<nav class="tabs primary-tabs"[\s\S]*?<\/nav>/)[0];assert.ok(primary.includes('id="devices-tab"')&&primary.includes('id="software-tab"'));assert.ok(!/id="(?:ws|servers|unknown|updates|cve)-tab"/.test(primary));assert.ok(!html.includes('id="mosaic-table-toggle"'));
 assert.ok(!html.includes('Безопасный режим пилота'));
 console.log('PASS: preserved registration, audit, approval, filtering and policy controls');
 
 const mosaicCtx=vm.createContext({assert,console});
-vm.runInContext(slice('function roleSection(','function renderDevices(')+slice('const mosaicStates=','function mosaicOpen(')+`
+vm.runInContext(slice('function roleSection(','function renderDevices(')+slice('const mosaicStates=','function mosaicOpen(')+slice('function aggregateStates(','function renderAggregateStates(')+`
 const fleet=[
 {id:'a',label:'alpha',platform:'linux',approval:'approved',inventory_revision:2,inventory_at:1000,classification:{role:'server'},available_count:4},
 {id:'b',label:'beta',platform:'macos',approval:'approved',inventory_revision:1,inventory_at:1000,classification:{role:'workstation'},available_count:0},
@@ -97,7 +114,9 @@ assert.equal(scopeFleet([{...fleet[0],policy_group_id:'g'}],{group:'none'}).leng
 assert.equal(sameScope({role:'server'},{role:'server',platform:''}),true);
 assert.equal(sameScope({role:'server'},{role:'workstation'}),false);
 assert.equal(mosaicModel(fleet,null,'risk','linux','',1001).find(x=>x.d.id==='a').state,'indexing');
-console.log('PASS: actual Risk Mosaic model, exact revision, pending/revoked, review, risk signals, stale and update mode');
+const big=Array.from({length:10000},(_,i)=>({d:{id:String(i),platform:i%2?'linux':'macos',classification:{role:i%3===0?'server':i%3===1?'workstation':'unknown'}},state:i%2?'p1':'stale'}));
+for(const n of [1500,10000]){const groups=aggregateStates(big.slice(0,n));assert.ok(groups.length<=6);assert.equal(groups.reduce((sum,g)=>sum+g.total,0),n);}
+console.log('PASS: risk evidence model and bounded aggregate grouping for 1500/10000 synthetic devices');
 `,mosaicCtx);
 
 const socCtx=vm.createContext({assert,console});
