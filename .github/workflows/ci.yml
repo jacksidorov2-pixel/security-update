@@ -146,7 +146,10 @@ jobs:
           docker run --rm -v "$PWD/target/release/isec-agent:/isec-agent:ro" -v "$PWD/tests/dnf5_fixture.sh:/dnf5_fixture.sh:ro" rockylinux:9 bash /dnf5_fixture.sh dnf4
         timeout-minutes: 7
       - name: Verify native signed Zypper transaction in openSUSE Tumbleweed
-        run: docker run --rm -v "$PWD/target/release/isec-agent:/isec-agent:ro" -v "$PWD/tests/zypper_fixture.sh:/fixture.sh:ro" opensuse/tumbleweed:latest bash /fixture.sh
+        run: |
+          mkdir -p target/zypper-rpms
+          docker run --rm -v "$PWD/tests/zypper_rpm_builder.sh:/builder.sh:ro" -v "$PWD/target/zypper-rpms:/out" fedora:43 bash /builder.sh
+          docker run --rm -v "$PWD/target/release/isec-agent:/isec-agent:ro" -v "$PWD/tests/zypper_fixture.sh:/fixture.sh:ro" -v "$PWD/target/zypper-rpms:/prebuilt-rpms:ro" opensuse/tumbleweed:latest bash /fixture.sh
         timeout-minutes: 15
       - name: Verify real signed Flatpak user and system transactions
         run: |

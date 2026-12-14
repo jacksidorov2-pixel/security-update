@@ -265,6 +265,7 @@ fn operator_routes()->Router<App>{
         .route("/api/v1/admin/enrollment-keys/{id}/revoke",post(revoke_enrollment_key))
         .route("/api/v1/admin/devices/{id}/approve",post(approve))
         .route("/api/v1/admin/devices",get(list_devices).post(create_device))
+        .route("/api/v1/admin/devices/delete",post(device_lifecycle::bulk_delete))
         .route("/api/v1/admin/devices/{id}",get(device_detail))
         .route("/api/v1/admin/devices/{id}/view/{section}",get(view_api::section))
         .route("/api/v1/admin/devices/{id}/revoke",post(revoke))

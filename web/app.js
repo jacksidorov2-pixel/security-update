@@ -18,6 +18,7 @@ function roleSection(d){return d?.classification?.role==='server'?'servers':d?.c
 function roleName(role){return ({server:'Сервер',workstation:'Рабочая станция',unknown:'Не определена'})[role]||'Не определена'}
 function renderDevices(){
   if(!['ws','servers','unknown'].includes(mainSection))return;
+  const actionMenu=$('workstation-actions')?.querySelector('.action-menu');if(actionMenu&&!$('bulk-delete-records')){const bulk=button('Удалить несколько записей',bulkDeleteDevices,'danger');bulk.id='bulk-delete-records';actionMenu.append(bulk)}
   const statusField=$('status-filter');if(!statusField.querySelector('option[value="archived"]')){const option=el('option','','Архив');option.value='archived';statusField.append(option)}
   const scope=mainSection,query=$('filter').value.trim().toLowerCase(),plat=$('platform-filter').value,status=statusField.value,env=$('environment-filter');
   const scoped=devices.filter(d=>roleSection(d)===scope&&(!d.archived_at||status==='archived')),wanted=env.value;
@@ -447,6 +448,19 @@ async function deleteDevice(d){
   const confirmation=prompt('Действие необратимо. Введите точный ID устройства:\n'+d.id);
   if(confirmation!==d.id)return;
   try{await api('/devices/'+encodeURIComponent(d.id)+'/delete','POST',{confirmation,reason:reason.trim(),stop_management:true,agent_may_remain:true});viewCache.clear();selected=null;detail=null;await refresh()}catch(e){error(e)}
+}
+async function bulkDeleteDevices(){
+  const raw=prompt('Введите ID отозванных или архивных устройств через пробел, запятую или с новой строки. Активные устройства массово удалять нельзя.');
+  if(!raw?.trim())return;
+  const ids=[...new Set(raw.split(/[\s,]+/).filter(Boolean))];
+  const known=new Map(devices.map(d=>[d.id,d]));
+  if(!ids.length||ids.length>100||ids.some(id=>!known.has(id)||!known.get(id).revoked)){error(Error('Разрешены от 1 до 100 известных отозванных или архивных устройств.'));return}
+  const reason=prompt('Укажите общую причину окончательного удаления '+ids.length+' записей:');
+  if(!reason?.trim())return;
+  if(!confirm('Подтвердите, что агенты могут оставаться установленными и удаление записей не является деинсталляцией. Вся группа будет проверена до начала транзакции.'))return;
+  const expected='DELETE '+ids.length,confirmation=prompt('Для необратимого удаления введите '+expected);
+  if(confirmation!==expected)return;
+  try{await api('/devices/delete','POST',{ids,confirmation,reason:reason.trim(),agent_may_remain:true});viewCache.clear();selected=null;detail=null;await refresh()}catch(e){error(e)}
 }
 function renderDetail(){if(!detail)return;const d=detail.device,inv=detail.inventory,root=$('detail');root.replaceChildren();let head=add(el('div','card-head'),el('h2','',d.label),state(d));root.append(head);let c=el('div','content');root.append(c);c.append(el('p','muted',`${d.os_version||d.platform} · агент ${d.agent_version||'не зарегистрирован'} · связь ${time(d.last_seen)}`));const acts=el('div','actions');const management=disclosure('Управление устройством','device-management-'+d.id);management.append(el('div','mono',d.id));const classification=d.classification||{},role=classification.role||'unknown';c.append(el('p','muted',roleName(role)+(classification.environment?' · '+classification.environment:'')+(classification.override?' · вручную':'')));
   const roleInfo=disclosure('Роль и окружение','device-role-'+d.id);

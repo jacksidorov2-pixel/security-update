@@ -578,6 +578,31 @@ with tempfile.TemporaryDirectory() as work:
             assert db.execute('PRAGMA foreign_key_check').fetchall()==[]
             assert db.execute('SELECT count(*) FROM deleted_devices WHERE device_id=?',(xid,)).fetchone()[0]==1
         print('PASS: permanent transactional deletion, minimal audit, referential integrity and deleted credential tombstone',flush=True)
+        # Batch deletion validates the whole set before one transaction and
+        # never implicitly revokes an active device.
+        bulk_a=call(ap,ADMIN,{'label':'BULK-DELETE-A','platform':'linux'})
+        bulk_b=call(ap,ADMIN,{'label':'BULK-DELETE-B','platform':'macos'})
+        bulk_active=call(ap,ADMIN,{'label':'BULK-ACTIVE-BLOCK','platform':'linux'})
+        for item in (bulk_a,bulk_b):call(ap+'/'+item['device_id']+'/revoke',ADMIN,{})
+        bulk_ids=[bulk_a['device_id'],bulk_b['device_id']]
+        bulk_body={'ids':bulk_ids,'confirmation':'DELETE 2','reason':'Retired pilot batch','agent_may_remain':True}
+        call(ap+'/delete',bulk_a['token'],bulk_body,status=401)
+        call(ap+'/delete',ADMIN,{**bulk_body,'ids':[bulk_ids[0],bulk_ids[0]]},status=400)
+        call(ap+'/delete',ADMIN,{**bulk_body,'confirmation':'DELETE'},status=400)
+        call(ap+'/delete',ADMIN,{**bulk_body,'ids':[bulk_ids[0],bulk_active['device_id']]},status=409)
+        assert call(ap+'/'+bulk_ids[0],ADMIN)['device']['revoked']
+        assert not call(ap+'/'+bulk_active['device_id'],ADMIN)['device']['revoked']
+        assert call(ap+'/delete',ADMIN,bulk_body)['deleted']==2
+        for item in (bulk_a,bulk_b):
+            call(ap+'/'+item['device_id'],ADMIN,status=404)
+            call('/api/v1/agent/'+item['device_id']+'/status',item['token'],status=401)
+        events=call('/api/v1/admin/audit',ADMIN)['events']
+        assert sum(e['action']=='device.delete' and e['device_id'] in bulk_ids for e in events)==2
+        assert any(e['action']=='device.bulk_delete' for e in events)
+        with sqlite3.connect(Path(work)/'test.db') as db:
+            assert db.execute('PRAGMA foreign_key_check').fetchall()==[]
+            assert db.execute('SELECT count(*) FROM deleted_devices WHERE device_id IN (?,?)',bulk_ids).fetchone()[0]==2
+        print('PASS: atomic bulk deletion, revoked-only scope, all-set validation, tombstones and audit summary',flush=True)
         print('PASS: enrollment keys, automatic registration, approval, CLI configuration, portal, authorization boundaries, isolated device credentials, inventory deltas, Ubuntu OSV, typed APT/Snap patch assignment, silent managed signed agent release flow, package reminders and consent, exact reports, audit and revocation')
     finally:
         p.terminate();p.wait(timeout=10)

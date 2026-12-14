@@ -32,6 +32,10 @@ pub(super) struct UnarchiveInput{confirmation:String}
 #[serde(deny_unknown_fields)]
 pub(super) struct DeleteInput{confirmation:String,reason:String,stop_management:bool,agent_may_remain:bool}
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BulkDeleteInput{ids:Vec<String>,confirmation:String,reason:String,agent_may_remain:bool}
+
 fn unresolved(c:&Connection,id:&str)->Result<bool,ApiError>{
     Ok(c.query_row("SELECT
         EXISTS(SELECT 1 FROM jobs WHERE device_id=?1 AND status IN ('running','manual_review')) OR
@@ -40,6 +44,29 @@ fn unresolved(c:&Connection,id:&str)->Result<bool,ApiError>{
         EXISTS(SELECT 1 FROM managed_removals WHERE device_id=?1 AND status NOT IN ('cancelled','expired','removed','failed')) OR
         EXISTS(SELECT 1 FROM headless_removals WHERE device_id=?1 AND status NOT IN ('cancelled','expired','removed','failed'))",
         [id],|r|r.get::<_,bool>(0))?)
+}
+
+fn delete_record(c:&Connection,id:&str,reason:&str)->Result<(),ApiError>{
+    let row:Option<(Vec<u8>,bool)>=c.query_row("SELECT token_hash,archived_at IS NOT NULL FROM devices WHERE id=?1 AND revoked=1",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let (token_hash,archived)=row.ok_or_else(||conflict("Device is not revoked or no longer exists"))?;
+    c.execute("INSERT INTO deleted_devices(device_id,token_hash,deleted_at,reason) VALUES(?1,?2,?3,?4)",params![id,token_hash,now(),reason])?;
+    c.execute("DELETE FROM policy_attempts WHERE device_id=?1",[id])?;
+    c.execute("DELETE FROM policy_jobs WHERE assignment_id IN (SELECT id FROM patch_assignments WHERE device_id=?1)",[id])?;
+    for sql in [
+        "DELETE FROM policy_findings WHERE device_id=?1","DELETE FROM policy_members WHERE device_id=?1",
+        "DELETE FROM server_review_plans WHERE device_id=?1","DELETE FROM removal_preflights WHERE device_id=?1",
+        "DELETE FROM removal_capabilities WHERE device_id=?1","DELETE FROM headless_removals WHERE device_id=?1",
+        "DELETE FROM managed_removals WHERE device_id=?1","DELETE FROM managed_removal_workers WHERE device_id=?1",
+        "DELETE FROM agent_releases WHERE device_id=?1","DELETE FROM managed_updaters WHERE device_id=?1",
+        "DELETE FROM patch_assignments WHERE device_id=?1","DELETE FROM jobs WHERE device_id=?1",
+        "DELETE FROM changes WHERE device_id=?1","DELETE FROM dashboard_seen_cve WHERE device_id=?1",
+        "DELETE FROM dashboard_cve_baseline WHERE device_id=?1","DELETE FROM dashboard_observed WHERE device_id=?1",
+        "DELETE FROM device_roles WHERE device_id=?1","DELETE FROM device_inventory_summary WHERE device_id=?1",
+        "DELETE FROM device_credential_blocks WHERE device_id=?1","DELETE FROM enrollments WHERE device_id=?1"
+    ]{c.execute(sql,[id])?;}
+    c.execute("DELETE FROM audit WHERE device_id=?1",[id])?;
+    if c.execute("DELETE FROM devices WHERE id=?1",[id])?!=1{return Err(conflict("Device deletion state changed"))}
+    audit(c,"admin","device.delete",id,&json!({"reason":reason,"was_archived":archived,"agent_may_remain":true}).to_string())
 }
 
 pub(super) async fn archive(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(input):Json<ArchiveInput>)->Api{
@@ -95,27 +122,29 @@ pub(super) async fn delete(State(s):State<App>,h:HeaderMap,Path(id):Path<String>
     if !revoked{registration::revoke(&s,&id,false)?;}
 
     let mut c=db(&s)?;let tx=c.transaction()?;
-    let row:Option<(Vec<u8>,bool)>=tx.query_row("SELECT token_hash,archived_at IS NOT NULL FROM devices WHERE id=?1 AND revoked=1",[&id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    let (token_hash,archived)=row.ok_or_else(||conflict("Device deletion state changed"))?;
-    tx.execute("INSERT INTO deleted_devices(device_id,token_hash,deleted_at,reason) VALUES(?1,?2,?3,?4)",params![id,token_hash,now(),reason])?;
-
-    tx.execute("DELETE FROM policy_attempts WHERE device_id=?1",[&id])?;
-    tx.execute("DELETE FROM policy_jobs WHERE assignment_id IN (SELECT id FROM patch_assignments WHERE device_id=?1)",[&id])?;
-    for sql in [
-        "DELETE FROM policy_findings WHERE device_id=?1","DELETE FROM policy_members WHERE device_id=?1",
-        "DELETE FROM server_review_plans WHERE device_id=?1","DELETE FROM removal_preflights WHERE device_id=?1",
-        "DELETE FROM removal_capabilities WHERE device_id=?1","DELETE FROM headless_removals WHERE device_id=?1",
-        "DELETE FROM managed_removals WHERE device_id=?1","DELETE FROM managed_removal_workers WHERE device_id=?1",
-        "DELETE FROM agent_releases WHERE device_id=?1","DELETE FROM managed_updaters WHERE device_id=?1",
-        "DELETE FROM patch_assignments WHERE device_id=?1","DELETE FROM jobs WHERE device_id=?1",
-        "DELETE FROM changes WHERE device_id=?1","DELETE FROM dashboard_seen_cve WHERE device_id=?1",
-        "DELETE FROM dashboard_cve_baseline WHERE device_id=?1","DELETE FROM dashboard_observed WHERE device_id=?1",
-        "DELETE FROM device_roles WHERE device_id=?1","DELETE FROM device_inventory_summary WHERE device_id=?1",
-        "DELETE FROM device_credential_blocks WHERE device_id=?1","DELETE FROM enrollments WHERE device_id=?1"
-    ]{tx.execute(sql,[&id])?;}
-    tx.execute("DELETE FROM audit WHERE device_id=?1",[&id])?;
-    if tx.execute("DELETE FROM devices WHERE id=?1",[&id])?!=1{return Err(conflict("Device deletion state changed"))}
-    audit(&tx,"admin","device.delete",&id,&json!({"reason":reason,"was_archived":archived,"agent_may_remain":true}).to_string())?;
+    delete_record(&tx,&id,reason)?;
     tx.commit()?;drop(c);s.registry.wake.notify_one();
     Ok(Json(json!({"ok":true,"device_id":id,"deleted":true})))
+}
+
+pub(super) async fn bulk_delete(State(s):State<App>,h:HeaderMap,Json(input):Json<BulkDeleteInput>)->Api{
+    admin(&s,&h)?;
+    let reason=input.reason.trim();
+    let unique:BTreeSet<_>=input.ids.iter().collect();
+    if input.ids.is_empty()||input.ids.len()>100||unique.len()!=input.ids.len()||
+        input.confirmation!=format!("DELETE {}",input.ids.len())||!input.agent_may_remain||
+        !valid_text(reason,500)||reason.len()<3||input.ids.iter().any(|id|Uuid::parse_str(id).is_err()){
+        return Err(bad("Unique device IDs, exact batch confirmation, reason and installed-agent acknowledgement required"))
+    }
+    let mut c=db(&s)?;let tx=c.transaction()?;
+    for id in &input.ids{
+        let revoked:Option<bool>=tx.query_row("SELECT revoked FROM devices WHERE id=?1",[id],|r|r.get(0)).optional()?;
+        if revoked.is_none(){return Err(missing())}
+        if revoked!=Some(true){return Err(conflict("Bulk deletion accepts only revoked or archived devices"))}
+        if unresolved(&tx,id)?{return Err(conflict("Unresolved device operation; review before bulk deletion"))}
+    }
+    for id in &input.ids{delete_record(&tx,id,reason)?;}
+    audit(&tx,"admin","device.bulk_delete","",&json!({"count":input.ids.len(),"reason":reason,"agent_may_remain":true}).to_string())?;
+    tx.commit()?;drop(c);s.registry.wake.notify_one();
+    Ok(Json(json!({"ok":true,"deleted":input.ids.len()})))
 }
