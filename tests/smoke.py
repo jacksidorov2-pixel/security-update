@@ -464,6 +464,7 @@ with tempfile.TemporaryDirectory() as work:
         after=call(route,ADMIN)
         assert after['device']['id']==rid and not after['device']['revoked'] and not after['device']['online']
         assert after['device']['last_seen'] is None and after['device']['inventory_at'] is None
+        assert after['device']['restore_pending_inventory'] is True and after['device']['package_count'] is None
         assert after['device']['inventory_revision']>before['inventory_revision']
         assert after['device']['classification']==before['classification']
         assert after['inventory']['hostname']==snap['hostname']  # historical raw snapshot retained
@@ -475,6 +476,7 @@ with tempfile.TemporaryDirectory() as work:
         call(ra+'/inventory',rt,snap)
         assert call(route,ADMIN)['device']['online']
         assert call(route,ADMIN)['device']['inventory_at'] is not None
+        assert call(route,ADMIN)['device']['restore_pending_inventory'] is False
         call(route+'/restore',ADMIN,{'confirmation':rid,'credentials_safe':True},status=409)
         # Revoke while an unresolved local operation is recorded: fail closed.
         active=call(route+'/jobs',ADMIN,{'kind':'scan'})['id']
@@ -484,9 +486,14 @@ with tempfile.TemporaryDirectory() as work:
         call(route+'/restore',ADMIN,{'confirmation':rid,'credentials_safe':True},status=409)
         call(ra+'/status',rt,status=401)
         # Marking compromised survives a subsequent ordinary revoke.
-        call(route+'/revoke-compromised',ADMIN,{'confirmation':rid})
-        call(route+'/revoke',ADMIN,{})
-        call(route+'/restore',ADMIN,{'confirmation':rid,'credentials_safe':True},status=409)
+        compromised=call(ap,ADMIN,{'label':'COMPROMISED-PILOT','platform':'linux'})
+        cid=compromised['device_id'];cr=ap+'/'+cid;ca='/api/v1/agent/'+cid
+        call(cr+'/revoke-compromised',compromised['token'],{'confirmation':cid},status=401)
+        call(cr+'/revoke-compromised',ADMIN,{'confirmation':'wrong'},status=400)
+        call(cr+'/revoke-compromised',ADMIN,{'confirmation':cid})
+        call(cr+'/revoke',ADMIN,{})
+        call(cr+'/restore',ADMIN,{'confirmation':cid,'credentials_safe':True},status=409)
+        call(ca+'/status',compromised['token'],status=401)
         # Pending approval cannot be elevated through restoration.
         pk=call(kp,ADMIN,{'label':'Pending restore','ttl_minutes':60,'max_uses':1})
         pid=str(uuid.uuid4());pt=uuid.uuid4().hex+uuid.uuid4().hex

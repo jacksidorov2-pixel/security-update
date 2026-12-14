@@ -152,7 +152,7 @@ fn rebuild(s:&App)->Result<(),ApiError>{
     let active=devices.iter().map(|m|m.id.clone()).collect::<BTreeSet<_>>();
     for meta in devices{
         if matching(&old,&meta,&feed).is_some_and(|e|now().saturating_sub(e.calculated_at)<if e.status=="feed_unavailable"{30}else{300}){continue}
-        let raw:Option<(Option<String>,i64)>={let c=db(s)?;c.query_row("SELECT CASE WHEN inventory_at IS NULL THEN NULL ELSE inventory_json END,inventory_revision FROM devices WHERE id=?1 AND revoked=0",[&meta.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?};
+        let raw:Option<(Option<String>,i64)>={let c=db(s)?;c.query_row("SELECT CASE WHEN restore_pending_inventory=1 THEN NULL ELSE inventory_json END,inventory_revision FROM devices WHERE id=?1 AND revoked=0",[&meta.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?};
         let Some((raw,revision))=raw else{continue};if revision!=meta.revision{continue}
         let inventory_digest=raw.as_deref().map(digest);
         // Keep the monotonic revision for claims and Store reconciliation,

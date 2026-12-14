@@ -3,6 +3,11 @@
 use super::*;
 
 pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
+    let mut q=c.prepare("PRAGMA table_info(devices)")?;
+    let names=q.query_map([],|r|r.get::<_,String>(1))?.collect::<Result<Vec<_>,_>>()?;drop(q);
+    if !names.iter().any(|name|name=="restore_pending_inventory"){
+        c.execute("ALTER TABLE devices ADD COLUMN restore_pending_inventory INTEGER NOT NULL DEFAULT 0",[])?;
+    }
     c.execute_batch("CREATE TABLE IF NOT EXISTS device_credential_blocks(
         device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
         blocked_at INTEGER NOT NULL);")
@@ -57,7 +62,7 @@ pub(super) async fn restore(State(s):State<App>,h:HeaderMap,Path(id):Path<String
     }
     // Preserve identity, approval, role, group, raw historical inventory and
     // all assignments. Invalidate current evidence and worker liveness.
-    tx.execute("UPDATE devices SET revoked=0,last_seen=NULL,inventory_at=NULL,inventory_revision=inventory_revision+1 WHERE id=?1 AND revoked=1",[&id])?;
+    tx.execute("UPDATE devices SET revoked=0,last_seen=NULL,inventory_at=NULL,restore_pending_inventory=1,inventory_revision=inventory_revision+1 WHERE id=?1 AND revoked=1",[&id])?;
     tx.execute("UPDATE managed_updaters SET last_seen=0 WHERE device_id=?1",[&id])?;
     tx.execute("UPDATE managed_removal_workers SET observed_at=0 WHERE device_id=?1",[&id])?;
     tx.execute("UPDATE removal_capabilities SET observed_at=0 WHERE device_id=?1",[&id])?;

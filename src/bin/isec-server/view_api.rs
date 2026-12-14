@@ -26,14 +26,14 @@ fn inventory_raw(c:&Connection,id:&str)->Result<Option<String>,ApiError>{
 pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):Path<(String,String)>)->Api{
     admin(&s,&h)?;
     if section=="vulnerabilities"{
-        let (revision,raw)={let c=db(&s)?;c.query_row("SELECT inventory_revision,CASE WHEN inventory_at IS NULL THEN NULL ELSE inventory_json END FROM devices WHERE id=?1",[&id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?))).optional()?.ok_or_else(missing)?};
+        let (revision,raw)={let c=db(&s)?;c.query_row("SELECT inventory_revision,CASE WHEN restore_pending_inventory=1 THEN NULL ELSE inventory_json END FROM devices WHERE id=?1",[&id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?))).optional()?.ok_or_else(missing)?};
         let copy=s.clone();let inventory_digest=raw.as_deref().map(digest);let cached=tokio::task::spawn_blocking(move||registry::cached_assessment(&copy,&id,revision,inventory_digest)).await.ok().flatten();
         let mut assessment=match cached{Some(a)=>a,None=>assess(&s,raw).await};let path=s.risk.path.clone();let threshold=s.risk.exploit_epss_threshold;
         let assessment=tokio::task::spawn_blocking(move||{risk::enrich_assessment(&path,&mut assessment,threshold);assessment}).await.map_err(|_|bad("risk enrichment unavailable"))?;
         return Ok(Json(json!({"assessment":assessment,"feed_sync":assessment_sync(&s,&assessment)})))
     }
     if matches!(section.as_str(),"inventory"|"updates"){
-        let (raw,workstation)={let c=db(&s)?;(if section=="updates"{c.query_row("SELECT CASE WHEN inventory_at IS NULL THEN NULL ELSE inventory_json END FROM devices WHERE id=?1",[&id],|r|r.get::<_,Option<String>>(0)).optional()?.ok_or_else(missing)?}else{inventory_raw(&c,&id)?},roles::workstation(&c,&id)?)};
+        let (raw,workstation)={let c=db(&s)?;(if section=="updates"{c.query_row("SELECT CASE WHEN restore_pending_inventory=1 THEN NULL ELSE inventory_json END FROM devices WHERE id=?1",[&id],|r|r.get::<_,Option<String>>(0)).optional()?.ok_or_else(missing)?}else{inventory_raw(&c,&id)?},roles::workstation(&c,&id)?)};
         let value=tokio::task::spawn_blocking(move||{
             let mut inv=raw.and_then(|r|serde_json::from_str::<Inventory>(&r).ok());
             let eligible=if section=="updates"&&workstation{inv.as_ref().map(|i|isec_update_center::patch::available_plan(i).updates).unwrap_or_default()}else{vec![]};
