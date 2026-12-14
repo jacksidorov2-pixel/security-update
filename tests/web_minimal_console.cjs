@@ -165,5 +165,20 @@ assert.deepEqual(charts[4].series[0].values,[75,null,null]);
 assert.deepEqual(charts[5].series[0].values,[66.7,null,null]);
 assert.deepEqual(historySegments([4,null,0,2,null]),[[[0,4]],[[2,0],[3,2]]]);
 assert.equal(historySla({sla:{evaluated_members:0,open_pairs:9,no_deadline_pairs:0,overdue_pairs:1}}),null);
+const realRows=[
+ {from:0,observed_at:10,risk:{confirmed_pairs:4}},
+ {from:3600,observed_at:3610,risk:{confirmed_pairs:6,severity_pairs:{critical:1,high:2,medium:1,low:1,unknown:1}}},
+ {from:7200,observed_at:null,risk:null},
+ {from:10800,observed_at:10810,risk:{confirmed_pairs:3,severity_pairs:{critical:0,high:1,medium:1,low:1,unknown:0}}}
+];
+const total=pulseModel(realRows,'total'),severity=pulseModel(realRows,'severity');
+assert.equal(total.lastTotal,3);assert.equal(total.delta,-1);
+assert.deepEqual(total.series[0].values,[4,6,null,3]);
+assert.deepEqual(severity.series[0].values,[null,1,null,0]);
+assert.deepEqual(severity.series[1].values,[null,2,null,1]);
+assert.equal(pulseModel([...realRows,{observed_at:14410,risk:{confirmed_pairs:null}}],'total').lastTotal,null);
+assert.equal(pulseModel([{observed_at:1,risk:{confirmed_pairs:3,severity_pairs:{critical:1,high:1,medium:1,low:1,unknown:0}}}],'severity').series[0].values[0],null);
+assert.equal(pulseModel([],'total').lastTotal,null);
+console.log('PASS: Risk Pulse historical schema, exact severity totals, null gaps, zero counts and delta');
 console.log('PASS: history preserves gaps, zero counts, explicit denominators and separate report/SLA metrics');
 `,historyCtx);
