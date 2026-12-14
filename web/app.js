@@ -1367,15 +1367,15 @@ function renderHistoryChart(spec,rows,step){
 }
 function renderSocHistory(data){
   const rows=data.items||[],key=JSON.stringify([data.period,rows]);
-  $('soc-history-status').textContent='Последняя выборка: '+time(data.server_time)+' · наблюдений в периоде: '+rows.filter(r=>r.observed_at!==null).length+' / '+rows.length+' · UTC';
+  $('soc-history-status').textContent='Последняя выборка: '+time(data.server_time)+' · часовых снимков: '+rows.reduce((n,r)=>n+(r.observed_hours??(r.observed_at!=null?1:0)),0)+' / '+rows.reduce((n,r)=>n+(r.expected_hours??1),0)+' · UTC';
   if(key===socHistoryKey)return;socHistoryKey=key;
   const root=$('soc-history'),grid=el('div','soc-history-grid'),series=historySeries(rows);
   for(const c of series)grid.append(renderHistoryChart(c,rows,data.bucket_seconds));
   const details=el('details','disclosure'),table=el('table'),head=el('thead'),body=el('tbody'),tr=el('tr');
   const columns=[['Пары CVE',r=>historyNumber(r.risk?.confirmed_pairs)],['Уникальные CVE',r=>historyNumber(r.risk?.unique_confirmed_cves)],['Оценено / всего',r=>r.risk?r.risk.evaluated_devices+' / '+r.risk.approved_devices:null],['Неполное покрытие',r=>historyNumber(r.risk?.partial_devices)],['Впервые',r=>historyNumber(r.events?.first_observed_pairs)],['Не совпадают',r=>historyNumber(r.events?.policy_no_longer_matched_pairs)],['Успешно',r=>historyNumber(r.events?.successful_reports)],['Ошибка',r=>historyNumber(r.events?.failed_reports)],['Проверка',r=>historyNumber(r.events?.review_reports)],['Перезагрузка',r=>historyNumber(r.events?.reboot_reports)],['Прочие',r=>historyNumber(r.events?.other_reports)],['Успешность, %',historyReports],['SLA, %',historySla],['Оценено SLA / в политиках',r=>r.sla?r.sla.evaluated_members+' / '+r.sla.policy_members:null]];
-  for(const label of ['Период UTC','Снимок UTC',...columns.map(x=>x[0])])tr.append(el('th','',label));
+  for(const label of ['Период UTC','Снимок UTC','Часов наблюдений',...columns.map(x=>x[0])])tr.append(el('th','',label));
   head.append(tr);table.append(head,body);
-  for(const r of rows){const row=el('tr');row.append(el('td','',historyLabel(r.from,data.bucket_seconds)),el('td','',r.observed_at?new Date(r.observed_at*1000).toISOString().slice(0,16).replace('T',' '):'—'));for(const [,fn] of columns)row.append(el('td','num',fn(r)??'—'));body.append(row)}
+  for(const r of rows){const row=el('tr');row.append(el('td','',historyLabel(r.from,data.bucket_seconds)),el('td','',r.observed_at?new Date(r.observed_at*1000).toISOString().slice(0,16).replace('T',' '):'—'),el('td','num',(r.observed_hours??0)+' / '+(r.expected_hours??'—')));for(const [,fn] of columns)row.append(el('td','num',fn(r)??'—'));body.append(row)}
   details.append(el('summary','','Точные значения и охват'),add(el('div','soc-history-table'),table));root.replaceChildren(grid,details);
 }
 async function refreshSocHistory(background=false){
