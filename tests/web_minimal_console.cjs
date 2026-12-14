@@ -121,7 +121,7 @@ console.log('PASS: current operational risk ordering excludes revoked, stale and
 `,socCtx);
 
 const analyticsCtx=vm.createContext({assert,console});
-vm.runInContext(slice('function scopeCoherent(','function syncSocScopeOptions(')+slice('function socApplications(','function renderSocApplications(')+slice('function socSourceState(,'function renderSocSources(')+`
+vm.runInContext(slice('function scopeCoherent(','function syncSocScopeOptions(')+slice('function socApplications(','function renderSocApplications(')+slice('function socSourceState(','function renderSocSources(')+`
 const fleet=[{id:'a',approval:'approved',inventory_revision:2,inventory_at:1000}];
 const payload={devices:[{id:'a',revision:2,inventory_at:1000,counts:{confirmed:1}}],applications:{total_components:1,items:[]}};
 assert.equal(socApplications(fleet,payload,1001).total_components,1);
