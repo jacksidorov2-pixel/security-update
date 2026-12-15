@@ -3,7 +3,7 @@ use super::*;
 use std::{collections::VecDeque,time::{Instant,Duration}};
 #[derive(Clone,PartialEq,Eq)]pub(super) struct CacheKey{inventory:[u8;32],feed:registry::FeedStamp,enriched:bool,risk:Option<risk::DisplayStamp>}
 pub(super) type AssessmentCache=Arc<Mutex<VecDeque<(CacheKey,Instant,Value)>>>;
-const CACHE_MAX:usize=64;
+const CACHE_MAX:usize=32;
 fn assessment_key(s:&App,raw:&str,enriched:bool)->Option<CacheKey>{
     Some(CacheKey{inventory:digest(raw),feed:registry::stamp(s)?,enriched,risk:enriched.then(||risk::display_stamp(&s.risk.path)).flatten()})
 }
