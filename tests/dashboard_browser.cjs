@@ -146,6 +146,28 @@ function kpi(label,value){return "[...document.querySelectorAll('#mosaic-kpis .s
   assert.equal(await evaluate("document.querySelector('[data-widget=apps]').hidden"),true);
   assert.equal(await evaluate("JSON.parse(localStorage.getItem('infraskop.dashboard.layout.v1')).widgets.find(x=>x.id==='apps').hidden"),true);
   assert.equal(await evaluate("Object.keys(JSON.parse(localStorage.getItem('infraskop.dashboard.layout.v1'))).sort().join(',')"),'version,widgets');
+  // Independent named boards, default persistence, and legacy layout compatibility.
+  await evaluate("document.getElementById('layout-profile-name').value='SOC SLA';document.getElementById('layout-profile-new').click()");
+  const customId=await evaluate("document.getElementById('layout-profile').value");
+  assert.notEqual(customId,'standard');
+  assert.equal(await evaluate("document.querySelector('[data-widget=pulse]').hidden"),false);
+  assert.equal(await evaluate("document.querySelector('[data-widget=kpi]').hidden"),true);
+  await evaluate("document.getElementById('layout-configure').click()");
+  assert.equal(await evaluate("document.getElementById('layout-profile').disabled"),true);
+  await evaluate("document.querySelector('[data-widget=sla] .layout-tools button:last-child').click();document.getElementById('layout-save').click()");
+  assert.equal(await evaluate("document.querySelector('[data-widget=sla]').hidden"),false);
+  await evaluate("document.getElementById('layout-profile-default').click()");
+  await evaluate("document.getElementById('layout-profile-name').value='SOC Copy';document.getElementById('layout-profile-copy').click()");
+  const copyId=await evaluate("document.getElementById('layout-profile').value");
+  assert.notEqual(copyId,customId);
+  assert.equal(await evaluate("document.querySelector('[data-widget=sla]').hidden"),false);
+  await evaluate("document.getElementById('layout-profile-name').value='SOC Renamed';document.getElementById('layout-profile-rename').click()");
+  assert.equal(await evaluate("document.getElementById('layout-profile').selectedOptions[0].textContent"),'SOC Renamed');
+  await evaluate("window.confirm=()=>true;document.getElementById('layout-profile-delete').click()");
+  assert.equal(await evaluate("document.getElementById('layout-profile').value"),'standard');
+  assert.equal(await evaluate("document.querySelector('[data-widget=apps]').hidden"),true);
+  assert.equal(await evaluate("JSON.parse(localStorage.getItem('infraskop.dashboard.profiles.v1')).profiles.length"),1);
+  await choose('layout-profile',customId);
   await send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:false},sessionId);
   await pause(250);
   const widths=await evaluate("(()=>{const e=document.getElementById('overview-view');return {client:e.clientWidth,scroll:e.scrollWidth,viewport:document.documentElement.clientWidth}})()");
@@ -164,6 +186,10 @@ function kpi(label,value){return "[...document.querySelectorAll('#mosaic-kpis .s
   await wait("location.search==='?navigation-test=1'&&document.readyState==='complete'&&document.getElementById('login-form')&&!document.getElementById('login').hidden",'direct-link login after full navigation');
   assert.equal(await evaluate("document.documentElement.dataset.theme"),'light');
   assert.equal(await evaluate("document.documentElement.dataset.motion"),'off');
+  assert.equal(await evaluate("document.getElementById('layout-profile').value"),customId);
+  assert.equal(await evaluate("document.querySelector('[data-widget=sla]').hidden"),false);
+  assert.equal(await evaluate("document.querySelector('[data-widget=kpi]').hidden"),true);
+  await choose('layout-profile','standard');
   assert.equal(await evaluate("document.querySelector('[data-widget=apps]').hidden"),true);
   assert.equal(await evaluate("[...document.getElementById('layout-grid').children].map(x=>x.dataset.widget).indexOf('events')"),4);
   await evaluate("document.getElementById('token').value="+JSON.stringify(admin)+";document.getElementById('login-form').requestSubmit()");
@@ -172,6 +198,9 @@ function kpi(label,value){return "[...document.querySelectorAll('#mosaic-kpis .s
   await evaluate("document.getElementById('overview-tab').click();document.getElementById('layout-configure').click();document.getElementById('layout-reset').click();document.getElementById('layout-save').click()");
   assert.equal(await evaluate("document.getElementById('layout-grid').hidden"),true);
   assert.equal(await evaluate("document.getElementById('mosaic-kpis').parentElement.id"),'overview-view');
+  await choose('layout-profile',customId);
+  await evaluate("window.confirm=()=>true;document.getElementById('layout-profile-delete').click()");
+  assert.equal(await evaluate("JSON.parse(localStorage.getItem('infraskop.dashboard.profiles.v1')).defaultId"),'standard');
   assert.deepEqual(exceptions,[]);
   console.log('PASS: real Chromium login, scope, grouped navigation, registration, theme persistence, direct links, history, pulse, approved brand motion, mobile and logout');
 })().catch(err=>{console.error(err.message);process.exitCode=1}).finally(async()=>{

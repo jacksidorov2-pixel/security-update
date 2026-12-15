@@ -1649,12 +1649,80 @@ function initDashboardLayout(){
     return out.concat(baseline.filter(x=>!seen.has(x.id)));
   }
   function load(){try{return normalize(JSON.parse(localStorage.getItem(key)))}catch{return defaults()}}
-  let saved=load(),draft=null,dragged=null;
+  // Keep the historic standard layout key intact. Custom profiles contain
+  // only bounded names and the same fixed widget layout, never data or tokens.
+  const profileKey='infraskop.dashboard.profiles.v1',standardId='standard',maxProfiles=12;
+  function cleanName(value){return typeof value==='string'?value.trim().replace(/[\u0000-\u001f\u007f]/g,'').slice(0,60).trim():''}
+  function readProfiles(){
+    const fallback={version:1,defaultId:standardId,profiles:[]};
+    try{
+      const raw=JSON.parse(localStorage.getItem(profileKey));
+      if(raw?.version!==1||!Array.isArray(raw.profiles)||raw.profiles.length>maxProfiles)return fallback;
+      const seen=new Set(),profiles=[];
+      for(const p of raw.profiles){
+        if(!p||typeof p.id!=='string'||!/^p-[a-z0-9-]{1,64}$/.test(p.id)||seen.has(p.id)||!cleanName(p.name))continue;
+        seen.add(p.id);profiles.push({id:p.id,name:cleanName(p.name),widgets:normalize({version:1,widgets:p.widgets})});
+      }
+      return {version:1,defaultId:seen.has(raw.defaultId)?raw.defaultId:standardId,profiles};
+    }catch{return fallback}
+  }
+  let store=readProfiles(),activeId=store.defaultId,standardSaved=load();
+  function activeLayout(){return activeId===standardId?standardSaved:store.profiles.find(p=>p.id===activeId)?.widgets||defaults()}
+  let saved=activeLayout(),draft=null,dragged=null;
   const widgets=new Map(),rows=[...root.querySelectorAll('.soc-operational')];
   const grid=el('div','layout-grid');grid.id='layout-grid';grid.hidden=true;
   const first=$('mosaic-kpis');first.before(grid);
   const status=$('layout-status'),editor=$('layout-editor'),configure=$('layout-configure');
+  const profileSelect=$('layout-profile'),profileName=$('layout-profile-name');
+  const profileActions=['layout-profile-new','layout-profile-copy','layout-profile-rename','layout-profile-delete','layout-profile-default'];
   function announce(s){status.textContent=s}
+  function persistProfiles(next){
+    try{localStorage.setItem(profileKey,JSON.stringify(next));store=next;return true}
+    catch{announce('Не удалось сохранить дашборды в браузере. Изменения не применены.');return false}
+  }
+  function syncProfiles(){
+    profileSelect.replaceChildren();
+    for(const p of [{id:standardId,name:'Штатный обзор'},...store.profiles]){
+      const opt=el('option','',p.name+(p.id===store.defaultId?' · стартовый':''));opt.value=p.id;profileSelect.append(opt)
+    }
+    profileSelect.value=activeId;profileSelect.disabled=!!draft;profileName.disabled=!!draft;
+    for(const id of profileActions)$(id).disabled=!!draft;
+    $('layout-profile-new').disabled=!!draft||store.profiles.length>=maxProfiles;
+    $('layout-profile-copy').disabled=$('layout-profile-new').disabled;
+    $('layout-profile-rename').disabled=!!draft||activeId===standardId;
+    $('layout-profile-delete').disabled=!!draft||activeId===standardId;
+    $('layout-profile-default').disabled=!!draft||activeId===store.defaultId;
+  }
+  function activate(id){
+    if(draft||id!==standardId&&!store.profiles.some(p=>p.id===id))return;
+    activeId=id;saved=activeLayout();profileName.value='';apply();
+  }
+  function makeProfile(copy){
+    if(draft||store.profiles.length>=maxProfiles)return;
+    const name=cleanName(profileName.value);
+    if(!name){announce('Введите название дашборда.');profileName.focus();return}
+    const id='p-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);
+    if(store.profiles.some(p=>p.id===id)){announce('Повторите создание.');return}
+    // An empty custom board starts with the shared pulse/period controls only.
+    const widgets=(copy?saved:defaults().map(w=>({...w,hidden:w.id!=='pulse'}))).map(w=>({...w}));
+    if(persistProfiles({...store,profiles:[...store.profiles,{id,name,widgets}]})){activate(id);announce('Дашборд создан. Добавьте нужные блоки в режиме настройки.')}
+  }
+  profileSelect.addEventListener('change',()=>activate(profileSelect.value));
+  $('layout-profile-new').addEventListener('click',()=>makeProfile(false));
+  $('layout-profile-copy').addEventListener('click',()=>makeProfile(true));
+  $('layout-profile-rename').addEventListener('click',()=>{
+    if(draft||activeId===standardId)return;
+    const name=cleanName(profileName.value);if(!name){announce('Введите новое название.');profileName.focus();return}
+    if(persistProfiles({...store,profiles:store.profiles.map(p=>p.id===activeId?{...p,name}:p)})){profileName.value='';syncProfiles();announce('Название сохранено.')}
+  });
+  $('layout-profile-delete').addEventListener('click',()=>{
+    if(draft||activeId===standardId||!confirm('Удалить выбранный локальный дашборд? Данные инфраструктуры не изменятся.'))return;
+    const next={...store,defaultId:store.defaultId===activeId?standardId:store.defaultId,profiles:store.profiles.filter(p=>p.id!==activeId)};
+    if(persistProfiles(next)){activate(standardId);announce('Дашборд удалён.')}
+  });
+  $('layout-profile-default').addEventListener('click',()=>{
+    if(!draft&&persistProfiles({...store,defaultId:activeId})){syncProfiles();announce('Стартовый дашборд сохранён в этом браузере.')}
+  });
   function move(id,to){
     if(!draft)return;
     const from=draft.findIndex(x=>x.id===id);
@@ -1688,8 +1756,8 @@ function initDashboardLayout(){
     widgets.set(id,{label,node,anchor,wrap,tools,up,down,size,visibility});
   }
   function apply(){
-    const layout=draft||saved,editing=!!draft,standard=!editing&&JSON.stringify(saved)===JSON.stringify(defaults());
-    editor.hidden=!editing;configure.hidden=editing;configure.setAttribute('aria-expanded',String(editing));
+    const layout=draft||saved,editing=!!draft,standard=activeId===standardId&&!editing&&JSON.stringify(saved)===JSON.stringify(defaults());
+    syncProfiles();editor.hidden=!editing;configure.hidden=editing;configure.setAttribute('aria-expanded',String(editing));
     grid.hidden=standard;
     for(const row of rows){row.classList.add('layout-original');row.hidden=!standard}
     if(standard){
@@ -1710,14 +1778,17 @@ function initDashboardLayout(){
   configure.addEventListener('click',()=>{draft=saved.map(x=>({...x}));apply();announce('Режим настройки. Изменения ещё не сохранены.');$('layout-save').focus()});
   $('layout-save').addEventListener('click',()=>{
     if(!draft)return;
-    try{localStorage.setItem(key,JSON.stringify({version:1,widgets:draft}))}
-    catch{announce('Не удалось сохранить раскладку в браузере. Изменения остаются в редакторе.');return}
-    saved=draft;draft=null;dragged=null;apply();announce('Раскладка сохранена в этом профиле браузера.');configure.focus();
+    if(activeId===standardId){
+      try{localStorage.setItem(key,JSON.stringify({version:1,widgets:draft}))}
+      catch{announce('Не удалось сохранить раскладку в браузере. Изменения остаются в редакторе.');return}
+      standardSaved=draft;
+    }else if(!persistProfiles({...store,profiles:store.profiles.map(p=>p.id===activeId?{...p,widgets:draft}:p)}))return;
+    saved=activeLayout();draft=null;dragged=null;apply();announce('Раскладка сохранена в этом профиле браузера.');configure.focus();
   });
   function cancel(){if(!draft)return;draft=null;dragged=null;apply();announce('Несохранённые изменения отменены.')}
   $('layout-cancel').addEventListener('click',()=>{cancel();configure.focus()});
-  $('layout-reset').addEventListener('click',()=>{if(draft){draft=defaults();apply();announce('Исходный макет выбран. Нажмите «Сохранить» для применения.')}});
-  $('logout').addEventListener('click',()=>{cancel();announce('')});
+  $('layout-reset').addEventListener('click',()=>{if(draft){draft=activeId===standardId?defaults():defaults().map(w=>({...w,hidden:w.id!=='pulse'}));apply();announce('Исходный макет выбран. Нажмите «Сохранить» для применения.')}});
+  $('logout').addEventListener('click',()=>{cancel();activate(store.defaultId);announce('')});
   apply();
 }
 initDashboardLayout();
