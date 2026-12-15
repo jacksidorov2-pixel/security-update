@@ -137,10 +137,14 @@ body{background:var(--bg)}.top{height:auto;min-height:60px;padding:10px 24px}.lo
 .layout-tools{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:6px;border:1px dashed var(--soc-line);border-radius:8px;margin-bottom:7px}
 .layout-tools .layout-handle{cursor:grab;flex:1 1 125px;text-align:left;overflow-wrap:anywhere;white-space:normal}
 .layout-tools select{max-width:100%;min-width:0}
+.layout-widget-settings{display:flex;flex:1 1 100%;gap:8px;align-items:center;flex-wrap:wrap;padding-top:5px;border-top:1px solid var(--soc-line)}
+.layout-widget-settings:empty{display:none}
+.layout-widget-settings label{display:flex;align-items:center;gap:5px;min-width:0}
+.layout-widget-settings select{width:auto;max-width:13rem}
 .layout-widget[data-suppressed="true"] .layout-tools{opacity:.8}
 .layout-target .layout-tools{outline:2px solid currentColor;outline-offset:2px}
 @media(max-width:1050px){.layout-widget[data-size="third"]{grid-column:span 6}}
-@media(max-width:720px){.layout-widget[data-size="half"],.layout-widget[data-size="third"]{grid-column:span 12}}
+@media(max-width:720px){.layout-widget[data-size="half"],.layout-widget[data-size="third"]{grid-column:span 12}.layout-widget-settings label,.layout-widget-settings select{width:100%;max-width:100%}}
 
 /* Local dashboard selector shares the existing compact layout and theme. */
 .dashboard-profiles{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap;width:100%;min-width:0}

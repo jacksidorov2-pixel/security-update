@@ -593,7 +593,7 @@ function resetNavigation(){
   for(const id of fleetFilterIds)$(id).value='';
   for(const id of ['cve-search','cve-priority','cve-risk','cve-exploit','cve-min-cvss','cve-min-epss'])$(id).value='';
   for(const id of ['cve-kev','cve-exploit-epss'])$(id).checked=false;
-  $('cve-sort').value='risk';$('mosaic-mode').value='risk';$('soc-history-period').value='7d';$('pulse-mode').value='total';$('mosaic-page').textContent='';
+  $('cve-sort').value='risk';$('mosaic-mode').value='risk';$('soc-history-period').value='7d';const detailPeriod=typeof document.getElementById==='function'?document.getElementById('soc-history-detail-period'):null;if(detailPeriod)detailPeriod.value='7d';$('pulse-mode').value='total';$('mosaic-page').textContent='';
   if(typeof history!=='undefined'&&typeof location!=='undefined')history.replaceState(null,'',location.pathname+location.search);
 }
 function setSection(section,load=true){
@@ -1430,6 +1430,13 @@ $('soc-policy-link').addEventListener('click',()=>setSection('policies'));
 $('soc-source-link').addEventListener('click',()=>setSection('sources'));
 
 let socHistoryRequest=null,socHistoryAt=0,socHistoryKey='';
+// The pulse and the detailed history have independent periods. Insert the
+// second allow-listed control without changing the stable server template.
+const historyDetailPeriod=el('select');historyDetailPeriod.id='soc-history-detail-period';
+for(const [value,label] of [['24h','24 часа'],['7d','7 дней'],['30d','30 дней'],['90d','90 дней']]){const option=el('option','',label);option.value=value;historyDetailPeriod.append(option)}
+historyDetailPeriod.value='7d';
+const historyPeriodLabel=el('label','widget-setting-label','Период ');historyPeriodLabel.append(historyDetailPeriod);
+$('soc-history').closest('.soc-panel')?.querySelector('.soc-controls')?.replaceChildren(historyPeriodLabel);
 function stopSocHistory(){socHistoryRequest?.abort();socHistoryRequest=null}
 function resetSocHistory(){stopSocHistory();socHistoryAt=0;socHistoryKey='';$('soc-history').replaceChildren();$('soc-history-status').textContent='История недоступна';resetPulse('История недоступна')}
 function historyNumber(v){return typeof v==='number'&&Number.isFinite(v)&&v>=0?v:null}
@@ -1574,7 +1581,6 @@ function renderHistoryChart(spec,rows,step){
 function renderSocHistory(data){
   const rows=data.items||[],key=JSON.stringify([data.period,rows]);
   $('soc-history-status').textContent='Последняя выборка: '+time(data.server_time)+' · часовых снимков: '+rows.reduce((n,r)=>n+(r.observed_hours??(r.observed_at!=null?1:0)),0)+' / '+rows.reduce((n,r)=>n+(r.expected_hours??1),0)+' · UTC';
-  renderPulse(data);
   if(key===socHistoryKey)return;socHistoryKey=key;
   const root=$('soc-history'),grid=el('div','soc-history-grid'),series=historySeries(rows);
   // Exposure has moved to the central pulse. Retain the five remaining charts and exact history.
@@ -1588,15 +1594,19 @@ function renderSocHistory(data){
 }
 async function refreshSocHistory(background=false){
   if(!token||mainSection!=='overview'||(background&&(socHistoryRequest||Date.now()-socHistoryAt<60000)))return;
-  stopSocHistory();const req=new AbortController(),e=epoch,period=$('soc-history-period').value;socHistoryRequest=req;
+  stopSocHistory();const req=new AbortController(),e=epoch,pulsePeriod=$('soc-history-period').value,detailPeriod=$('soc-history-detail-period').value;socHistoryRequest=req;
   try{
-    const data=await api('/dashboard/history?period='+encodeURIComponent(period),'GET',undefined,req.signal);
+    const pulse=api('/dashboard/history?period='+encodeURIComponent(pulsePeriod),'GET',undefined,req.signal);
+    const detail=pulsePeriod===detailPeriod?pulse:api('/dashboard/history?period='+encodeURIComponent(detailPeriod),'GET',undefined,req.signal);
+    const [pulseData,detailData]=await Promise.all([pulse,detail]);
     if(req!==socHistoryRequest||e!==epoch||mainSection!=='overview')return;
-    renderSocHistory(data);socHistoryAt=Date.now();
+    renderPulse(pulseData);renderSocHistory(detailData);socHistoryAt=Date.now();
   }catch(err){if(req===socHistoryRequest&&e===epoch&&err.name!=='AbortError'){$('soc-history').replaceChildren();socHistoryKey='';$('soc-history-status').textContent='История недоступна: '+err.message;resetPulse('История недоступна: '+err.message)}}
   finally{if(req===socHistoryRequest)socHistoryRequest=null}
 }
-$('soc-history-period').addEventListener('change',()=>{socHistoryAt=0;socHistoryKey='';$('soc-history').replaceChildren();$('soc-history-status').textContent='Загрузка периода';resetPulse('Загрузка периода');void refreshSocHistory()});
+function changeHistoryPeriod(pulse){socHistoryAt=0;if(!pulse){socHistoryKey='';$('soc-history').replaceChildren();$('soc-history-status').textContent='Загрузка периода'}else resetPulse('Загрузка периода');void refreshSocHistory()}
+$('soc-history-period').addEventListener('change',()=>changeHistoryPeriod(true));
+$('soc-history-detail-period').addEventListener('change',()=>changeHistoryPeriod(false));
 
 // Theme preference contains no operational or account data.
 const THEME_KEY='infraskop.theme.v1',themeMedia=window.matchMedia('(prefers-color-scheme: dark)');
@@ -1636,15 +1646,27 @@ function initDashboardLayout(){
     ['sources','Источники данных','.soc-source-panel','third'],
     ['history','Динамика безопасности','.soc-history-panel','full']
   ];
-  const sizes=['full','half','third'],defaults=()=>catalog.map(([id,,,size])=>({id,size,hidden:false}));
+  // Only existing typed controls can be stored. A profile can neither add an
+  // endpoint nor supply arbitrary query parameters, script or SQL.
+  const settingCatalog={
+    pulse:[['period','Период','soc-history-period',['24h','7d','30d','90d']],['metric','Слои','pulse-mode',['total','severity']]],
+    states:[['metric','Режим','mosaic-mode',['risk','updates']],['priority','Приоритет','mosaic-priority',['','p1','p2','p3','p4','unknown']],['signal','Сигнал','mosaic-signal',['','kev','exploit_epss']]],
+    events:[['category','Тип','soc-event-category',['','risk','connection','device','updates','agent']]],
+    history:[['period','Период','soc-history-detail-period',['24h','7d','30d','90d']]]
+  };
+  const settingDefaults={pulse:{period:'7d',metric:'total'},states:{metric:'risk',priority:'',signal:''},events:{category:''},history:{period:'7d'}};
+  const sizes=['full','half','third'];
+  function defaultSettings(id){return {...(settingDefaults[id]||{})}}
+  const defaults=()=>catalog.map(([id,,,size])=>({id,size,hidden:false,settings:defaultSettings(id)}));
+  function normalizeSettings(id,raw){const out={};for(const [key,,,allowed] of settingCatalog[id]||[]){const value=raw?.[key];out[key]=allowed.includes(value)?value:defaultSettings(id)[key]}return out}
   function normalize(raw){
     const baseline=defaults(),known=new Map(baseline.map(x=>[x.id,x]));
-    if(raw?.version!==1||!Array.isArray(raw.widgets)||raw.widgets.length>64)return baseline;
+    if(![1,2].includes(raw?.version)||!Array.isArray(raw.widgets)||raw.widgets.length>64)return baseline;
     const out=[],seen=new Set();
     for(const entry of raw.widgets){
       if(!entry||!known.has(entry.id)||seen.has(entry.id))continue;
       const base=known.get(entry.id);seen.add(entry.id);
-      out.push({id:base.id,size:sizes.includes(entry.size)?entry.size:base.size,hidden:entry.id!=='pulse'&&entry.hidden===true});
+      out.push({id:base.id,size:sizes.includes(entry.size)?entry.size:base.size,hidden:entry.id!=='pulse'&&entry.hidden===true,settings:normalizeSettings(entry.id,entry.settings)});
     }
     return out.concat(baseline.filter(x=>!seen.has(x.id)));
   }
@@ -1654,16 +1676,16 @@ function initDashboardLayout(){
   const profileKey='infraskop.dashboard.profiles.v1',standardId='standard',maxProfiles=12;
   function cleanName(value){return typeof value==='string'?value.trim().replace(/[\u0000-\u001f\u007f]/g,'').slice(0,60).trim():''}
   function readProfiles(){
-    const fallback={version:1,defaultId:standardId,profiles:[]};
+    const fallback={version:2,defaultId:standardId,profiles:[]};
     try{
       const raw=JSON.parse(localStorage.getItem(profileKey));
-      if(raw?.version!==1||!Array.isArray(raw.profiles)||raw.profiles.length>maxProfiles)return fallback;
+      if(![1,2].includes(raw?.version)||!Array.isArray(raw.profiles)||raw.profiles.length>maxProfiles)return fallback;
       const seen=new Set(),profiles=[];
       for(const p of raw.profiles){
         if(!p||typeof p.id!=='string'||!/^p-[a-z0-9-]{1,64}$/.test(p.id)||seen.has(p.id)||!cleanName(p.name))continue;
         seen.add(p.id);profiles.push({id:p.id,name:cleanName(p.name),widgets:normalize({version:1,widgets:p.widgets})});
       }
-      return {version:1,defaultId:seen.has(raw.defaultId)?raw.defaultId:standardId,profiles};
+      return {version:2,defaultId:seen.has(raw.defaultId)?raw.defaultId:standardId,profiles};
     }catch{return fallback}
   }
   let store=readProfiles(),activeId=store.defaultId,standardSaved=load();
@@ -1677,7 +1699,7 @@ function initDashboardLayout(){
   const profileActions=['layout-profile-new','layout-profile-copy','layout-profile-rename','layout-profile-delete','layout-profile-default'];
   function announce(s){status.textContent=s}
   function persistProfiles(next){
-    try{localStorage.setItem(profileKey,JSON.stringify(next));store=next;return true}
+    try{next={...next,version:2};localStorage.setItem(profileKey,JSON.stringify(next));store=next;return true}
     catch{announce('Не удалось сохранить дашборды в браузере. Изменения не применены.');return false}
   }
   function syncProfiles(){
@@ -1695,7 +1717,7 @@ function initDashboardLayout(){
   }
   function activate(id){
     if(draft||id!==standardId&&!store.profiles.some(p=>p.id===id))return;
-    activeId=id;saved=activeLayout();profileName.value='';apply();
+    activeId=id;saved=activeLayout();profileName.value='';apply();applySettings(saved,true);
   }
   function makeProfile(copy){
     if(draft||store.profiles.length>=maxProfiles)return;
@@ -1704,7 +1726,7 @@ function initDashboardLayout(){
     const id='p-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);
     if(store.profiles.some(p=>p.id===id)){announce('Повторите создание.');return}
     // An empty custom board starts with the shared pulse/period controls only.
-    const widgets=(copy?saved:defaults().map(w=>({...w,hidden:w.id!=='pulse'}))).map(w=>({...w}));
+    const widgets=(copy?saved:defaults().map(w=>({...w,hidden:w.id!=='pulse'}))).map(w=>({...w,settings:{...w.settings}}));
     if(persistProfiles({...store,profiles:[...store.profiles,{id,name,widgets}]})){activate(id);announce('Дашборд создан. Добавьте нужные блоки в режиме настройки.')}
   }
   profileSelect.addEventListener('change',()=>activate(profileSelect.value));
@@ -1752,8 +1774,21 @@ function initDashboardLayout(){
     size.addEventListener('change',()=>{if(draft){draft.find(x=>x.id===id).size=size.value;apply();size.focus()}});
     const visibility=button('Скрыть',()=>{if(draft&&!required){const x=draft.find(x=>x.id===id);x.hidden=!x.hidden;apply();visibility.focus()}});
     visibility.disabled=!!required;visibility.title=required?'Пульс содержит общие настройки периода и полноэкранного режима':'';
-    tools.append(handle,up,down,size,visibility);wrap.append(tools);
-    widgets.set(id,{label,node,anchor,wrap,tools,up,down,size,visibility});
+    tools.append(handle,up,down,size,visibility);
+    const settings=el('div','layout-widget-settings');
+    for(const [setting,label,control,allowed] of settingCatalog[id]||[]){
+      const select=el('select');select.dataset.setting=setting;select.setAttribute('aria-label',label+': '+catalog.find(x=>x[0]===id)[1]);
+      for(const option of $(control).options){if(allowed.includes(option.value)){const copy=el('option','',option.textContent);copy.value=option.value;select.append(copy)}}
+      select.addEventListener('change',()=>{if(draft){draft.find(x=>x.id===id).settings[setting]=select.value;announce(label+' сохранён в черновике виджета «'+catalog.find(x=>x[0]===id)[1]+'».')}});
+      const field=el('label','',label+' ');field.append(select);settings.append(field);
+    }
+    if(settings.childElementCount)tools.append(settings);wrap.append(tools);
+    widgets.set(id,{label,node,anchor,wrap,tools,up,down,size,visibility,settings});
+  }
+  function applySettings(layout,refresh){
+    for(const item of layout)for(const [setting,,control,allowed] of settingCatalog[item.id]||[]){const value=item.settings?.[setting];if(allowed.includes(value))$(control).value=value}
+    if(token){renderMosaic(true);if(pulseData)renderPulse(pulseData)}
+    if(refresh&&token&&mainSection==='overview'){socEventBefore=null;socEventNext=null;socEventKey='';void refreshSocEvents();socHistoryAt=0;void refreshSocHistory()}
   }
   function apply(){
     const layout=draft||saved,editing=!!draft,standard=activeId===standardId&&!editing&&JSON.stringify(saved)===JSON.stringify(defaults());
@@ -1770,25 +1805,26 @@ function initDashboardLayout(){
       w.wrap.hidden=!editing&&item.hidden;w.node.hidden=item.hidden;
       w.tools.hidden=!editing;w.up.disabled=i===0;w.down.disabled=i===layout.length-1;
       w.size.value=item.size;w.visibility.textContent=item.hidden?'Вернуть':'Скрыть';
+      for(const [setting,,,allowed] of settingCatalog[item.id]||[]){const select=w.settings.querySelector('[data-setting="'+setting+'"]');if(select&&allowed.includes(item.settings?.[setting]))select.value=item.settings[setting]}
       if(w.node.parentNode!==w.wrap)w.wrap.append(w.node);
       // Avoid moving a focused block unless its position actually changes.
       if(grid.children[i]!==w.wrap)grid.insertBefore(w.wrap,grid.children[i]||null);
     }
   }
-  configure.addEventListener('click',()=>{draft=saved.map(x=>({...x}));apply();announce('Режим настройки. Изменения ещё не сохранены.');$('layout-save').focus()});
+  configure.addEventListener('click',()=>{draft=saved.map(x=>({...x,settings:{...x.settings}}));apply();announce('Режим настройки. Изменения ещё не сохранены.');$('layout-save').focus()});
   $('layout-save').addEventListener('click',()=>{
     if(!draft)return;
     if(activeId===standardId){
-      try{localStorage.setItem(key,JSON.stringify({version:1,widgets:draft}))}
+      try{localStorage.setItem(key,JSON.stringify({version:2,widgets:draft}))}
       catch{announce('Не удалось сохранить раскладку в браузере. Изменения остаются в редакторе.');return}
       standardSaved=draft;
     }else if(!persistProfiles({...store,profiles:store.profiles.map(p=>p.id===activeId?{...p,widgets:draft}:p)}))return;
-    saved=activeLayout();draft=null;dragged=null;apply();announce('Раскладка сохранена в этом профиле браузера.');configure.focus();
+    saved=activeLayout();draft=null;dragged=null;apply();applySettings(saved,true);announce('Раскладка и настройки виджетов сохранены в этом профиле браузера.');configure.focus();
   });
-  function cancel(){if(!draft)return;draft=null;dragged=null;apply();announce('Несохранённые изменения отменены.')}
+  function cancel(){if(!draft)return;draft=null;dragged=null;apply();applySettings(saved,false);announce('Несохранённые изменения отменены.')}
   $('layout-cancel').addEventListener('click',()=>{cancel();configure.focus()});
-  $('layout-reset').addEventListener('click',()=>{if(draft){draft=activeId===standardId?defaults():defaults().map(w=>({...w,hidden:w.id!=='pulse'}));apply();announce('Исходный макет выбран. Нажмите «Сохранить» для применения.')}});
+  $('layout-reset').addEventListener('click',()=>{if(draft){draft=(activeId===standardId?defaults():defaults().map(w=>({...w,hidden:w.id!=='pulse'}))).map(w=>({...w,settings:{...w.settings}}));apply();announce('Исходный макет выбран. Нажмите «Сохранить» для применения.')}});
   $('logout').addEventListener('click',()=>{cancel();activate(store.defaultId);announce('')});
-  apply();
+  applySettings(saved,false);apply();
 }
 initDashboardLayout();
