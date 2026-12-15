@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 60840)
+Total output lines: 1830
+
 'use strict';
 const $=id=>document.getElementById(id);let token='',devices=[],selected=null,detail=null,tab='inventory',busy=false,epoch=0;
 let viewRequest=null,viewGeneration=0,viewLoading=false,viewError='',renderedView=null;
@@ -562,306 +565,7 @@ const fleetFilterIds=['filter','platform-filter','status-filter','environment-fi
 const fleetStates=new Map();
 let fleetView='ws',softwareView='updates';
 function sectionFromHash(hash){
-  const route=String(hash||'').replace(/^#\/?/,'').replace(/\/$/,'');
-  const aliases={devices:'ws',workstations:'ws',servers:'servers',unknown:'unknown','without-role':'unknown',ws:'ws',software:'updates',updates:'updates',vulnerabilities:'cve',cve:'cve'};
-  return Object.keys(sectionRoutes).find(k=>sectionRoutes[k]===route)||(Object.hasOwn(aliases,route)?aliases[route]:null);
-}
-function saveFleetState(section){
-  if(!fleetSections.has(section))return;
-  fleetStates.set(section,{selected,tab,filters:Object.fromEntries(fleetFilterIds.map(id=>[id,$(id).value]))});
-}
-function restoreFleetState(section){
-  stopView();const stored=fleetStates.get(section);
-  selected=stored?.selected||null;tab=stored?.tab||'inventory';detail=null;renderedView=null;
-  for(const id of fleetFilterIds){
-    const input=$(id),value=stored?.filters?.[id]||'';
-    if(id==='environment-filter'){
-      input.replaceChildren();const all=el('option','','Все окружения');all.value='';input.append(all);
-      if(value){const opt=el('option','',value);opt.value=value;input.append(opt)}
-    }
-    input.value=value;
-  }
-  $('detail').replaceChildren(el('div','empty',selected?'Загрузка устройства…':'Выберите устройство'));
-}
-function updateSectionUrl(section){
-  if(typeof location==='undefined'||typeof history==='undefined')return;
-  const hash='#'+sectionRoutes[section];
-  if(location.hash!==hash)history.pushState(null,'',hash);
-}
-function resetNavigation(){
-  fleetStates.clear();fleetView='ws';softwareView='updates';
-  for(const id of fleetFilterIds)$(id).value='';
-  for(const id of ['cve-search','cve-priority','cve-risk','cve-exploit','cve-min-cvss','cve-min-epss'])$(id).value='';
-  for(const id of ['cve-kev','cve-exploit-epss'])$(id).checked=false;
-  $('cve-sort').value='risk';$('mosaic-mode').value='risk';$('soc-history-period').value='7d';$('pulse-mode').value='total';$('mosaic-page').textContent='';
-  if(typeof history!=='undefined'&&typeof location!=='undefined')history.replaceState(null,'',location.pathname+location.search);
-}
-function setSection(section,load=true){
-  if(!Object.hasOwn(sectionRoutes,section))section='overview';
-  const previous=mainSection,fleet=fleetSections.has(section),software=softwareSections.has(section);
-  if(previous!==section){saveFleetState(previous);if(fleet)restoreFleetState(section)}
-  if(fleet)fleetView=section;if(software)softwareView=section;
-  mainSection=section;
-  if(section!=='overview'&&document.fullscreenElement===$('overview-view'))void document.exitFullscreen().catch(()=>{});
-  updateSectionUrl(section);
-  $('section-heading').textContent=fleet?'Устройства':software?'Программное обеспечение':({overview:'Обзор безопасности',agents:'Агенты',policies:'Политики',sources:'Источники данных'})[section]||'Инфраскоп';
-  $('metrics').hidden=section!=='ws';$('registration-menu').hidden=!fleet;$('workstation-actions').hidden=section!=='ws';$('device-list-heading').textContent=({ws:'Рабочие станции',servers:'Серверы',unknown:'Устройства без роли'})[section]||'Устройства';
-  $('device-subnav').hidden=!fleet;$('software-subnav').hidden=!software;
-  for(const menu of document.querySelectorAll('.action-menu'))menu.open=false;
-  for(const [id,active] of [['overview-tab',section==='overview'],['devices-tab',fleet],['software-tab',software],['agents-tab',section==='agents'],['policies-tab',section==='policies'],['sources-tab',section==='sources'],['ws-tab',section==='ws'],['servers-tab',section==='servers'],['unknown-tab',section==='unknown'],['updates-tab',section==='updates'],['cve-tab',section==='cve']]){
-    $(id).classList.toggle('active',active);$(id).setAttribute('aria-pressed',String(active));
-  }
-  for(const [key,viewId] of [['overview','overview-view'],['ws','workstations-view'],['cve','vulnerabilities-view'],['updates','updates-view'],['agents','agents-view'],['policies','policies-view'],['sources','sources-view']])$(viewId).hidden=key==='ws'?!fleet:section!==key;
-  if(!fleet)stopView();if(section!=='overview'){stopMosaic();stopSocEvents();stopSocAnalytics();stopSocHistory();}if(section!=='cve')stopCves();if(section!=='updates')stopUpdates();if(section!=='agents')stopAgents();if(section!=='policies')stopPolicies();if(section!=='sources')stopSources();
-  if(load){if(fleet)renderDevices();if(section==='overview'){void refreshMosaic();void refreshSocEvents(true);void refreshSocAnalytics();void refreshSocHistory();}else if(section==='cve')void refreshCves();else if(section==='updates')void refreshUpdateCatalog();else if(section==='agents')void refreshAgents();else if(section==='policies')void refreshPolicies();else if(section==='sources')void refreshSources();else if(fleet&&selected)void loadView()}
-}
-
-function priorityPill(priority){return pill(priority||'unknown',priority==='critical'||priority==='high'?'bad':'warning')}
-const riskPriorities={p1:'P1 · срочно',p2:'P2 · высокий',p3:'P3 · средний',p4:'P4 · низкий',unknown:'Не определён'};
-const riskReasons={kev:'Эксплуатация подтверждена CISA',vendor_critical:'Critical по поставщику',cvss_and_epss:'CVSS ≥ 9 и EPSS ≥ 20%',vendor_high:'High по поставщику',cvss_critical:'CVSS ≥ 9',epss_high:'EPSS ≥ 10%',public_exploit:'Верифицированная запись о публичном эксплойте / PoC',exploit_and_epss:'Публичный эксплойт и высокий актуальный EPSS',medium_or_cvss:'Medium по поставщику или CVSS ≥ 4',low_or_cvss:'Низкая важность или низкий CVSS',insufficient_data:'Недостаточно данных'};
-const riskStatus={fresh:'актуально',stale:'устарело',not_scored:'нет оценки',not_loaded:'нет данных'};
-function riskPill(r){return pill(riskPriorities[r?.priority]||riskPriorities.unknown,['p1','p2'].includes(r?.priority)?'bad':r?.priority==='p3'?'warning':'')}
-function riskScore(r,kind){const score=r?.[kind]?.score;if(score==null)return '—';return (kind==='cvss'?score.toFixed(1):(score*100).toFixed(2)+'%')+(r[kind+'_status']==='stale'?' · устар.':'')}
-function kevLabel(r){return r?.kev===true?'Да'+(r.kev_status==='stale'?' · устар.':''):r?.kev===false?'Нет':'—'}
-const exploitLabels={present:'Есть',review:'Требуется проверка',not_found:'Не найден',unknown:'Нет данных'};
-function exploitLabel(r){const e=r?.public_exploit;return (exploitLabels[e?.status]||exploitLabels.unknown)+(e?.edb_checked_at&&!e.edb_fresh&&['present','review'].includes(e?.status)&&(e.verified_edb_id||e.review_edb_id)?' · устар.':'')}
-function exploitPill(r){return pill(exploitLabel(r),r?.public_exploit?.status==='present'?'bad':r?.public_exploit?.status==='review'?'warning':'')}
-function exploitDetail(c,r){
-  const e=r?.public_exploit;if(!e)return;
-  title(c,'Публичный эксплойт / PoC');
-  c.append(add(el('div','actions'),exploitPill(r),e.combined?pill('Высокий EPSS + эксплойт','bad'):el('span','muted','Порог EPSS: '+(e.epss_threshold*100).toFixed(1)+'%')));
-  if(e.edb_checked_at)c.append(row('Exploit-DB','Проверка каталога: '+time(e.edb_checked_at),e.edb_fresh?'Актуально':'Последние известные данные'));
-  for(const [key,label] of [['verified_edb_id','Верифицированная запись'],['review_edb_id','Неверифицированная запись']]){
-    if(e[key])c.append(row(label,'Exploit-DB · точная связь CVE','EDB-ID '+e[key]));
-  }
-  if(e.nvd_tagged_references!=null)c.append(row('NVD','Метки Exploit — только свидетельство для проверки'+(e.nvd_checked_at?' · '+time(e.nvd_checked_at):''),String(e.nvd_tagged_references)+(e.nvd_fresh?'':' · устар.')));
-  c.append(el('p','muted','Наличие записи о публичном PoC не гарантирует эксплуатацию установленной версии. KEV подтверждает эксплуатацию в атаках, но не публичность. Приоритет — для аналитика, не разрешение на установку.'));
-}
-function riskDetail(c,r,id){
-  if(!r)return;title(c,'Приоритет устранения');
-  c.append(add(el('div','actions'),riskPill(r),pill('KEV: '+kevLabel(r),r.kev===true?'bad':''),el('small','muted','CVSS '+riskScore(r,'cvss')+' · EPSS '+riskScore(r,'epss')+' · Эксплойт: '+exploitLabel(r))));
-  c.append(el('p','muted',riskReasons[r.reason]||r.reason));
-  const main=c;c=disclosure('Обоснование и источники риска');
-  c.append(row('CVSS',r.cvss?(r.cvss.version+' · '+r.cvss.source+' · '+r.cvss.metric_type):'Оценка не получена',riskScore(r,'cvss')));
-  if(r.cvss)c.append(el('p','muted risk-vector',r.cvss.vector));
-  c.append(row('EPSS',r.epss?('Дата: '+r.epss.score_date+' · процентиль: '+(r.epss.percentile*100).toFixed(1)+'%'):'Оценка не получена',riskScore(r,'epss')));
-  exploitDetail(c,r);
-  if(r.kev_details)c.append(row('CISA KEV','Добавлено: '+r.kev_details.date_added+' · срок CISA (не наш SLA): '+r.kev_details.due_date,'Ransomware: '+(r.kev_details.ransomware||'—')));
-  c.append(el('p','muted','NVD: '+(riskStatus[r.cvss_status]||'—')+' · EPSS: '+(riskStatus[r.epss_status]||'—')+' · KEV: '+(riskStatus[r.kev_status]||'—')));
-  const link=el('a','','NVD ↗');link.href='https://nvd.nist.gov/vuln/detail/'+encodeURIComponent(id);link.target='_blank';link.rel='noopener noreferrer';c.append(link);main.append(c);
-}
-let riskFeedRequest=null;
-async function refreshRiskFeeds(){
-  if(!token||mainSection!=='cve'||riskFeedRequest)return;
-  const req=new AbortController();riskFeedRequest=req;const e=epoch;
-  try{
-    const a=await api('/risk-feeds','GET',undefined,req.signal);if(req!==riskFeedRequest||e!==epoch)return;
-    const root=$('risk-feed-status');root.replaceChildren(el('strong','','Источники оценки риска'));
-    const line=el('div','actions');const labels={kev:'CISA KEV',epss:'EPSS',exploitdb:'Exploit-DB','nvd:modified':'NVD · изменения'};
-    const phases={ready:'готово',downloading:'загрузка',importing:'импорт',error:'ошибка',pending:'ожидание',disabled:'отключено'};
-    for(const [key,name] of Object.entries(labels)){
-      const f=a.sources?.[key];const m=f?.metadata;const st=f?.activity?.phase;
-      const label=name+': '+(phases[st]||'нет данных')+(m?' · '+(key==='epss'?m.source_date:time(m.checked_at)):'')+(m&&!f.fresh?' · устарело':'');
-      const p=pill(label,st==='error'?'bad':f?.fresh?'ok':'warning');if(f?.activity?.error){p.title=f.activity.error;p.addEventListener('click',()=>setSection('sources'));p.classList.add('source-error-link')}line.append(p);
-    }
-    const annual=a.annual_activity;const loaded=a.nvd_years_indexed===a.nvd_years_total;
-    const n=pill('NVD · годы: '+(a.nvd_years_indexed??a.nvd_years_loaded)+'/'+a.nvd_years_total+(annual?.phase==='downloading'?' · загрузка':annual?.phase==='importing'?' · импорт':annual?.phase==='error'?' · ошибка':''),loaded?'ok':'warning');if(annual?.error)n.title=annual.error;line.append(n);line.append(button('Подробнее →',()=>setSection('sources')));root.append(line);
-    if(!loaded)root.append(el('small','muted','Исторические CVSS загружаются постепенно. Отсутствие оценок не означает отсутствие риска.'));
-    $('risk-sync').disabled=!a.enabled||a.queued;
-  }catch(err){if(err.name!=='AbortError'&&e===epoch)$('risk-feed-status').replaceChildren(el('span','warning','Не удалось получить статусы источников риска'))}finally{if(riskFeedRequest===req)riskFeedRequest=null}
-}
-async function refreshCves(background=false){if(!token||mainSection!=='cve'||(background&&cveRequest))return;if($('risk-feed-disclosure').open)void refreshRiskFeeds();cveRequest?.abort();const req=new AbortController();cveRequest=req;const e=epoch;try{const q=new URLSearchParams({q:$('cve-search').value,priority:$('cve-priority').value,risk:$('cve-risk').value,kev:$('cve-kev').checked,exploit:$('cve-exploit').value,exploit_epss:$('cve-exploit-epss').checked,sort:$('cve-sort').value,offset:cveOffset,limit:100});for(const [id,key,scale] of [['cve-min-cvss','min_cvss',1],['cve-min-epss','min_epss',100]]){const f=$(id);if(f.value&&f.checkValidity())q.set(key,Number(f.value)/scale)}const a=await api('/vulnerabilities?'+q,'GET',undefined,req.signal);if(req!==cveRequest||e!==epoch)return;cveTotal=a.total;if(cveOffset>=a.total&&cveOffset>0){cveOffset=Math.max(0,Math.floor((a.total-1)/100)*100);cveRequest=null;void refreshCves();return}$('cve-count').textContent=`CVE: ${a.unique_cves} · станций с совпадениями: ${a.affected} · оценено: ${a.evaluated} из ${a.devices}`+(a.indexing?' · в обработке: '+a.indexing:'')+(a.stale?' · устаревшие данные: '+a.stale:'')+(a.risk_summary?' · P1: '+a.risk_summary.urgent+' · KEV: '+a.risk_summary.kev+' · Эксплойт: '+(a.risk_summary.public_exploits??0)+' · EPSS + эксплойт: '+(a.risk_summary.exploit_epss??0):'');const rows=$('cve-rows');rows.replaceChildren();for(const x of a.items){const tr=el('tr',x.cve===cveSelected?'selected':'');tr.tabIndex=0;tr.addEventListener('click',()=>showCve(x.cve));tr.addEventListener('keydown',ev=>{if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();showCve(x.cve)}});add(tr,add(el('td','device-name'),el('div','',x.cve)),add(el('td'),priorityPill(x.priority)),add(el('td'),riskPill(x.risk)),el('td','num',riskScore(x.risk,'cvss')),el('td','num',riskScore(x.risk,'epss')),add(el('td'),pill(kevLabel(x.risk),x.risk?.kev===true?'bad':'')),add(el('td'),exploitPill(x.risk)),el('td','num',String(x.device_count)),el('td','num',x.fixable_devices),el('td','num',x.update_count));rows.append(tr)}$('cve-empty').hidden=a.items.length>0;$('cve-page').textContent=a.total?`${cveOffset+1}–${Math.min(cveOffset+100,a.total)} из ${a.total}`:'0';$('cve-prev').disabled=cveOffset===0;$('cve-next').disabled=cveOffset+100>=a.total;$('approve-all-cves').disabled=!a.unique_cves;if(!background&&cveSelected)void showCve(cveSelected)}catch(err){if(err.name!=='AbortError'&&e===epoch)error(err)}finally{if(cveRequest===req)cveRequest=null}}
-async function showCve(id){cveSelected=id;cveDetailRequest?.abort();const req=new AbortController();cveDetailRequest=req;const e=epoch;for(const tr of $('cve-rows').children)tr.classList.toggle('selected',tr.firstElementChild.firstElementChild.textContent===id);const root=$('cve-detail');root.replaceChildren(el('p','muted','Загрузка '+id+'…'));try{const a=await api('/vulnerabilities/'+encodeURIComponent(id),'GET',undefined,req.signal);if(req!==cveDetailRequest||e!==epoch)return;root.replaceChildren(add(el('div','card-head'),el('h2','',a.cve),priorityPill(a.priority)));const c=el('div','content');root.append(c);c.append(el('p','muted',`Станций с совпадениями: ${a.device_count} · доступно исправление на ${a.fixable_devices} станциях`));const risk=disclosure('Оценка риска и источники','registry-risk-'+id);risk.append(el('p','muted','Только потенциальные совпадения: '+(a.review_devices||0)));c.append(add(el('div','finding-summary'),riskPill(a.risk),el('span','num','CVSS '+riskScore(a.risk,'cvss')),el('span','num','EPSS '+riskScore(a.risk,'epss')),pill('KEV: '+kevLabel(a.risk),a.risk?.kev===true?'bad':''),exploitPill(a.risk)));riskDetail(risk,a.risk,id);for(const [vendor,label,url] of [['canonical','Canonical','https://ubuntu.com/security/'],['debian','Debian','https://security-tracker.debian.org/tracker/'],['rhel','Red Hat','https://access.redhat.com/security/cve/'],['fedora','NVD','https://nvd.nist.gov/vuln/detail/'],['nvd','NVD (CPE)','https://nvd.nist.gov/vuln/detail/'],['rocky','NVD (Rocky)','https://nvd.nist.gov/vuln/detail/'],['almalinux','NVD (AlmaLinux)','https://nvd.nist.gov/vuln/detail/']]){if(a.devices.some(d=>d.findings.some(f=>f.vendor===vendor))){const link=el('a','',label+' ↗');link.href=url+encodeURIComponent(id);link.target='_blank';link.rel='noopener noreferrer';risk.append(add(el('div'),link));}}c.append(risk);const approve=button('Одобрить исправления на всех затронутых ПК',()=>bulkApprove('/vulnerabilities/'+encodeURIComponent(id)+'/approve','Одобрить доступные исправления '+id+' для всех затронутых станций?'),'primary');approve.disabled=!a.fixable_devices;c.append(add(el('div','actions'),approve));c.append(el('p','muted','Для каждой станции сервер использует её точные версии пакетов. Неоценённые, устаревшие и неподтверждённые исправления пропускаются.'));for(const d of a.devices){const block=el('div','cve-device');block.append(add(el('div','card-head'),el('h3','',d.label),button('Открыть ПК',()=>{setSection('ws',false);void select(d.device_id)})));block.append(el('p','muted',d.os+' · снимок '+time(d.inventory_at)));for(const f of d.findings){block.append(row(f.source_package,(f.vendor==='kaspersky'?'Kaspersky · проверить антивирусные базы · ':f.vendor==='nvd'?'NVD/CPE · потенциальное совпадение · ':f.vendor==='apple'?'Apple · потенциальное совпадение · ':f.vendor==='debian'?'Debian · требуется проверка происхождения · ':f.state==='vendor_investigating'?'VEX · исследуется поставщиком · ':f.evidence==='redhat_vex'?'VEX · потенциальное совпадение · ':f.evidence==='central_rpm_updateinfo'?'updateinfo · потенциальное совпадение · ':'')+'Установлено: '+f.source_version,f.fixed_source_version?(f.evidence==='central_rpm_updateinfo'?'Версия advisory: ':'Версия исправления: ')+f.fixed_source_version:'Нет подтверждённой версии'));if(f.vendor==='apple'||f.vendor==='kaspersky'){const link=el('a','',f.vendor==='apple'?'Бюллетень Apple ↗':'Бюллетень Kaspersky ↗');link.href=f.vendor==='apple'?appleAdvisoryUrl(f):'https://support.kaspersky.com/vulnerability/list-of-advisories/12430#181125';link.target='_blank';link.rel='noopener noreferrer';block.append(link)}}if(d.updates.length){for(const u of d.updates)block.append(row(u.name,u.source+(u.rpm_pin?' · '+u.rpm_pin.repo+' · '+u.rpm_pin.source_package:''),u.installed+' → '+u.target))}else block.append(el('p','warning','Подтверждённого доступного исправления нет.'));c.append(block)}}catch(err){if(err.name!=='AbortError'&&e===epoch)root.replaceChildren(el('p','error',err.message))}finally{if(cveDetailRequest===req)cveDetailRequest=null}}
-const bulkLabels={awaiting_user:'Создано задание',extended:'Задание дополнено',already_approved:'Уже одобрено',skipped:'Пропущено'};
-function showBulk(a){const root=$('bulk-result');root.replaceChildren(el('p','muted',`Новых: ${a.created} · дополнено: ${a.extended} · уже одобрено: ${a.already_approved} · пропущено: ${a.skipped}`));if(a.unassessed)root.append(el('p','warning','Устройств без актуальной оценки CVE: '+a.unassessed));for(const d of a.devices||[])root.append(row(d.label,d.result.reason||((d.result.packages??d.result.update_count??d.result.count??'')+' пакетов'),bulkLabels[d.result.status]||d.result.status));$('bulk-dialog').showModal()}
-let bulkBusy=false;
-async function bulkApprove(path,prompt,body={}){if(bulkBusy||!confirm(prompt+' Сотрудники должны подтвердить установку.'))return;bulkBusy=true;try{const a=await api(path,'POST',body);showBulk(a);await refresh();if(mainSection==='cve')void refreshCves()}catch(e){error(e)}finally{bulkBusy=false}}
-async function approveDeviceAll(d){if(!confirm('Одобрить все доступные поддерживаемые обновления на '+d.label+'? Сотрудник должен подтвердить установку.'))return;try{const a=await api('/devices/'+d.id+'/patches/all','POST',{});checkedUpdates.delete(d.id);showBulk({created:Number(a.status==='awaiting_user'),extended:Number(a.status==='extended'),already_approved:Number(a.status==='already_approved'),skipped:0,devices:[{label:d.label,result:a}]});if(selected===d.id)switchTab('jobs');await refresh()}catch(e){error(e)}}
-$('risk-sync').addEventListener('click',async()=>{try{await api('/risk-feeds','POST',{});await refreshRiskFeeds()}catch(e){error(e)}});
-$('overview-tab').addEventListener('click',()=>setSection('overview'));$('devices-tab').addEventListener('click',()=>setSection(fleetView));$('software-tab').addEventListener('click',()=>setSection(softwareView));window.addEventListener('hashchange',()=>{if(token){const next=sectionFromHash(location.hash)||'overview';if(next!==mainSection)setSection(next)}});$('ws-tab').addEventListener('click',()=>setSection('ws'));$('servers-tab').addEventListener('click',()=>setSection('servers'));$('unknown-tab').addEventListener('click',()=>setSection('unknown'));$('cve-tab').addEventListener('click',()=>setSection('cve'));$('approve-fleet').addEventListener('click',()=>bulkApprove('/updates/approve-all','Одобрить все доступные поддерживаемые обновления на всех зарегистрированных станциях?'));$('approve-all-cves').addEventListener('click',()=>bulkApprove('/vulnerabilities/approve-all','Одобрить все подтверждённые доступные исправления CVE на всех станциях?'));$('refresh-cves').addEventListener('click',()=>refreshCves());$('sync-cves').addEventListener('click',async()=>{setSection('sources')});$('cve-prev').addEventListener('click',()=>{cveOffset=Math.max(0,cveOffset-100);void refreshCves()});$('cve-next').addEventListener('click',()=>{cveOffset+=100;void refreshCves()});for(const id of ['cve-search','cve-priority','cve-risk','cve-kev','cve-exploit','cve-exploit-epss','cve-min-cvss','cve-min-epss','cve-sort'])$(id)?.addEventListener('input',()=>{cveOffset=0;clearTimeout(cveTimer);cveTimer=setTimeout(()=>refreshCves(),200)});
-
-let updateOffset=0,updateTotal=0,updateSelected=null,updateRequest=null,updateDetailRequest=null,updateTimer=null;
-function stopUpdates(){updateRequest?.abort();updateDetailRequest?.abort();updateRequest=null;updateDetailRequest=null;clearTimeout(updateTimer)}
-function clearUpdateDetail(){updateDetailRequest?.abort();updateDetailRequest=null;updateSelected=null;$('update-detail').replaceChildren(add(el('div','empty'),el('h2','','Выберите обновление'),el('p','','Станции и фактические версии ПО.')))}
-function resetUpdates(){stopUpdates();updateOffset=0;updateTotal=0;clearUpdateDetail();$('update-rows').replaceChildren();$('update-groups').replaceChildren();$('update-os').replaceChildren(Object.assign(el('option','','Все ОС'),{value:''}));$('update-search').value=''}
-function updateKey(x){return {os:x.os,source:x.source,name:x.name,target:x.target}}
-function osLabel(os){return os.replace(/^linux · /,'Linux · ').replace(/^macos · /,'macOS · ')}
-function chooseUpdateOs(os){$('update-os').value=os;updateOffset=0;clearUpdateDetail();void refreshUpdateCatalog()}
-async function refreshUpdateCatalog(background=false){
-  if(!token||mainSection!=='updates'||(background&&updateRequest))return;
-  updateRequest?.abort();const req=new AbortController();updateRequest=req;const e=epoch;
-  try{
-    const os=$('update-os').value,q=new URLSearchParams({os,q:$('update-search').value,offset:updateOffset,limit:100});
-    const a=await api('/updates?'+q,'GET',undefined,req.signal);if(req!==updateRequest||e!==epoch)return;
-    const select=$('update-os');select.replaceChildren(Object.assign(el('option','','Все ОС'),{value:''}));
-    const groups=$('update-groups');groups.replaceChildren();
-    for(const g of a.groups){
-      select.append(Object.assign(el('option','',osLabel(g.os)),{value:g.os}));
-      groups.append(button(osLabel(g.os)+' · '+g.update_count,()=>chooseUpdateOs(g.os),g.os===os?'primary':'ghost'));
-    }
-    if(os&&!a.groups.some(g=>g.os===os)){updateOffset=0;clearUpdateDetail();updateRequest=null;void refreshUpdateCatalog();return}
-    select.value=os;const group=a.groups.find(g=>g.os===os);
-    $('approve-update-os').disabled=!group?.eligible_count;$('approve-update-fleet').disabled=!a.groups.some(g=>g.eligible_count);
-    updateTotal=a.total;if(updateOffset>=a.total&&updateOffset>0){updateOffset=Math.max(0,Math.floor((a.total-1)/100)*100);updateRequest=null;void refreshUpdateCatalog();return}
-    $('update-count').textContent='Позиций: '+a.total+' · групп ОС: '+a.groups.length+(a.indexing?' · в обработке: '+a.indexing:'');
-    const rows=$('update-rows');rows.replaceChildren();
-    for(const x of a.items){
-      const k=updateKey(x),id=JSON.stringify(k),tr=el('tr',id===updateSelected?'selected':'');tr.tabIndex=0;
-      tr.addEventListener('click',()=>showUpdate(k));tr.addEventListener('keydown',ev=>{if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();void showUpdate(k)}});
-      add(tr,add(el('td'),el('div','device-name',x.name),el('small','device-sub',osLabel(x.os)+' · '+x.source)),el('td','value',x.target),el('td','num',x.device_count),add(el('td'),pill(String(x.eligible_devices),x.eligible_devices?'ok':'warning')));tr.dataset.update=id;rows.append(tr);
-    }
-    $('update-empty').hidden=a.items.length>0;$('update-prev').disabled=updateOffset===0;$('update-next').disabled=updateOffset+100>=a.total;$('update-page').textContent=a.total?String(updateOffset+1)+'–'+Math.min(updateOffset+100,a.total)+' из '+a.total:'0';
-  }catch(err){if(err.name!=='AbortError'&&e===epoch){$('update-count').textContent=err.message;error(err)}}finally{if(updateRequest===req)updateRequest=null}
-}
-async function showUpdate(k){
-  updateSelected=JSON.stringify(k);updateDetailRequest?.abort();const req=new AbortController();updateDetailRequest=req;const e=epoch;
-  for(const tr of $('update-rows').children)tr.classList.toggle('selected',tr.dataset.update===updateSelected);
-  const root=$('update-detail');root.replaceChildren(el('p','muted','Загрузка…'));
-  try{
-    const a=await api('/updates/detail?'+new URLSearchParams(k),'GET',undefined,req.signal);if(req!==updateDetailRequest||e!==epoch)return;
-    const count=a.devices.filter(d=>d.eligible).length;
-    root.replaceChildren(add(el('div','card-head'),el('h2','',k.name),pill(k.source)));
-    const c=el('div','content');root.append(c);c.append(el('p','muted',osLabel(k.os)+' · '+k.target+' · станций: '+a.devices.length+' · доступно к одобрению: '+count));
-    const approve=button('Одобрить на всех подходящих станциях',()=>bulkApprove('/updates/approve','Одобрить '+k.name+' → '+k.target+' для '+osLabel(k.os)+'?',k),'primary');approve.disabled=!count;c.append(approve);
-    for(const d of a.devices){const item=row(d.label,(d.installed||'Версия не определена')+' → '+d.target+' · '+time(d.inventory_at),d.eligible?'Доступно':'Только обзор / устарело');c.append(item)}
-  }catch(err){if(err.name!=='AbortError'&&e===epoch)root.replaceChildren(el('p','error',err.message))}finally{if(updateDetailRequest===req)updateDetailRequest=null}
-}
-$('updates-tab').addEventListener('click',()=>setSection('updates'));
-$('refresh-updates').addEventListener('click',()=>refreshUpdateCatalog());
-$('update-os').addEventListener('change',()=>chooseUpdateOs($('update-os').value));
-$('update-search').addEventListener('input',()=>{updateOffset=0;clearUpdateDetail();clearTimeout(updateTimer);updateTimer=setTimeout(()=>refreshUpdateCatalog(),200)});
-$('update-prev').addEventListener('click',()=>{updateOffset=Math.max(0,updateOffset-100);void refreshUpdateCatalog()});
-$('update-next').addEventListener('click',()=>{updateOffset+=100;void refreshUpdateCatalog()});
-$('approve-update-fleet').addEventListener('click',()=>bulkApprove('/updates/approve-all','Одобрить все доступные поддерживаемые обновления на всех станциях?'));
-$('approve-update-os').addEventListener('click',()=>{const os=$('update-os').value;if(os)void bulkApprove('/updates/approve-os','Одобрить все доступные обновления для '+osLabel(os)+'?',{os})});
-const agentReasonLabels={device_not_approved_linux:'Отозвано / не одобрено / неподдерживаемая ОС',updater_missing:'Нет системного модуля',heartbeat_stale:'Связь с модулем устарела',already_current:'Уже актуальная версия',incompatible:'Несовместимая архитектура, версия или ключ',release_active:'Есть активное / неподтверждённое назначение',patch_active:'Сначала завершите задание обновления ПО',not_published:'Нет опубликованной цели',removal_pending:'Выполняется удаление агента'};
-function supervisorLabel(v){return ({configured:'Настроен',legacy:'Старая схема',unknown:'Не определён'})[v]||'Нет данных (старый агент)'}
-let agentFleet=null,agentSelection=new Set(),agentRequest=null,agentBusy=false;
-function stopAgents(){agentRequest?.abort();agentRequest=null}
-function resetAgents(){stopAgents();agentFleet=null;agentSelection.clear();$('agents-rows').replaceChildren();$('agent-release-info').replaceChildren();$('agents-search').value='';$('agents-filter').value='';$('agents-count').textContent='Загрузка…';$('agents-approve').disabled=true}
-function filteredAgents(){
-  const q=$('agents-search').value.trim().toLowerCase(),f=$('agents-filter').value;
-  return (agentFleet?.devices||[]).filter(d=>{
-    const w=d.managed_updater,active=['queued','running','installed_pending_restart','manual_review'].includes(d.latest_release?.status);
-    if(q&&![d.label,d.os_version,d.agent_version,w?.version].some(v=>String(v||'').toLowerCase().includes(q)))return false;
-    return !f||(f==='eligible'?d.eligible:f==='active'?active:f==='attention'?(!d.revoked&&d.approval==='approved'&&(!w?.online||w?.supervisor!=='configured'||['failed','manual_review','expired'].includes(d.latest_release?.status)||d.reboot_required)):f==='online'?w?.online:f==='current'?d.reason==='already_current':true);
-  })
-}
-function fleetManifests(a){return a?.manifests|| (a?.manifest?[a.manifest]:[])}
-function fleetTarget(a,d){return d.target_manifest||(!a?.manifests?a?.manifest:null)}
-function fleetSignature(a){return fleetManifests(a).map(m=>m.sha256).sort().join(',')}
-function selectedTargets(a,ids){
-  const wanted=new Set(ids), groups=new Map();
-  for(const d of a?.devices||[]){const m=fleetTarget(a,d);if(!wanted.has(d.id)||!d.eligible||!m)continue;
-    if(!groups.has(m.sha256))groups.set(m.sha256,{manifest:m,ids:[]});
-    groups.get(m.sha256).ids.push(d.id);
-  }return [...groups.values()];
-}
-function updateAgentSelection(){
-  $('agents-selected').textContent='Выбрано: '+agentSelection.size;
-  $('agents-approve').disabled=!agentSelection.size||!fleetManifests(agentFleet).length||agentBusy;
-  $('agents-clear').disabled=!agentSelection.size;$('agents-select').disabled=!filteredAgents().some(d=>d.eligible);
-}
-function openAgentDevice(d,section){
-  setSection(roleSection(devices.find(x=>x.id===d.id)||d),false);selected=d.id;tab=section;stopView();renderedView=null;detail=null;renderDevices();void loadView();
-}
-function renderAgents(){
-  const a=agentFleet;if(!a)return;
-  const valid=new Set(a.devices.filter(d=>d.eligible).map(d=>d.id));for(const id of agentSelection)if(!valid.has(id))agentSelection.delete(id);
-  const filtered=filteredAgents(),rows=$('agents-rows');rows.replaceChildren();
-  $('agents-count').textContent='Устройств: '+a.devices.length+' · доступно к обновлению: '+valid.size+' · системных модулей на связи: '+a.devices.filter(d=>d.managed_updater?.online).length+' · показано: '+filtered.length;
-  const info=$('agent-release-info');info.replaceChildren();
-  if(fleetManifests(a).length){const versions=disclosure('Доступные версии','agent-versions');for(const m of fleetManifests(a))versions.append(row(m.platform+' · '+m.arch,'',m.version));info.append(versions);}
-  else info.append(el('p','muted','Нет опубликованных версий агента. Это не означает, что установленный агент устарел.'));
-  if(!a.bootstrap_ready)info.append(el('p','warning','Публичный ключ для первоначального доверия не опубликован.'));
-  for(const d of filtered){
-    const w=d.managed_updater,r=d.latest_release,e=d.last_error;
-    const tr=el('tr'),check=el('input');check.type='checkbox';check.className='check';check.disabled=!d.eligible||agentBusy;check.checked=agentSelection.has(d.id);check.setAttribute('aria-label','Выбрать '+d.label);check.addEventListener('change',()=>{if(check.checked)agentSelection.add(d.id);else agentSelection.delete(d.id);updateAgentSelection()});
-    const known=devices.find(x=>x.id===d.id),headless=known?.classification?.automatic?.headless_inventory_only===true;
-    const name=add(el('td'),el('b','device-name',d.label),el('small','device-sub',(d.os_version||d.platform)+(headless?' · без GUI':'')),button('Карточка',()=>openAgentDevice(d,'agent')));
-    if(d.revoked)name.append(button('Восстановить регистрацию',()=>restoreRegistration(d)));const user=add(el('td'),el('b','',d.agent_version||'—'),el('small','device-sub','Снимок: '+time(d.inventory_at)));
-    const system=add(el('td'),w?pill(w.online?'● На связи':'○ Не в сети',w.online?'ok':'warning'):pill('Нет модуля','warning'),el('small','device-sub',w?(w.version+' · '+time(w.last_seen)):'—'));
-    if(w&&w.supervisor!=='configured')system.append(el('small','warning',supervisorLabel(w.supervisor)));
-    const history=el('td');
-    if(r){history.append(pill(r.status==='succeeded'?'Подтверждён':labels[r.status]||r.status,r.status==='succeeded'?'ok':r.status==='failed'?'bad':'warning'),el('small','device-sub',r.version+' · '+time(r.updated_at)),el('small','device-sub',r.message||''));if(['queued','manual_review','installed_pending_restart'].includes(r.status))history.append(button('Закрыть',async()=>{if(confirm('Закрыть назначение '+d.label+'? Это не откатывает бинарник. Убедитесь, что установка не выполняется.'))try{await api('/devices/'+d.id+'/releases/'+r.id+'/cancel','POST');await refreshAgents()}catch(err){error(err)}}));}
-    else history.append(el('small','muted','Назначений нет'));
-    const diag=add(el('td'),pill(d.eligible?'Можно обновить':agentReasonLabels[d.reason]||'Недоступно',d.eligible?'ok':d.reason==='not_published'?'':'warning'));
-    const target=fleetTarget(a,d);if(target)diag.append(el('small','device-sub','Цель: '+target.version+' · '+target.platform+' / '+target.arch));
-    if(w&&d.agent_version&&w.version!==d.agent_version)diag.append(el('small','warning','Модуль и инвентаризация: разные версии; проверьте запуск службы и следующий снимок'));
-    if(d.reboot_required===true)diag.append(el('small','warning','Требуется перезагрузка'));
-    if(d.removal_preflight)drawRemovalStatus(diag,d,true);
-    if(e){const history=disclosure('Последняя ошибка','agent-error-'+d.id);history.append(el('small','device-sub',time(e.updated_at)),el('small','device-sub',e.message||labels[e.status]),button('Детали',()=>openAgentDevice(d,e.kind==='agent'?'agent':'jobs')));diag.append(history)}
-    add(tr,add(el('td'),check),name,user,system,history,diag);rows.append(tr);
-  }
-  $('agents-empty').hidden=filtered.length!==0;updateAgentSelection();
-}
-async function refreshAgents(background=false){
-  if(!token||mainSection!=='agents'||(background&&agentRequest))return;
-  agentRequest?.abort();const req=new AbortController();agentRequest=req;const e=epoch;
-  try{const a=await api('/agents','GET',undefined,req.signal);if(req!==agentRequest||e!==epoch)return;
-    if(fleetSignature(agentFleet)!==fleetSignature(a))agentSelection.clear();agentFleet=a;renderAgents();
-  }catch(err){if(err.name!=='AbortError'&&e===epoch){$('agents-count').textContent=err.message;error(err)}}finally{if(agentRequest===req)agentRequest=null}
-}
-async function assignAgents(ids,m,prompt){
-  if(agentBusy||!ids.length||!m||!confirm(prompt+' Версия '+m.version+'; станций: '+ids.length+'. Обновление самого агента выполняется без действий сотрудника.'))return;
-  agentBusy=true;const e=epoch;updateAgentSelection();
-  try{const a=await api('/agents/releases','POST',{sha256:m.sha256,device_ids:ids});if(e!==epoch)return;
-    for(const id of ids)agentSelection.delete(id);
-    const root=$('bulk-result');root.replaceChildren(el('p','muted','Версия '+a.version+' · назначено: '+a.created+' · пропущено: '+a.skipped));
-    for(const d of a.devices)root.append(row(d.label,agentReasonLabels[d.result.reason]||'',d.result.status==='queued'?'Назначено':'Пропущено'));
-    $('bulk-dialog').showModal();await refresh();await refreshAgents();
-  }catch(err){if(e===epoch)error(err)}finally{agentBusy=false;updateAgentSelection()}
-}
-$('agents-tab').addEventListener('click',()=>setSection('agents'));
-$('refresh-agents').addEventListener('click',()=>refreshAgents());
-for(const id of ['agents-search','agents-filter'])$(id).addEventListener('input',renderAgents);
-$('agents-select').addEventListener('click',()=>{for(const d of filteredAgents())if(d.eligible)agentSelection.add(d.id);renderAgents()});
-$('agents-clear').addEventListener('click',()=>{agentSelection.clear();renderAgents()});
-async function assignSelectedTargets(){
-  if(agentBusy)return;
-  const groups=selectedTargets(agentFleet,[...agentSelection]);if(!groups.length)return;
-  const description=groups.map(g=>g.manifest.platform+' / '+g.manifest.arch+' → '+g.manifest.version+': '+g.ids.length).join('\n');
-  if(!confirm('Назначить подписанные обновления выбранным агентам?\n'+description+'\nБез действий сотрудника; только сам агент.'))return;
-  agentBusy=true;const e=epoch;updateAgentSelection();const root=$('bulk-result');root.replaceChildren();
-  try{
-    for(const g of groups){
-      if(e!==epoch)return;
-      try{
-        const a=await api('/agents/releases','POST',{sha256:g.manifest.sha256,device_ids:g.ids});if(e!==epoch)return;
-        for(const id of g.ids)agentSelection.delete(id);
-        root.append(el('p','muted',g.manifest.platform+' / '+g.manifest.arch+' · '+a.version+' · назначено: '+a.created+' · пропущено: '+a.skipped));
-        for(const d of a.devices)root.append(row(d.label,agentReasonLabels[d.result.reason]||'',d.result.status==='queued'?'Назначено':'Пропущено'));
-      }catch(err){if(e!==epoch)return;root.append(el('p','warning',g.manifest.platform+' / '+g.manifest.arch+': '+err.message));}
-    }
-    $('bulk-dialog').showModal();await refresh();await refreshAgents();
-  }finally{agentBusy=false;updateAgentSelection()}
-}
-$('agents-approve').addEventListener('click',assignSelectedTargets);
-const removalStates={queued:'Ожидает проверки',running:'Проверка выполняется',checked:'Системные компоненты проверены',blocked:'Есть ограничения',cancelled:'Проверка отменена',expired:'Срок проверки истёк',unsupported:'Агент не поддерживает проверку',already_pending:'Проверка уже назначена'};
-const removalChecks={protected_install:'Защищённые системные файлы',system_service_present:'Системная headless-служба',updater_timer_present:'Таймер самообновления'};
-function removalActive(d){return ['queued','running'].includes(d.removal_preflight?.latest?.status)}
-function removalEligible(d){return !d.revoked&&d.approval==='approved'&&d.removal_preflight?.supported===true&&d.removal_preflight.execution_enabled===false&&!removalActive(d)}
-function drawRemovalStatus(c,d,compact){
-  const info=d.removal_preflight,j=info.latest;
-  if(!compact)title(c,'Проверка перед удалением');
-  if(j){
-    c.append(el('small','device-sub',removalStates[j.status]||'Неизвестный результат'));
-    if(!compact&&j.result){
-      c.append(row('Режим установки','',({desktop:'Обычный Linux',headless:'Linux headless',unknown:'Не определён'})[j.result.layout]||'—'));
-      for(const [key,name] of Object.entries(removalChecks))c.append(row(name,'',j.result[key]===true?'Да':'Нет'));
-    }
-    if(j.status==='queued'&&!d.revoked)c.append(button('Отменить проверку',async()=>{
-      if(!confirm('Отменить диагностику '+d.label+'?'))return;
-      try{await api('/devices/'+d.id+'/removal-preflight/'+j.id+'/cancel','POST',{});await refresh();await refreshAgents()}catch(e){error(e)}
-    }));
-  }
-  if(removalEligible(d))c.append(button('Проверить перед удалением',()=>openRemovalPreflight([d])));
-  else if(!info.supported&&!compact)c.append(el('p','muted','Проверка пока не поддерживается этим агентом.'));
-  if(!compact)c.append(el('p','muted','Это диагностика, а не деинсталляция. Даже успешная проверка не разрешает удаление.'));
-  if(d.headless_removal)drawHeadlessRemoval(c,d,compact);
-  if(d.managed_removal)drawManagedRemoval(c,d,compact);
-}
-const headlessRemovalStates={awaiting_local:'Ожидает администратора на сервере',running:'Локальное удаление',manual_review:'Требуется проверить / завершить локально',core_removed:'Системные компоненты удалены по отчёту агента; доступ отозван',cancelled:'Разрешение отменено',expired:'Разрешение истекло'};
+  const route=String(hash||'').replace(/^#\…10840 tokens truncated… администратора на сервере',running:'Локальное удаление',manual_review:'Требуется проверить / завершить локально',core_removed:'Системные компоненты удалены по отчёту агента; доступ отозван',cancelled:'Разрешение отменено',expired:'Разрешение истекло'};
 function drawHeadlessRemoval(c,d,compact){
   const info=d.headless_removal,j=info.latest;
   if(j)c.append(el('small','device-sub',headlessRemovalStates[j.status]||'Неизвестный статус удаления'));
@@ -1430,6 +1134,13 @@ $('soc-policy-link').addEventListener('click',()=>setSection('policies'));
 $('soc-source-link').addEventListener('click',()=>setSection('sources'));
 
 let socHistoryRequest=null,socHistoryAt=0,socHistoryKey='';
+// The pulse and the detailed history have independent periods. Insert the
+// second allow-listed control without changing the stable server template.
+const historyDetailPeriod=el('select');historyDetailPeriod.id='soc-history-detail-period';
+for(const [value,label] of [['24h','24 часа'],['7d','7 дней'],['30d','30 дней'],['90d','90 дней']]){const option=el('option','',label);option.value=value;historyDetailPeriod.append(option)}
+historyDetailPeriod.value='7d';
+const historyPeriodLabel=el('label','widget-setting-label','Период ');historyPeriodLabel.append(historyDetailPeriod);
+$('soc-history').closest('.soc-panel')?.querySelector('.soc-controls')?.replaceChildren(historyPeriodLabel);
 function stopSocHistory(){socHistoryRequest?.abort();socHistoryRequest=null}
 function resetSocHistory(){stopSocHistory();socHistoryAt=0;socHistoryKey='';$('soc-history').replaceChildren();$('soc-history-status').textContent='История недоступна';resetPulse('История недоступна')}
 function historyNumber(v){return typeof v==='number'&&Number.isFinite(v)&&v>=0?v:null}
@@ -1574,7 +1285,6 @@ function renderHistoryChart(spec,rows,step){
 function renderSocHistory(data){
   const rows=data.items||[],key=JSON.stringify([data.period,rows]);
   $('soc-history-status').textContent='Последняя выборка: '+time(data.server_time)+' · часовых снимков: '+rows.reduce((n,r)=>n+(r.observed_hours??(r.observed_at!=null?1:0)),0)+' / '+rows.reduce((n,r)=>n+(r.expected_hours??1),0)+' · UTC';
-  renderPulse(data);
   if(key===socHistoryKey)return;socHistoryKey=key;
   const root=$('soc-history'),grid=el('div','soc-history-grid'),series=historySeries(rows);
   // Exposure has moved to the central pulse. Retain the five remaining charts and exact history.
@@ -1588,15 +1298,19 @@ function renderSocHistory(data){
 }
 async function refreshSocHistory(background=false){
   if(!token||mainSection!=='overview'||(background&&(socHistoryRequest||Date.now()-socHistoryAt<60000)))return;
-  stopSocHistory();const req=new AbortController(),e=epoch,period=$('soc-history-period').value;socHistoryRequest=req;
+  stopSocHistory();const req=new AbortController(),e=epoch,pulsePeriod=$('soc-history-period').value,detailPeriod=$('soc-history-detail-period').value;socHistoryRequest=req;
   try{
-    const data=await api('/dashboard/history?period='+encodeURIComponent(period),'GET',undefined,req.signal);
+    const pulse=api('/dashboard/history?period='+encodeURIComponent(pulsePeriod),'GET',undefined,req.signal);
+    const detail=pulsePeriod===detailPeriod?pulse:api('/dashboard/history?period='+encodeURIComponent(detailPeriod),'GET',undefined,req.signal);
+    const [pulseData,detailData]=await Promise.all([pulse,detail]);
     if(req!==socHistoryRequest||e!==epoch||mainSection!=='overview')return;
-    renderSocHistory(data);socHistoryAt=Date.now();
+    renderPulse(pulseData);renderSocHistory(detailData);socHistoryAt=Date.now();
   }catch(err){if(req===socHistoryRequest&&e===epoch&&err.name!=='AbortError'){$('soc-history').replaceChildren();socHistoryKey='';$('soc-history-status').textContent='История недоступна: '+err.message;resetPulse('История недоступна: '+err.message)}}
   finally{if(req===socHistoryRequest)socHistoryRequest=null}
 }
-$('soc-history-period').addEventListener('change',()=>{socHistoryAt=0;socHistoryKey='';$('soc-history').replaceChildren();$('soc-history-status').textContent='Загрузка периода';resetPulse('Загрузка периода');void refreshSocHistory()});
+function changeHistoryPeriod(pulse){socHistoryAt=0;if(!pulse){socHistoryKey='';$('soc-history').replaceChildren();$('soc-history-status').textContent='Загрузка периода'}else resetPulse('Загрузка периода');void refreshSocHistory()}
+$('soc-history-period').addEventListener('change',()=>changeHistoryPeriod(true));
+$('soc-history-detail-period').addEventListener('change',()=>changeHistoryPeriod(false));
 
 // Theme preference contains no operational or account data.
 const THEME_KEY='infraskop.theme.v1',themeMedia=window.matchMedia('(prefers-color-scheme: dark)');
@@ -1636,15 +1350,27 @@ function initDashboardLayout(){
     ['sources','Источники данных','.soc-source-panel','third'],
     ['history','Динамика безопасности','.soc-history-panel','full']
   ];
-  const sizes=['full','half','third'],defaults=()=>catalog.map(([id,,,size])=>({id,size,hidden:false}));
+  // Only existing typed controls can be stored. A profile can neither add an
+  // endpoint nor supply arbitrary query parameters, script or SQL.
+  const settingCatalog={
+    pulse:[['period','Период','soc-history-period',['24h','7d','30d','90d']],['metric','Слои','pulse-mode',['total','severity']]],
+    states:[['metric','Режим','mosaic-mode',['risk','updates']],['priority','Приоритет','mosaic-priority',['','p1','p2','p3','p4','unknown']],['signal','Сигнал','mosaic-signal',['','kev','exploit_epss']]],
+    events:[['category','Тип','soc-event-category',['','risk','connection','device','updates','agent']]],
+    history:[['period','Период','soc-history-detail-period',['24h','7d','30d','90d']]]
+  };
+  const settingDefaults={pulse:{period:'7d',metric:'total'},states:{metric:'risk',priority:'',signal:''},events:{category:''},history:{period:'7d'}};
+  const sizes=['full','half','third'];
+  function defaultSettings(id){return {...(settingDefaults[id]||{})}}
+  const defaults=()=>catalog.map(([id,,,size])=>({id,size,hidden:false,settings:defaultSettings(id)}));
+  function normalizeSettings(id,raw){const out={};for(const [key,,,allowed] of settingCatalog[id]||[]){const value=raw?.[key];out[key]=allowed.includes(value)?value:defaultSettings(id)[key]}return out}
   function normalize(raw){
     const baseline=defaults(),known=new Map(baseline.map(x=>[x.id,x]));
-    if(raw?.version!==1||!Array.isArray(raw.widgets)||raw.widgets.length>64)return baseline;
+    if(![1,2].includes(raw?.version)||!Array.isArray(raw.widgets)||raw.widgets.length>64)return baseline;
     const out=[],seen=new Set();
     for(const entry of raw.widgets){
       if(!entry||!known.has(entry.id)||seen.has(entry.id))continue;
       const base=known.get(entry.id);seen.add(entry.id);
-      out.push({id:base.id,size:sizes.includes(entry.size)?entry.size:base.size,hidden:entry.id!=='pulse'&&entry.hidden===true});
+      out.push({id:base.id,size:sizes.includes(entry.size)?entry.size:base.size,hidden:entry.id!=='pulse'&&entry.hidden===true,settings:normalizeSettings(entry.id,entry.settings)});
     }
     return out.concat(baseline.filter(x=>!seen.has(x.id)));
   }
@@ -1654,16 +1380,16 @@ function initDashboardLayout(){
   const profileKey='infraskop.dashboard.profiles.v1',standardId='standard',maxProfiles=12;
   function cleanName(value){return typeof value==='string'?value.trim().replace(/[\u0000-\u001f\u007f]/g,'').slice(0,60).trim():''}
   function readProfiles(){
-    const fallback={version:1,defaultId:standardId,profiles:[]};
+    const fallback={version:2,defaultId:standardId,profiles:[]};
     try{
       const raw=JSON.parse(localStorage.getItem(profileKey));
-      if(raw?.version!==1||!Array.isArray(raw.profiles)||raw.profiles.length>maxProfiles)return fallback;
+      if(![1,2].includes(raw?.version)||!Array.isArray(raw.profiles)||raw.profiles.length>maxProfiles)return fallback;
       const seen=new Set(),profiles=[];
       for(const p of raw.profiles){
         if(!p||typeof p.id!=='string'||!/^p-[a-z0-9-]{1,64}$/.test(p.id)||seen.has(p.id)||!cleanName(p.name))continue;
         seen.add(p.id);profiles.push({id:p.id,name:cleanName(p.name),widgets:normalize({version:1,widgets:p.widgets})});
       }
-      return {version:1,defaultId:seen.has(raw.defaultId)?raw.defaultId:standardId,profiles};
+      return {version:2,defaultId:seen.has(raw.defaultId)?raw.defaultId:standardId,profiles};
     }catch{return fallback}
   }
   let store=readProfiles(),activeId=store.defaultId,standardSaved=load();
@@ -1677,7 +1403,7 @@ function initDashboardLayout(){
   const profileActions=['layout-profile-new','layout-profile-copy','layout-profile-rename','layout-profile-delete','layout-profile-default'];
   function announce(s){status.textContent=s}
   function persistProfiles(next){
-    try{localStorage.setItem(profileKey,JSON.stringify(next));store=next;return true}
+    try{next={...next,version:2};localStorage.setItem(profileKey,JSON.stringify(next));store=next;return true}
     catch{announce('Не удалось сохранить дашборды в браузере. Изменения не применены.');return false}
   }
   function syncProfiles(){
@@ -1695,7 +1421,7 @@ function initDashboardLayout(){
   }
   function activate(id){
     if(draft||id!==standardId&&!store.profiles.some(p=>p.id===id))return;
-    activeId=id;saved=activeLayout();profileName.value='';apply();
+    activeId=id;saved=activeLayout();profileName.value='';apply();applySettings(saved,true);
   }
   function makeProfile(copy){
     if(draft||store.profiles.length>=maxProfiles)return;
@@ -1704,7 +1430,7 @@ function initDashboardLayout(){
     const id='p-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);
     if(store.profiles.some(p=>p.id===id)){announce('Повторите создание.');return}
     // An empty custom board starts with the shared pulse/period controls only.
-    const widgets=(copy?saved:defaults().map(w=>({...w,hidden:w.id!=='pulse'}))).map(w=>({...w}));
+    const widgets=(copy?saved:defaults().map(w=>({...w,hidden:w.id!=='pulse'}))).map(w=>({...w,settings:{...w.settings}}));
     if(persistProfiles({...store,profiles:[...store.profiles,{id,name,widgets}]})){activate(id);announce('Дашборд создан. Добавьте нужные блоки в режиме настройки.')}
   }
   profileSelect.addEventListener('change',()=>activate(profileSelect.value));
@@ -1752,8 +1478,21 @@ function initDashboardLayout(){
     size.addEventListener('change',()=>{if(draft){draft.find(x=>x.id===id).size=size.value;apply();size.focus()}});
     const visibility=button('Скрыть',()=>{if(draft&&!required){const x=draft.find(x=>x.id===id);x.hidden=!x.hidden;apply();visibility.focus()}});
     visibility.disabled=!!required;visibility.title=required?'Пульс содержит общие настройки периода и полноэкранного режима':'';
-    tools.append(handle,up,down,size,visibility);wrap.append(tools);
-    widgets.set(id,{label,node,anchor,wrap,tools,up,down,size,visibility});
+    tools.append(handle,up,down,size,visibility);
+    const settings=el('div','layout-widget-settings');
+    for(const [setting,label,control,allowed] of settingCatalog[id]||[]){
+      const select=el('select');select.dataset.setting=setting;select.setAttribute('aria-label',label+': '+catalog.find(x=>x[0]===id)[1]);
+      for(const option of $(control).options){if(allowed.includes(option.value)){const copy=el('option','',option.textContent);copy.value=option.value;select.append(copy)}}
+      select.addEventListener('change',()=>{if(draft){draft.find(x=>x.id===id).settings[setting]=select.value;announce(label+' сохранён в черновике виджета «'+catalog.find(x=>x[0]===id)[1]+'».')}});
+      const field=el('label','',label+' ');field.append(select);settings.append(field);
+    }
+    if(settings.childElementCount)tools.append(settings);wrap.append(tools);
+    widgets.set(id,{label,node,anchor,wrap,tools,up,down,size,visibility,settings});
+  }
+  function applySettings(layout,refresh){
+    for(const item of layout)for(const [setting,,control,allowed] of settingCatalog[item.id]||[]){const value=item.settings?.[setting];if(allowed.includes(value))$(control).value=value}
+    renderMosaic(true);if(pulseData)renderPulse(pulseData);
+    if(refresh&&token&&mainSection==='overview'){socEventBefore=null;socEventNext=null;socEventKey='';void refreshSocEvents();socHistoryAt=0;void refreshSocHistory()}
   }
   function apply(){
     const layout=draft||saved,editing=!!draft,standard=activeId===standardId&&!editing&&JSON.stringify(saved)===JSON.stringify(defaults());
@@ -1770,25 +1509,26 @@ function initDashboardLayout(){
       w.wrap.hidden=!editing&&item.hidden;w.node.hidden=item.hidden;
       w.tools.hidden=!editing;w.up.disabled=i===0;w.down.disabled=i===layout.length-1;
       w.size.value=item.size;w.visibility.textContent=item.hidden?'Вернуть':'Скрыть';
+      for(const [setting,,,allowed] of settingCatalog[item.id]||[]){const select=w.settings.querySelector('[data-setting="'+setting+'"]');if(select&&allowed.includes(item.settings?.[setting]))select.value=item.settings[setting]}
       if(w.node.parentNode!==w.wrap)w.wrap.append(w.node);
       // Avoid moving a focused block unless its position actually changes.
       if(grid.children[i]!==w.wrap)grid.insertBefore(w.wrap,grid.children[i]||null);
     }
   }
-  configure.addEventListener('click',()=>{draft=saved.map(x=>({...x}));apply();announce('Режим настройки. Изменения ещё не сохранены.');$('layout-save').focus()});
+  configure.addEventListener('click',()=>{draft=saved.map(x=>({...x,settings:{...x.settings}}));apply();announce('Режим настройки. Изменения ещё не сохранены.');$('layout-save').focus()});
   $('layout-save').addEventListener('click',()=>{
     if(!draft)return;
     if(activeId===standardId){
-      try{localStorage.setItem(key,JSON.stringify({version:1,widgets:draft}))}
+      try{localStorage.setItem(key,JSON.stringify({version:2,widgets:draft}))}
       catch{announce('Не удалось сохранить раскладку в браузере. Изменения остаются в редакторе.');return}
       standardSaved=draft;
     }else if(!persistProfiles({...store,profiles:store.profiles.map(p=>p.id===activeId?{...p,widgets:draft}:p)}))return;
-    saved=activeLayout();draft=null;dragged=null;apply();announce('Раскладка сохранена в этом профиле браузера.');configure.focus();
+    saved=activeLayout();draft=null;dragged=null;apply();applySettings(saved,true);announce('Раскладка и настройки виджетов сохранены в этом профиле браузера.');configure.focus();
   });
-  function cancel(){if(!draft)return;draft=null;dragged=null;apply();announce('Несохранённые изменения отменены.')}
+  function cancel(){if(!draft)return;draft=null;dragged=null;apply();applySettings(saved,false);announce('Несохранённые изменения отменены.')}
   $('layout-cancel').addEventListener('click',()=>{cancel();configure.focus()});
-  $('layout-reset').addEventListener('click',()=>{if(draft){draft=activeId===standardId?defaults():defaults().map(w=>({...w,hidden:w.id!=='pulse'}));apply();announce('Исходный макет выбран. Нажмите «Сохранить» для применения.')}});
+  $('layout-reset').addEventListener('click',()=>{if(draft){draft=(activeId===standardId?defaults():defaults().map(w=>({...w,hidden:w.id!=='pulse'}))).map(w=>({...w,settings:{...w.settings}}));apply();announce('Исходный макет выбран. Нажмите «Сохранить» для применения.')}});
   $('logout').addEventListener('click',()=>{cancel();activate(store.defaultId);announce('')});
-  apply();
+  applySettings(saved,false);apply();
 }
 initDashboardLayout();

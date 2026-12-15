@@ -129,22 +129,23 @@ function kpi(label,value){return "[...document.querySelectorAll('#mosaic-kpis .s
     await evaluate("document.getElementById('soc-fullscreen').click()",true);
     await wait("document.fullscreenElement===null&&document.getElementById('soc-fullscreen').getAttribute('aria-pressed')==='false'",'exit SOC fullscreen');
   }else assert.equal(await evaluate("document.getElementById('soc-fullscreen').disabled"),true);
-  await choose('soc-history-period','24h');
+  await choose('soc-history-detail-period','24h');
   await wait("document.querySelectorAll('#soc-history tbody tr').length===24",'hourly history');
-  await choose('soc-history-period','90d');
+  await choose('soc-history-detail-period','90d');
   await wait("document.querySelectorAll('#soc-history tbody tr').length===90",'daily history');
   // Customize real existing widgets without changing data, then persist only layout.
   await evaluate("document.getElementById('layout-configure').click()");
   assert.equal(await evaluate("document.querySelectorAll('#layout-grid .layout-widget').length"),10);
   await evaluate("document.querySelector('[data-widget=events] button[aria-label^=Выше]').click()");
   assert.equal(await evaluate("[...document.getElementById('layout-grid').children].map(x=>x.dataset.widget).indexOf('events')"),4);
-  await evaluate("(()=>{const w=document.querySelector('[data-widget=apps]');const s=w.querySelector('select');s.value='half';s.dispatchEvent(new Event('change'));w.querySelector('.layout-tools button:last-child').click()})()");
+  await evaluate("(()=>{const w=document.querySelector('[data-widget=apps]');const s=w.querySelector('select');s.value='half';s.dispatchEvent(new Event('change'));w.querySelector('.layout-tools button:last-of-type').click()})()");
   assert.equal(await evaluate("document.querySelector('[data-widget=apps]').dataset.suppressed"),'true');
   await evaluate("document.getElementById('layout-cancel').click()");
   assert.equal(await evaluate("document.getElementById('layout-grid').hidden"),true);
-  await evaluate("document.getElementById('layout-configure').click();document.querySelector('[data-widget=events] button[aria-label^=Выше]').click();document.querySelector('[data-widget=apps] .layout-tools button:last-child').click();document.getElementById('layout-save').click()");
+  await evaluate("document.getElementById('layout-configure').click();document.querySelector('[data-widget=events] button[aria-label^=Выше]').click();document.querySelector('[data-widget=apps] .layout-tools button:last-of-type').click();document.getElementById('layout-save').click()");
   assert.equal(await evaluate("document.querySelector('[data-widget=apps]').hidden"),true);
   assert.equal(await evaluate("JSON.parse(localStorage.getItem('infraskop.dashboard.layout.v1')).widgets.find(x=>x.id==='apps').hidden"),true);
+  assert.equal(await evaluate("JSON.parse(localStorage.getItem('infraskop.dashboard.layout.v1')).version"),2);
   assert.equal(await evaluate("Object.keys(JSON.parse(localStorage.getItem('infraskop.dashboard.layout.v1'))).sort().join(',')"),'version,widgets');
   // Independent named boards, default persistence, and legacy layout compatibility.
   await evaluate("document.getElementById('layout-profile-name').value='SOC SLA';document.getElementById('layout-profile-new').click()");
@@ -154,8 +155,11 @@ function kpi(label,value){return "[...document.querySelectorAll('#mosaic-kpis .s
   assert.equal(await evaluate("document.querySelector('[data-widget=kpi]').hidden"),true);
   await evaluate("document.getElementById('layout-configure').click()");
   assert.equal(await evaluate("document.getElementById('layout-profile').disabled"),true);
-  await evaluate("document.querySelector('[data-widget=sla] .layout-tools button:last-child').click();document.getElementById('layout-save').click()");
+  await evaluate("document.querySelector('[data-widget=sla] .layout-tools button:not(.layout-handle):last-of-type').click();document.querySelector('[data-widget=pulse] [data-setting=period]').value='24h';document.querySelector('[data-widget=pulse] [data-setting=period]').dispatchEvent(new Event('change'));document.querySelector('[data-widget=pulse] [data-setting=metric]').value='severity';document.querySelector('[data-widget=pulse] [data-setting=metric]').dispatchEvent(new Event('change'));document.querySelector('[data-widget=states] [data-setting=metric]').value='updates';document.querySelector('[data-widget=states] [data-setting=metric]').dispatchEvent(new Event('change'));document.querySelector('[data-widget=events] [data-setting=category]').value='risk';document.querySelector('[data-widget=events] [data-setting=category]').dispatchEvent(new Event('change'));document.querySelector('[data-widget=history] [data-setting=period]').value='90d';document.querySelector('[data-widget=history] [data-setting=period]').dispatchEvent(new Event('change'));document.getElementById('layout-save').click()");
   assert.equal(await evaluate("document.querySelector('[data-widget=sla]').hidden"),false);
+  assert.deepEqual(await evaluate("({pulsePeriod:document.getElementById('soc-history-period').value,pulseMetric:document.getElementById('pulse-mode').value,stateMetric:document.getElementById('mosaic-mode').value,eventCategory:document.getElementById('soc-event-category').value,historyPeriod:document.getElementById('soc-history-detail-period').value})"),{pulsePeriod:'24h',pulseMetric:'severity',stateMetric:'updates',eventCategory:'risk',historyPeriod:'90d'});
+  assert.equal(await evaluate("JSON.parse(localStorage.getItem('infraskop.dashboard.profiles.v1')).version"),2);
+  assert.equal(await evaluate("JSON.parse(localStorage.getItem('infraskop.dashboard.profiles.v1')).profiles[0].widgets.find(x=>x.id==='history').settings.period"),'90d');
   await evaluate("document.getElementById('layout-profile-default').click()");
   await evaluate("document.getElementById('layout-profile-name').value='SOC Copy';document.getElementById('layout-profile-copy').click()");
   const copyId=await evaluate("document.getElementById('layout-profile').value");
