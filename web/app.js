@@ -1787,7 +1787,7 @@ function initDashboardLayout(){
   }
   function applySettings(layout,refresh){
     for(const item of layout)for(const [setting,,control,allowed] of settingCatalog[item.id]||[]){const value=item.settings?.[setting];if(allowed.includes(value))$(control).value=value}
-    renderMosaic(true);if(pulseData)renderPulse(pulseData);
+    if(token){renderMosaic(true);if(pulseData)renderPulse(pulseData)}
     if(refresh&&token&&mainSection==='overview'){socEventBefore=null;socEventNext=null;socEventKey='';void refreshSocEvents();socHistoryAt=0;void refreshSocHistory()}
   }
   function apply(){
