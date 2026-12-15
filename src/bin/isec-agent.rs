@@ -242,6 +242,11 @@ fn config_arg(command:&str,mut args:impl Iterator<Item=String>,mac:bool)->Result
  if flag.as_deref()!=Some("--owner")||owner.is_none()||args.next().is_some(){return Err("enable-managed-removal --owner ACCOUNT".into())}
  #[cfg(any(target_os="linux",target_os="macos"))]{return managed_remove::provision(&owner.unwrap())}
  #[cfg(not(any(target_os="linux",target_os="macos")))]{return Err("Unsupported platform".into())}
+ }if command=="remove-revoked"{
+ let flag=args.next();let permit=args.next();
+ if flag.as_deref()!=Some("--permit-file")||permit.is_none()||args.next().is_some(){return Err("remove-revoked --permit-file /private/permit".into())}
+ #[cfg(any(target_os="linux",target_os="macos"))]{return managed_remove::remove_revoked(Path::new(&permit.unwrap())).await}
+ #[cfg(not(any(target_os="linux",target_os="macos")))]{return Err("Unsupported platform".into())}
  }if matches!(command.as_str(),"managed-removal-worker"|"resume-managed-removal"){
  if args.next().is_some(){return Err("No arguments accepted".into())}
  #[cfg(any(target_os="linux",target_os="macos"))]{return managed_remove::run(command=="resume-managed-removal").await}

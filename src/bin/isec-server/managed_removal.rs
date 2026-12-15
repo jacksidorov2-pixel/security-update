@@ -2,6 +2,7 @@
 use super::*;
 const TTL:i64=7*86400;
 const LEASE:i64=3600;
+const REVOKED_MIN:(u32,u32,u32)=(0,8,34);
 pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
  c.execute_batch("CREATE TABLE IF NOT EXISTS managed_removal_workers(
  device_id TEXT PRIMARY KEY REFERENCES devices(id),version TEXT NOT NULL,layout TEXT NOT NULL,observed_at INTEGER NOT NULL);
@@ -10,7 +11,13 @@ pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
  status TEXT NOT NULL CHECK(status IN ('queued','running','manual_review','core_removed','removed','cancelled','expired')),
  created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,claim_until INTEGER,receipt_hash BLOB);
  CREATE UNIQUE INDEX IF NOT EXISTS managed_removal_active ON managed_removals(device_id) WHERE status IN ('queued','running','manual_review');
- CREATE INDEX IF NOT EXISTS managed_removal_history ON managed_removals(device_id,created_at DESC);")
+ CREATE INDEX IF NOT EXISTS managed_removal_history ON managed_removals(device_id,created_at DESC);
+ CREATE TABLE IF NOT EXISTS revoked_removal_permits(
+ id TEXT PRIMARY KEY,device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+ job_id TEXT NOT NULL UNIQUE REFERENCES managed_removals(id) ON DELETE CASCADE,
+ token_hash BLOB UNIQUE NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,
+ used_at INTEGER,revoked_at INTEGER,reason TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS revoked_removal_permits_device ON revoked_removal_permits(device_id,created_at DESC);")
 }
 pub(super) fn expire(c:&Connection)->Result<(),ApiError>{
  c.execute("UPDATE managed_removals SET status='expired',updated_at=?1 WHERE status='queued' AND expires_at<=?1",[now()])?;
@@ -21,10 +28,12 @@ pub(super) fn active(c:&Connection,id:&str)->Result<bool,ApiError>{
 }
 pub(super) fn cancel_device(c:&Connection,id:&str)->Result<(),ApiError>{
  c.execute("UPDATE managed_removals SET status='cancelled',updated_at=?2 WHERE device_id=?1 AND status='queued'",params![id,now()])?;
- c.execute("UPDATE managed_removals SET status='manual_review',updated_at=?2 WHERE device_id=?1 AND status='running'",params![id,now()])?;Ok(())
+ c.execute("UPDATE managed_removals SET status='manual_review',updated_at=?2 WHERE device_id=?1 AND status='running'",params![id,now()])?;
+ c.execute("UPDATE revoked_removal_permits SET revoked_at=?2 WHERE device_id=?1 AND used_at IS NULL AND revoked_at IS NULL",params![id,now()])?;Ok(())
 }
 fn layout_matches(platform:&str,layout:&str)->bool{matches!((platform,layout),("linux","headless"|"desktop")|("macos","macos"))}
 fn supported(v:&str)->bool{release::version(v).is_some_and(|v|v>=(0,8,32))}
+fn revoked_supported(v:&str)->bool{release::version(v).is_some_and(|v|v>=REVOKED_MIN)}
 fn capable(c:&Connection,id:&str)->Result<Option<String>,ApiError>{
  let row:Option<(String,String,String,i64)>=c.query_row("SELECT w.version,w.layout,d.platform,w.observed_at FROM managed_removal_workers w JOIN devices d ON d.id=w.device_id WHERE d.id=?1 AND d.revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=d.id),'approved')='approved'",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
  Ok(row.filter(|(v,l,p,t)|supported(v)&&layout_matches(p,l)&&*t<=now()&&now()-*t<=TTL).map(|(_,l,_,_)|l))
@@ -62,6 +71,26 @@ pub(super) async fn create(State(s):State<App>,h:HeaderMap,Json(input):Json<Requ
  }
  tx.commit()?;Ok(Json(json!({"created":created,"results":results})))
 }
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct RevokedPermitRequest{confirmation:String,reason:String,ttl_minutes:u32}
+pub(super) async fn issue_revoked_permit(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,Json(input):Json<RevokedPermitRequest>)->Api{
+ admin(&s,&h)?;let reason=input.reason.trim();
+ if input.confirmation!=id||!valid_text(reason,500)||!(5..=60).contains(&input.ttl_minutes){return Err(bad("Exact device ID, reason and TTL from 5 to 60 minutes required"))}
+ let mut c=db(&s)?;let tx=c.transaction()?;super::expire(&tx)?;
+ let row:Option<(bool,String,Option<String>,Option<String>)>=tx.query_row("SELECT d.revoked,d.platform,w.version,w.layout FROM devices d LEFT JOIN managed_removal_workers w ON w.device_id=d.id WHERE d.id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+ let (revoked,platform,_version,layout)=row.ok_or_else(missing)?;
+ if !revoked{return Err(conflict("Registration must remain revoked for this removal channel"))}
+ let Some(layout)=layout else{return Err(conflict("No trusted managed-removal worker record; use the documented local uninstall path"))};
+ if !layout_matches(&platform,&layout){return Err(conflict("Stored managed-removal layout is invalid"))}
+ let t=now();
+ tx.execute("UPDATE revoked_removal_permits SET revoked_at=?2 WHERE device_id=?1 AND used_at IS NULL AND revoked_at IS NULL",params![id,t])?;
+ tx.execute("UPDATE managed_removals SET status='cancelled',updated_at=?2 WHERE device_id=?1 AND status='queued'",params![id,t])?;
+ if active(&tx,&id)?||headless_removal::active(&tx,&id)?||busy(&tx,&id)?{return Err(conflict("Unresolved device operation; review before revoked removal"))}
+ let job=Uuid::new_v4().to_string();let permit_id=Uuid::new_v4().to_string();let secret=random_token();let expires=t+i64::from(input.ttl_minutes)*60;
+ tx.execute("INSERT INTO managed_removals(id,device_id,layout,status,created_at,updated_at,expires_at) VALUES(?1,?2,?3,'queued',?4,?4,?5)",params![job,id,layout,t,expires])?;
+ tx.execute("INSERT INTO revoked_removal_permits(id,device_id,job_id,token_hash,created_at,expires_at,reason) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![permit_id,id,job,digest(&secret).as_slice(),t,expires,reason])?;
+ audit(&tx,"admin","managed.remove.revoked_permit",&id,&json!({"permit_id":permit_id,"job_id":job,"expires_at":expires,"reason":reason}).to_string())?;tx.commit()?;
+ Ok(Json(json!({"device_id":id,"permit":secret,"expires_at":expires,"agent_minimum":"0.8.34","job_id":job})))
+}
 pub(super) async fn cancel(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>)->Api{
  admin(&s,&h)?;let mut c=db(&s)?;let tx=c.transaction()?;expire(&tx)?;
  if tx.execute("UPDATE managed_removals SET status='cancelled',updated_at=?3 WHERE device_id=?1 AND id=?2 AND status='queued'",params![id,job,now()])?!=1{return Err(conflict("Only queued removal may be cancelled"))}
@@ -93,6 +122,27 @@ pub(super) async fn claim(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(S
  let t=now();
  if tx.execute("UPDATE managed_removals SET status='running',receipt_hash=?3,claim_until=?4,updated_at=?5 WHERE device_id=?1 AND id=?2 AND status='queued'",params![id,job,digest(&input.receipt).as_slice(),t+LEASE,t])?!=1{return Err(conflict("Removal not queued"))}
  audit(&tx,"agent","managed.remove.claim",&id,&job)?;tx.commit()?;Ok(Json(json!({"id":job,"claimed":true})))
+}
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct RevokedClaim{permit:String,receipt:String,layout:String,version:String}
+pub(super) async fn claim_revoked(State(s):State<App>,Path(id):Path<String>,Json(input):Json<RevokedClaim>)->Api{
+ if Uuid::parse_str(&id).is_err()||!valid_receipt(&input.receipt)||!valid_text(&input.permit,512)||!revoked_supported(&input.version){return Err(denied())}
+ let permit_hash=digest(&input.permit);let mut c=db(&s)?;let tx=c.transaction()?;super::expire(&tx)?;
+ let row:Option<(String,String,i64,Option<i64>,Option<i64>,String,bool,String,Option<Vec<u8>>)>=tx.query_row(
+  "SELECT p.job_id,p.id,p.expires_at,p.used_at,p.revoked_at,m.layout,d.revoked,d.platform,m.receipt_hash FROM revoked_removal_permits p JOIN managed_removals m ON m.id=p.job_id JOIN devices d ON d.id=p.device_id WHERE p.device_id=?1 AND p.token_hash=?2",
+  params![id,permit_hash.as_slice()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).optional()?;
+ let (job,permit_id,expires,used,revoked_at,layout,device_revoked,platform,receipt_hash)=row.ok_or_else(denied)?;
+ if used.is_some(){
+  if receipt_hash.as_deref().is_some_and(|v|matches_hash(v,&input.receipt)){tx.commit()?;return Ok(Json(json!({"id":job,"claimed":true,"kind":"managed_remove_v1","duplicate":true})))}
+  return Err(conflict("Revoked removal permit already used"))
+ }
+ if revoked_at.is_some()||expires<=now(){return Err(denied())}
+ if !device_revoked{return Err(conflict("Registration is no longer revoked"))}
+ if layout!=input.layout||!layout_matches(&platform,&input.layout){return Err(conflict("Layout mismatch"))}
+ let t=now();
+ if tx.execute("UPDATE managed_removals SET status='running',receipt_hash=?3,claim_until=?4,updated_at=?5 WHERE device_id=?1 AND id=?2 AND status='queued'",params![id,job,digest(&input.receipt).as_slice(),t+LEASE,t])?!=1{return Err(conflict("Removal not queued"))}
+ if tx.execute("UPDATE revoked_removal_permits SET used_at=?2 WHERE id=?1 AND used_at IS NULL",params![permit_id,t])?!=1{return Err(conflict("Permit already used"))}
+ audit(&tx,"agent","managed.remove.revoked_claim",&id,&json!({"job_id":job,"version":input.version,"layout":layout}).to_string())?;tx.commit()?;
+ Ok(Json(json!({"id":job,"claimed":true,"kind":"managed_remove_v1"})))
 }
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]pub(super) struct Report{receipt:String,core_removed:bool,#[serde(default)]cleanup_complete:bool}
 pub(super) async fn report(State(s):State<App>,Path((id,job)):Path<(String,String)>,Json(input):Json<Report>)->Api{

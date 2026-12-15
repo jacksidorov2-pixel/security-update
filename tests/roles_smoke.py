@@ -385,6 +385,28 @@ with tempfile.TemporaryDirectory() as work:
         assert not call(hr)['device']['revoked'] and not call(wr)['device']['revoked']
         assert len([x for x in call(ap+'/audit')['events'] if x['action']=='managed.remove.cleanup_report' and x['device_id']==ids[2]])==1
         print('PASS: mixed-platform bulk removal, capability gating, busy exclusion, offline persistence, cancellation, scoped claims and distinct cleanup acknowledgement')
+        # A revoked agent receives no ordinary access. An operator may issue a
+        # short-lived, one-time permit only for its own fixed removal worker.
+        rr,ra,rt,ri=make('REVOKED-REMOVAL','Ubuntu 24.04','ubuntu-desktop')
+        assert call(ra+'/managed-removal/poll',rt,dict(version='0.8.34',layout='desktop')) is None
+        call(rr+'/revoke',body={});call(ra+'/status',rt,status=401)
+        permit_path=rr+'/revoked-removal-permits';confirm=rr.rsplit('/',1)[1]
+        request=dict(confirmation=confirm,reason='verified local retirement',ttl_minutes=15)
+        call(permit_path,rt,request,status=401)
+        first=call(permit_path,body=request);second=call(permit_path,body=request)
+        claim=ra+'/revoked-removal/claim';receipt='f'*64
+        call(claim,body=dict(permit=first['permit'],receipt=receipt,layout='desktop',version='0.8.34'),status=401)
+        call(claim,body=dict(permit=second['permit'],receipt=receipt,layout='desktop',version='0.8.33'),status=401)
+        claimed=call(claim,body=dict(permit=second['permit'],receipt=receipt,layout='desktop',version='0.8.34'))
+        assert claimed['id']==second['job_id'] and claimed['kind']=='managed_remove_v1'
+        assert call(claim,body=dict(permit=second['permit'],receipt=receipt,layout='desktop',version='0.8.34'))['duplicate']
+        call(claim,body=dict(permit=second['permit'],receipt='e'*64,layout='desktop',version='0.8.34'),status=409)
+        call(ra+'/status',second['permit'],status=401)
+        report=ra+'/managed-removal/'+claimed['id']+'/report'
+        assert call(report,body=dict(receipt=receipt,core_removed=True))['status']=='core_removed'
+        assert call(report,body=dict(receipt=receipt,core_removed=True,cleanup_complete=True))['status']=='removed'
+        assert call(rr)['device']['revoked']
+        print('PASS: revoked-agent one-time removal permit, minimum worker version, replay safety, no ordinary authorization and preserved revocation')
         print('PASS: role isolation, legacy agents, mixed fleet, role overrides, reclassification, cancelled unclaimed jobs, policy guard and restart')
     finally:
         p.terminate();p.wait(timeout=15)

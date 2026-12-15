@@ -27,7 +27,7 @@ const MAC_FILES:&[&str]=&["/Library/PrivilegedHelperTools/ru.isec.update.agent",
 struct Owner{user:String,uid:u32,home:String,layout:String,device_id:String}
 #[derive(Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct State{owner:Owner,job:String,receipt:String,phase:String,report_config:AgentConfig}
+struct State{owner:Owner,job:String,receipt:String,phase:String,report_config:AgentConfig,#[serde(default,skip_serializing_if="Option::is_none")]revoked_permit:Option<String>}
 fn path(name:&str)->PathBuf{Path::new(ROOT).join(name)}
 fn exists(p:&Path)->Result<bool,Error>{match fs::symlink_metadata(p){Ok(_)=>Ok(true),Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}}
 fn protected(p:&Path)->Result<bool,Error>{if !exists(p)?{return Ok(false)}release::trusted_path(p,true)?;Ok(true)}
@@ -365,17 +365,22 @@ pub(super) async fn run(resume:bool)->Result<(),Error>{
   let job=v["id"].as_str().ok_or("Missing removal job")?.to_owned();Uuid::parse_str(&job)?;
   let receipt=format!("{}{}",Uuid::new_v4().simple(),Uuid::new_v4().simple());
   let mut report_config=a.config.clone();report_config.token=receipt.clone();
-  let s=State{owner:o,job,receipt,phase:"prepared".into(),report_config};save(&s)?;s
+  let s=State{owner:o,job,receipt,phase:"prepared".into(),report_config,revoked_permit:None};save(&s)?;s
  };
- Uuid::parse_str(&s.owner.device_id)?;Uuid::parse_str(&s.job)?;
+ Uuid::parse_str(&s.owner.device_id)?;if s.phase!="prepared"{Uuid::parse_str(&s.job)?;}
  if s.receipt.len()!=64||!s.receipt.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()){return Err("Invalid receipt state".into())}
  let c=config()?;if c.device_id!=s.owner.device_id{return Err("Recovery identity mismatch".into())}
  let a=Agent::new(c.clone())?;
  if s.phase=="prepared"{
-  let v:Value=a.call(Method::POST,&format!("/managed-removal/{}/claim",s.job),Some(&json!({"receipt":s.receipt,"layout":s.owner.layout}))).await?;
+  let v:Value=if let Some(permit)=&s.revoked_permit{
+   let reply=a.client.post(format!("{}/revoked-removal/claim",a.base)).json(&json!({"permit":permit,"receipt":s.receipt,"layout":s.owner.layout,"version":isec_update_center::AGENT_VERSION})).send().await?;
+   reply.error_for_status()?.json().await?
+  }else{a.call(Method::POST,&format!("/managed-removal/{}/claim",s.job),Some(&json!({"receipt":s.receipt,"layout":s.owner.layout}))).await?};
   if matches!(v["status"].as_str(),Some("cancelled"|"expired")){delete(&state_path)?;return Ok(())}
-  if v["claimed"]!=true||v["id"]!=s.job{return Err("Claim not confirmed".into())}
-  s.phase="claimed".into();save(&s)?;
+  if v["claimed"]!=true{return Err("Claim not confirmed".into())}
+  if s.revoked_permit.is_some(){s.job=v["id"].as_str().ok_or("Missing removal job")?.to_owned();Uuid::parse_str(&s.job)?;}
+  else if v["id"]!=s.job{return Err("Claim identity mismatch".into())}
+  s.phase="claimed".into();s.revoked_permit=None;save(&s)?;
  }
  if s.phase=="review"{
   if !resume{
@@ -395,5 +400,29 @@ pub(super) async fn run(resume:bool)->Result<(),Error>{
  if s.phase!="removed"{return Err("Unknown removal recovery phase".into())}
  let v:Value=a.call(Method::POST,&format!("/managed-removal/{}/report",s.job),Some(&json!({"receipt":s.receipt,"core_removed":true}))).await?;
  if v["ok"]!=true||v["status"]!="core_removed"{return Err("Removal report not acknowledged".into())}
+ s.phase="acknowledged".into();save(&s)?;finish(&s).await
+}
+pub(super) async fn remove_revoked(permit_file:&Path)->Result<(),Error>{
+ root()?;let exe=std::env::current_exe()?;if exe!=Path::new(WORKER){return Err("Run the provisioned root removal worker only".into())}
+ release::trusted_path(&exe,true)?;release::trusted_path(permit_file,true)?;
+ if fs::symlink_metadata(permit_file)?.mode()&0o077!=0{return Err("Permit file permissions must be 0600".into())}
+ let permit=String::from_utf8(release::read_bounded(permit_file,1024)?)?.trim().to_owned();
+ if !valid_text(&permit,512)||permit.len()<32||permit.chars().any(char::is_whitespace){return Err("Invalid revoked-removal permit file".into())}
+ let _lock=install_lock()?;let state_path=path("managed-removal-state.json");
+ if exists(&state_path)?{return Err("Removal recovery pending; use resume-managed-removal".into())}
+ if exists(&path("headless-removal-state.json"))?||exists(&path("headless-removal-helper"))?{return Err("Local removal in progress".into())}
+ verify_worker_files()?;let c=config()?;let o:Owner=private_json(&path("removal-owner.json"))?;verify_layout(&o,&c,true)?;
+ let a=Agent::new(c.clone())?;let receipt=format!("{}{}",Uuid::new_v4().simple(),Uuid::new_v4().simple());
+ let mut report_config=c.clone();report_config.token=receipt.clone();
+ let mut s=State{owner:o,job:String::new(),receipt,phase:"prepared".into(),report_config,revoked_permit:Some(permit)};save(&s)?;
+ let reply=a.client.post(format!("{}/revoked-removal/claim",a.base)).json(&json!({"permit":s.revoked_permit.as_ref().unwrap(),"receipt":s.receipt,"layout":s.owner.layout,"version":isec_update_center::AGENT_VERSION})).send().await?;
+ let v:Value=reply.error_for_status()?.json().await?;
+ if v["claimed"]!=true||v["kind"]!="managed_remove_v1"{return Err("Revoked removal claim not confirmed".into())}
+ s.job=v["id"].as_str().ok_or("Missing removal job")?.to_owned();Uuid::parse_str(&s.job)?;
+ s.phase="claimed".into();s.revoked_permit=None;save(&s)?;
+ if let Err(e)=remove_core(&s.owner,&c){s.phase="review".into();save(&s)?;return Err(e)}
+ s.phase="removed".into();save(&s)?;
+ let result:Value=a.call(Method::POST,&format!("/managed-removal/{}/report",s.job),Some(&json!({"receipt":s.receipt,"core_removed":true}))).await?;
+ if result["ok"]!=true||result["status"]!="core_removed"{return Err("Removal report not acknowledged".into())}
  s.phase="acknowledged".into();save(&s)?;finish(&s).await
 }

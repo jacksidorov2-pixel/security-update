@@ -416,7 +416,7 @@ function renderRegistration(d){
     const dd=el('dd',name==='UUID'?'registration-uuid':'',value||'Недоступно');if(value)dd.title=String(value);
     list.append(add(el('div'),el('dt','',name),dd));
   }
-  reg.append(list);return reg;
+  reg.append(list);if(d.revoked)reg.append(button('Удалить отозванный агент',()=>issueRevokedRemovalPermit(d),'danger'));return reg;
 }
 async function restoreRegistration(d){
   if(d.archived_at){await unarchiveDevice(d);return}
@@ -432,11 +432,23 @@ async function blockCompromisedRegistration(d){
 async function issueRebindPermit(d){
   const reason=prompt('Одноразовый rebind заменит токен, сохранив ID, историю, роль, группу и статус одобрения. Старый токен будет навсегда выведен из оборота. Укажите причину:');
   if(!reason?.trim())return;
-  const confirmation=prompt('Сначала проверьте устройство и источник запроса. Введите точный ID:\\n'+d.id);
+  const confirmation=prompt('Сначала проверьте устройство и источник запроса. Введите точный ID:\n'+d.id);
   if(confirmation!==d.id)return;
   try{
     const result=await api('/devices/'+encodeURIComponent(d.id)+'/rebind-permits','POST',{confirmation,reason:reason.trim(),ttl_minutes:15});
     prompt('Разрешение показывается один раз и действует 15 минут. Сохраните его в приватный файл chmod 600, не передавайте в командной строке и не публикуйте. Требуется агент 0.8.33+:',result.permit);
+  }catch(e){error(e)}
+}
+async function issueRevokedRemovalPermit(d){
+  const reason=prompt('Разрешение удаляет только стандартные компоненты этого уже отозванного агента. Обычный доступ не восстанавливается. Укажите причину:');
+  if(!reason?.trim())return;
+  const confirmation=prompt('Проверьте устройство и наличие штатного root-worker. Введите точный ID:\n'+d.id);
+  if(confirmation!==d.id)return;
+  try{
+    const result=await api('/devices/'+encodeURIComponent(d.id)+'/revoked-removal-permits','POST',{confirmation,reason:reason.trim(),ttl_minutes:15});
+    prompt('Разрешение показывается один раз и действует 15 минут. Сохраните только в локальный файл 0600. Оно не даёт доступа к инвентаризации или заданиям:',result.permit);
+    const command=d.platform==='macos'?"sudo '/Library/Application Support/ISEC Update/removal-worker' remove-revoked --permit-file /private/permit":"sudo /etc/isec-update/removal-worker remove-revoked --permit-file /private/permit";
+    alert('Запустите локально на проверенном устройстве агентом 0.8.34+:\n'+command+'\n\nЕсли штатного worker нет или версия старее, используйте документированный локальный путь удаления; сервер не может выполнить его удалённо.');
   }catch(e){error(e)}
 }
 async function archiveDevice(d){
