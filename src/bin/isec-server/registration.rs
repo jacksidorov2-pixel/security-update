@@ -81,7 +81,7 @@ pub(super) async fn rebind(State(s):State<App>,h:HeaderMap,Json(r):Json<Enrollme
     let permit_hash=digest(bearer(&h)?);let replacement=digest(&r.token);
     if Uuid::parse_str(&r.device_id).is_err()||r.token.len()!=64||!r.token.bytes().all(|b|b.is_ascii_hexdigit())||replacement==permit_hash||replacement==s.admin||
         !valid_text(&r.hostname,253)||!valid_text(&r.os_version,200)||!valid_text(&r.arch,32)||!valid_text(&r.agent_version,40)||
-        r.username.as_ref().is_some_and(|x|!valid_text(x,160))||r.hardware_uuid.as_ref().is_some_and(|x|Uuid::parse_str(x).is_err()){return Err(bad("invalid secure rebind request"))}
+        r.username.as_ref().is_some_and(|x|!valid_text(x,160))||!valid_device_identifier(r.platform,r.hardware_uuid.as_deref(),r.hardware_uuid_kind.as_deref()){return Err(bad("invalid secure rebind request"))}
     let mut c=db(&s)?;let tx=c.transaction()?;
     let row:Option<(String,i64,Option<i64>,Option<i64>,Option<Vec<u8>>,String,bool,Option<i64>,Vec<u8>,String,String)>=tx.query_row(
         "SELECT p.id,p.expires_at,p.used_at,p.revoked_at,p.replacement_hash,d.platform,d.revoked,d.archived_at,d.token_hash,COALESCE((SELECT state FROM enrollments WHERE device_id=d.id),'approved'),p.reason FROM device_rebind_permits p JOIN devices d ON d.id=p.device_id WHERE p.device_id=?1 AND p.token_hash=?2",
@@ -98,10 +98,11 @@ pub(super) async fn rebind(State(s):State<App>,h:HeaderMap,Json(r):Json<Enrollme
     if old_hash.as_slice()==replacement.as_slice(){return Err(conflict("Replacement credentials must differ from retired credentials"))}
     if tx.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE token_hash=?1) OR EXISTS(SELECT 1 FROM deleted_devices WHERE token_hash=?1) OR EXISTS(SELECT 1 FROM retired_device_credentials WHERE token_hash=?1)",[replacement.as_slice()],|x|x.get::<_,bool>(0))?{return Err(conflict("Replacement credential already exists"))}
     rebind_ready(&tx,&r.device_id)?;
-    let metadata=json!({"hostname":r.hostname,"os_version":r.os_version,"arch":r.arch,"agent_version":r.agent_version,"username":r.username,"hardware_uuid":r.hardware_uuid});
+    let metadata=json!({"hostname":r.hostname,"os_version":r.os_version,"arch":r.arch,"agent_version":r.agent_version,"username":r.username,"hardware_uuid":r.hardware_uuid.clone(),"hardware_uuid_kind":r.hardware_uuid_kind.clone()});
     tx.execute("INSERT OR IGNORE INTO retired_device_credentials(token_hash,device_id,retired_at,reason) VALUES(?1,?2,?3,'secure_rebind')",params![old_hash,r.device_id,now()])?;
     tx.execute("UPDATE devices SET token_hash=?2,revoked=0,last_seen=NULL,inventory_at=NULL,restore_pending_inventory=1,inventory_revision=inventory_revision+1 WHERE id=?1 AND revoked=1",params![r.device_id,replacement.as_slice()])?;
     tx.execute("UPDATE enrollments SET metadata_json=?2 WHERE device_id=?1",params![r.device_id,metadata.to_string()])?;
+    if let Some(value)=r.hardware_uuid.as_deref(){let kind=r.hardware_uuid_kind.as_deref().unwrap_or(if r.platform==Platform::Linux{"platform_uuid_legacy"}else{"platform_uuid"});tx.execute("INSERT INTO device_identifiers(device_id,kind,value,first_seen,last_seen) VALUES(?1,?2,?3,?4,?4) ON CONFLICT(device_id,kind,value) DO UPDATE SET last_seen=excluded.last_seen",params![r.device_id,kind,value,now()])?;}
     tx.execute("DELETE FROM device_credential_blocks WHERE device_id=?1",[&r.device_id])?;
     tx.execute("UPDATE managed_updaters SET last_seen=0 WHERE device_id=?1",[&r.device_id])?;
     tx.execute("UPDATE managed_removal_workers SET observed_at=0 WHERE device_id=?1",[&r.device_id])?;

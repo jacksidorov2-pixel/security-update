@@ -114,14 +114,6 @@ async fn command_text(path:&str,args:&[&str])->Option<String>{
     let output=tokio::time::timeout(Duration::from_secs(5),tokio::process::Command::new(path).args(args).kill_on_drop(true).output()).await.ok()?.ok()?;
     if !output.status.success(){return None}let v=String::from_utf8_lossy(&output.stdout).trim().to_owned();if v.is_empty(){None}else{Some(v)}
 }
-async fn hardware_uuid(platform:Platform)->Option<String>{
-    let raw=match platform{
-        Platform::Linux=>std::fs::read_to_string("/sys/class/dmi/id/product_uuid").ok(),
-        Platform::Macos=>{let output=command_text("/usr/sbin/ioreg",&["-rd1","-c","IOPlatformExpertDevice"]).await?;
-            output.lines().find(|line|line.contains("\"IOPlatformUUID\"")).and_then(|line|line.split_once('=')).map(|(_,value)|value.trim().trim_matches('"').to_owned())}
-    }?;let parsed=Uuid::parse_str(raw.trim()).ok()?;
-    if parsed.is_nil(){None}else{Some(parsed.to_string())}
-}
 async fn enroll(mut args:impl Iterator<Item=String>)->Result<(),Error>{
     let mut config=None;let mut server=None;let mut key_file=None;let updater:Option<String>=None;let mut ca=None;let mut local=false;let mut defer_inventory=false;
     while let Some(flag)=args.next(){match flag.as_str(){
@@ -153,7 +145,7 @@ async fn enroll(mut args:impl Iterator<Item=String>)->Result<(),Error>{
     if key.len()!=64||!key.bytes().all(|b|b.is_ascii_hexdigit()){return Err("invalid enrollment key".into())}
     let identity=inventory::identity().await;
     let username=command_text("/usr/bin/id",&["-un"]).await.filter(|s|valid_text(s,160));
-    let payload=EnrollmentRequest{device_id:cfg.device_id.clone(),token:cfg.token.clone(),platform:identity.platform,hostname:identity.hostname,os_version:identity.os_version,arch:identity.arch,agent_version:identity.agent_version,username,hardware_uuid:hardware_uuid(identity.platform).await};
+    let payload=EnrollmentRequest{device_id:cfg.device_id.clone(),token:cfg.token.clone(),platform:identity.platform,hostname:identity.hostname,os_version:identity.os_version,arch:identity.arch,agent_version:identity.agent_version,username,hardware_uuid:identity.hardware_uuid,hardware_uuid_kind:identity.hardware_uuid_kind};
     let response=agent.client.post(format!("{}/api/v1/enroll",cfg.server.trim_end_matches('/'))).bearer_auth(key).json(&payload).send().await?;
     if !response.status().is_success(){return Err(format!("registration failed (HTTP {}); retry with same arguments or a valid key",response.status()).into())}
     let answer:Value=response.json().await?;let state=answer.get("approval").and_then(Value::as_str).ok_or("missing approval status")?;
@@ -200,7 +192,7 @@ async fn rebind(mut args:impl Iterator<Item=String>)->Result<(),Error>{
     if permit.len()!=64||!permit.bytes().all(|b|b.is_ascii_hexdigit()){return Err("invalid secure rebind permit".into())}
     let agent=Agent::new(cfg.clone())?;let identity=inventory::identity().await;
     let username=command_text("/usr/bin/id",&["-un"]).await.filter(|s|valid_text(s,160));
-    let payload=EnrollmentRequest{device_id:cfg.device_id.clone(),token:cfg.token.clone(),platform:identity.platform,hostname:identity.hostname,os_version:identity.os_version,arch:identity.arch,agent_version:identity.agent_version,username,hardware_uuid:hardware_uuid(identity.platform).await};
+    let payload=EnrollmentRequest{device_id:cfg.device_id.clone(),token:cfg.token.clone(),platform:identity.platform,hostname:identity.hostname,os_version:identity.os_version,arch:identity.arch,agent_version:identity.agent_version,username,hardware_uuid:identity.hardware_uuid,hardware_uuid_kind:identity.hardware_uuid_kind};
     let response=agent.client.post(format!("{}/api/v1/rebind",cfg.server.trim_end_matches('/'))).bearer_auth(permit).json(&payload).send().await?;
     if !response.status().is_success(){return Err(format!("secure rebind failed (HTTP {}); the pending replacement is retained for an exact retry",response.status()).into())}
     let answer:Value=response.json().await?;let state=answer.get("approval").and_then(Value::as_str).ok_or("missing approval status")?;
