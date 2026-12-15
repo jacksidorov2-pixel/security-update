@@ -1,24 +1,37 @@
 //! Lightweight tab-specific operator queries; CVE matching only on demand.
 use super::*;
 use std::{collections::VecDeque,time::{Instant,Duration}};
-#[derive(Clone,PartialEq,Eq)]pub(super) struct CacheKey{inventory:[u8;32],feed:registry::FeedStamp}
+#[derive(Clone,PartialEq,Eq)]pub(super) struct CacheKey{inventory:[u8;32],feed:registry::FeedStamp,enriched:bool,risk:Option<risk::DisplayStamp>}
 pub(super) type AssessmentCache=Arc<Mutex<VecDeque<(CacheKey,Instant,Value)>>>;
-fn assessment_key(s:&App,raw:&str)->Option<CacheKey>{
-    Some(CacheKey{inventory:digest(raw),feed:registry::stamp(s)?})
+const CACHE_MAX:usize=64;
+fn assessment_key(s:&App,raw:&str,enriched:bool)->Option<CacheKey>{
+    Some(CacheKey{inventory:digest(raw),feed:registry::stamp(s)?,enriched,risk:enriched.then(||risk::display_stamp(&s.risk.path)).flatten()})
+}
+fn cached(s:&App,key:&CacheKey)->Option<Value>{
+    s.assessment_cache.lock().ok()?.iter().find(|(old,at,_)|old==key&&at.elapsed()<Duration::from_secs(300)).map(|(_,_,v)|v.clone())
+}
+fn remember(s:&App,key:Option<CacheKey>,value:&Value){
+    if !matches!(value.get("status").and_then(Value::as_str),Some("ok"|"stale"|"partial"|"release_not_covered")){return}
+    if let (Some(k),Ok(mut c))=(key,s.assessment_cache.lock()){
+        c.retain(|(old,_,_)|old!=&k);c.push_front((k,Instant::now(),value.clone()));c.truncate(CACHE_MAX);
+    }
 }
 pub(super) async fn assess(s:&App,raw:Option<String>)->Value{
-    let key=raw.as_ref().and_then(|r|assessment_key(s,r));
-    if let Some(k)=&key{if let Ok(c)=s.assessment_cache.lock(){
-        if let Some((_,_,v))=c.iter().find(|(old,at,_)|old==k&&at.elapsed()<Duration::from_secs(300)){return v.clone()}
-    }}
+    let key=raw.as_ref().and_then(|r|assessment_key(s,r,false));
+    if let Some(value)=key.as_ref().and_then(|k|cached(s,k)){return value}
     let copy=s.clone();
     let value=tokio::task::spawn_blocking(move||{let inv=raw.and_then(|r|serde_json::from_str::<Inventory>(&r).ok());vendor_assessment(&copy,inv.as_ref(),true)}).await.unwrap_or_else(|_|json!({"status":"feed_unavailable","items":[]}));
-    if matches!(value.get("status").and_then(Value::as_str),Some("ok"|"stale"|"partial"|"release_not_covered")){
-        if let (Some(k),Ok(mut c))=(key,s.assessment_cache.lock()){
-            c.retain(|(old,_,_)|old!=&k);c.push_front((k,Instant::now(),value.clone()));c.truncate(24);
-        }
-    }
+    remember(s,key,&value);
     value
+}
+async fn assessed_view(s:&App,id:&str,revision:i64,raw:Option<String>)->Result<Value,ApiError>{
+    let key=raw.as_ref().and_then(|r|assessment_key(s,r,true));
+    if let Some(value)=key.as_ref().and_then(|k|cached(s,k)){return Ok(value)}
+    let copy=s.clone();let device=id.to_owned();let inventory_digest=raw.as_deref().map(digest);
+    let cached_base=tokio::task::spawn_blocking(move||registry::cached_assessment(&copy,&device,revision,inventory_digest)).await.ok().flatten();
+    let mut assessment=match cached_base{Some(a)=>a,None=>assess(s,raw).await};let path=s.risk.path.clone();let threshold=s.risk.exploit_epss_threshold;
+    let assessment=tokio::task::spawn_blocking(move||{risk::enrich_assessment(&path,&mut assessment,threshold);assessment}).await.map_err(|_|bad("risk enrichment unavailable"))?;
+    remember(s,key,&assessment);Ok(assessment)
 }
 fn inventory_raw(c:&Connection,id:&str)->Result<Option<String>,ApiError>{
     c.query_row("SELECT inventory_json FROM devices WHERE id=?1",[id],|r|r.get(0)).optional()?.ok_or_else(missing)
@@ -27,9 +40,7 @@ pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):P
     admin(&s,&h)?;
     if section=="vulnerabilities"{
         let (revision,raw)={let c=db(&s)?;c.query_row("SELECT inventory_revision,CASE WHEN restore_pending_inventory=1 THEN NULL ELSE inventory_json END FROM devices WHERE id=?1",[&id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?))).optional()?.ok_or_else(missing)?};
-        let copy=s.clone();let inventory_digest=raw.as_deref().map(digest);let cached=tokio::task::spawn_blocking(move||registry::cached_assessment(&copy,&id,revision,inventory_digest)).await.ok().flatten();
-        let mut assessment=match cached{Some(a)=>a,None=>assess(&s,raw).await};let path=s.risk.path.clone();let threshold=s.risk.exploit_epss_threshold;
-        let assessment=tokio::task::spawn_blocking(move||{risk::enrich_assessment(&path,&mut assessment,threshold);assessment}).await.map_err(|_|bad("risk enrichment unavailable"))?;
+        let assessment=assessed_view(&s,&id,revision,raw).await?;
         return Ok(Json(json!({"assessment":assessment,"feed_sync":assessment_sync(&s,&assessment)})))
     }
     if matches!(section.as_str(),"inventory"|"updates"){
