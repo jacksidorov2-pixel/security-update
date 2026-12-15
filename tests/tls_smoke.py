@@ -246,8 +246,59 @@ def verify_managed_update(root, ca, http, https, device, tls):
         assert row['managed_updater']['supervisor']=='configured'
         assert subprocess.check_output([str(installed),'--version'],text=True).strip()==CURRENT_VERSION
         print('PASS: existing systemd unit migrated automatically without modification',flush=True)
-        job=call(http,ap+'/releases',ADMIN,{'sha256':manifest['sha256']})
-        sudo(installed,'managed-update')  # unchanged legacy command now calls supervisor
+        # Run the actual headless service while the signed payload is replaced.
+        # The production unit is used with a disposable account and state directory.
+        account_upgrade='isec-ci-upgrade'
+        home_upgrade=Path('/run/isec-ci-upgrade')
+        unit_upgrade=Path('/run/systemd/system/isec-ci-upgrade.service')
+        assert not any(os.path.lexists(p) for p in (home_upgrade,unit_upgrade))
+        assert subprocess.run(['getent','passwd',account_upgrade],capture_output=True).returncode!=0
+        sudo('useradd','--system','--user-group','--home-dir',home_upgrade,'--shell','/usr/sbin/nologin','--no-create-home',account_upgrade)
+        try:
+            for directory in (home_upgrade,home_upgrade/'.config',home_upgrade/'.config/isec-update'):
+                sudo('install','-d','-o',account_upgrade,'-g',account_upgrade,'-m','700',directory)
+            service_cfg=root/'upgrade-headless.json'
+            service_cfg.write_text(json.dumps(dict(device,ca_certificate='/etc/isec-update/server-ca.pem',interval_seconds=15,inventory_interval_seconds=60)))
+            service_cfg.chmod(0o600)
+            sudo('install','-o',account_upgrade,'-g',account_upgrade,'-m','600',service_cfg,home_upgrade/'.config/isec-update/agent.json')
+            service_template=(Path.cwd()/'deploy/isec-agent-headless.service').read_text()
+            service_source=root/'upgrade-headless.service'
+            service_source.write_text(service_template.replace('/var/lib/isec-agent-headless',str(home_upgrade)).replace('User=isec-agent-headless','User='+account_upgrade).replace('Group=isec-agent-headless','Group='+account_upgrade))
+            sudo('install','-o','root','-g','root','-m','644',service_source,unit_upgrade)
+            sudo('systemctl','daemon-reload')
+            sudo('systemctl','start',unit_upgrade.name)
+            def service_pid():
+                return int(subprocess.check_output(['systemctl','show',unit_upgrade.name,'-p','MainPID','--value'],text=True).strip())
+            old_pid=service_pid()
+            assert old_pid>1
+            old_inode=os.stat(payload).st_ino
+            # Wait for the entrypoint to exec the original payload, not the shell.
+            deadline=time.monotonic()+15
+            while time.monotonic()<deadline:
+                p=subprocess.run(['sudo','-n','stat','-Lc','%i',f'/proc/{old_pid}/exe'],capture_output=True,text=True)
+                if p.returncode==0 and p.stdout.strip()==str(old_inode):break
+                time.sleep(.2)
+            else:raise AssertionError('headless service did not execute old payload')
+            job=call(http,ap+'/releases',ADMIN,{'sha256':manifest['sha256']})
+            sudo(installed,'managed-update')  # unchanged legacy command now calls supervisor
+            new_inode=os.stat(payload).st_ino
+            assert new_inode!=old_inode
+            deadline=time.monotonic()+90
+            while time.monotonic()<deadline:
+                new_pid=service_pid()
+                if new_pid>1 and new_pid!=old_pid:
+                    p=subprocess.run(['sudo','-n','stat','-Lc','%i',f'/proc/{new_pid}/exe'],capture_output=True,text=True)
+                    if p.returncode==0 and p.stdout.strip()==str(new_inode):break
+                time.sleep(.5)
+            else:raise AssertionError('headless service did not restart into signed payload')
+            sudo('systemctl','is-active','--quiet',unit_upgrade.name)
+            print('PASS: running unprivileged headless systemd service automatically restarted into signed payload',flush=True)
+        finally:
+            sudo('systemctl','stop',unit_upgrade.name,check=False)
+            sudo('rm','-f',unit_upgrade,check=False)
+            sudo('systemctl','daemon-reload',check=False)
+            sudo('userdel',account_upgrade,check=False)
+            sudo('rm','-rf',home_upgrade,check=False)
         assert subprocess.check_output([str(installed),'--version'],text=True).strip()==NEXT_VERSION
         assert payload.read_bytes()==Path(candidate).read_bytes()
         assert installed.read_bytes()==entry_bytes
