@@ -342,14 +342,17 @@ function drawVulnerabilities(c,a,feed){
 }
 function drawAgentReleases(c,d,inv){
   title(c,'Обновление самого агента');
-  c.append(row('Версия пользовательского агента','По последней инвентаризации',d.agent_version||'—'));
+  const headless=d.classification?.automatic?.headless_inventory_only===true;
+  c.append(row(headless?'Версия системного агента (без GUI)':'Версия агента','По последней инвентаризации',d.agent_version||'—'));
   const cat=detail.release_catalog, worker=cat?.managed_updater;
   const tech=disclosure('Диагностика агента','agent-tech-'+d.id);
-  tech.append(el('p','muted','Обновление агента выполняется в фоне. Установка ОС и приложений требует согласия сотрудника.'));
+  tech.append(el('p','muted',headless?'Подписанное самообновление системного агента выполняется без GUI и пользовательской сессии. Серверные планы установки ПО остаются отдельным процессом.':'Обновление агента выполняется в фоне. Установка ОС и приложений требует согласия сотрудника.'));
+  if(headless)tech.append(el('p','muted','Проверка на сервере Linux: systemctl status isec-agent-headless.service isec-agent-updater.timer; journalctl -u isec-agent-updater.service -u isec-agent-headless.service -n 80 --no-pager'));
   if(worker){
     c.append(row('Системный модуль обновления',worker.online?'На связи · '+time(worker.last_seen):'Последняя связь: '+time(worker.last_seen),worker.version));
     tech.append(row('Supervisor','Состояние системного модуля',supervisorLabel(worker.supervisor)));
     if(worker.supervisor!=='configured')c.append(el('p','warning','Системный модуль требует проверки.'));
+    if(worker.version&&d.agent_version&&worker.version!==d.agent_version)c.append(el('p','warning','Версия модуля и последней инвентаризации различается. Установка бинарника ещё не подтверждает запуск основной службы. Проверьте следующий снимок.'));
   }else c.append(el('p','warning','Требуется системный модуль обновления.'));
   if(cat&&!cat.bootstrap_ready)c.append(el('p','warning','Публичный ключ подписи ещё не опубликован на сервере. Новые устройства не смогут закрепить его автоматически.'));
   if(cat?.status==='published'){
@@ -731,7 +734,7 @@ $('update-prev').addEventListener('click',()=>{updateOffset=Math.max(0,updateOff
 $('update-next').addEventListener('click',()=>{updateOffset+=100;void refreshUpdateCatalog()});
 $('approve-update-fleet').addEventListener('click',()=>bulkApprove('/updates/approve-all','Одобрить все доступные поддерживаемые обновления на всех станциях?'));
 $('approve-update-os').addEventListener('click',()=>{const os=$('update-os').value;if(os)void bulkApprove('/updates/approve-os','Одобрить все доступные обновления для '+osLabel(os)+'?',{os})});
-const agentReasonLabels={device_not_approved_linux:'Отозвано / не одобрено / неподдерживаемая ОС',updater_missing:'Нет системного модуля',heartbeat_stale:'Связь с модулем устарела',already_current:'Уже актуальная версия',incompatible:'Несовместимая архитектура, версия или ключ',release_active:'Есть активное / неподтверждённое назначение',patch_active:'Сначала завершите задание обновления ПО',not_published:'Нет опубликованной цели'};
+const agentReasonLabels={device_not_approved_linux:'Отозвано / не одобрено / неподдерживаемая ОС',updater_missing:'Нет системного модуля',heartbeat_stale:'Связь с модулем устарела',already_current:'Уже актуальная версия',incompatible:'Несовместимая архитектура, версия или ключ',release_active:'Есть активное / неподтверждённое назначение',patch_active:'Сначала завершите задание обновления ПО',not_published:'Нет опубликованной цели',removal_pending:'Выполняется удаление агента'};
 function supervisorLabel(v){return ({configured:'Настроен',legacy:'Старая схема',unknown:'Не определён'})[v]||'Нет данных (старый агент)'}
 let agentFleet=null,agentSelection=new Set(),agentRequest=null,agentBusy=false;
 function stopAgents(){agentRequest?.abort();agentRequest=null}
@@ -766,7 +769,7 @@ function renderAgents(){
   const a=agentFleet;if(!a)return;
   const valid=new Set(a.devices.filter(d=>d.eligible).map(d=>d.id));for(const id of agentSelection)if(!valid.has(id))agentSelection.delete(id);
   const filtered=filteredAgents(),rows=$('agents-rows');rows.replaceChildren();
-  $('agents-count').textContent='Станций: '+a.devices.length+' · доступно к обновлению: '+valid.size+' · системных модулей на связи: '+a.devices.filter(d=>d.managed_updater?.online).length+' · показано: '+filtered.length;
+  $('agents-count').textContent='Устройств: '+a.devices.length+' · доступно к обновлению: '+valid.size+' · системных модулей на связи: '+a.devices.filter(d=>d.managed_updater?.online).length+' · показано: '+filtered.length;
   const info=$('agent-release-info');info.replaceChildren();
   if(fleetManifests(a).length){const versions=disclosure('Доступные версии','agent-versions');for(const m of fleetManifests(a))versions.append(row(m.platform+' · '+m.arch,'',m.version));info.append(versions);}
   else info.append(el('p','muted','Нет опубликованных версий агента. Это не означает, что установленный агент устарел.'));
@@ -774,7 +777,8 @@ function renderAgents(){
   for(const d of filtered){
     const w=d.managed_updater,r=d.latest_release,e=d.last_error;
     const tr=el('tr'),check=el('input');check.type='checkbox';check.className='check';check.disabled=!d.eligible||agentBusy;check.checked=agentSelection.has(d.id);check.setAttribute('aria-label','Выбрать '+d.label);check.addEventListener('change',()=>{if(check.checked)agentSelection.add(d.id);else agentSelection.delete(d.id);updateAgentSelection()});
-    const name=add(el('td'),el('b','device-name',d.label),el('small','device-sub',d.os_version||d.platform),button('Карточка',()=>openAgentDevice(d,'agent')));
+    const known=devices.find(x=>x.id===d.id),headless=known?.classification?.automatic?.headless_inventory_only===true;
+    const name=add(el('td'),el('b','device-name',d.label),el('small','device-sub',(d.os_version||d.platform)+(headless?' · без GUI':'')),button('Карточка',()=>openAgentDevice(d,'agent')));
     if(d.revoked)name.append(button('Восстановить регистрацию',()=>restoreRegistration(d)));const user=add(el('td'),el('b','',d.agent_version||'—'),el('small','device-sub','Снимок: '+time(d.inventory_at)));
     const system=add(el('td'),w?pill(w.online?'● На связи':'○ Не в сети',w.online?'ok':'warning'):pill('Нет модуля','warning'),el('small','device-sub',w?(w.version+' · '+time(w.last_seen)):'—'));
     if(w&&w.supervisor!=='configured')system.append(el('small','warning',supervisorLabel(w.supervisor)));
@@ -783,7 +787,7 @@ function renderAgents(){
     else history.append(el('small','muted','Назначений нет'));
     const diag=add(el('td'),pill(d.eligible?'Можно обновить':agentReasonLabels[d.reason]||'Недоступно',d.eligible?'ok':d.reason==='not_published'?'':'warning'));
     const target=fleetTarget(a,d);if(target)diag.append(el('small','device-sub','Цель: '+target.version+' · '+target.platform+' / '+target.arch));
-    if(w&&d.agent_version&&w.version!==d.agent_version)diag.append(el('small','warning','Версии различаются; проверьте следующий снимок'));
+    if(w&&d.agent_version&&w.version!==d.agent_version)diag.append(el('small','warning','Модуль и инвентаризация: разные версии; проверьте запуск службы и следующий снимок'));
     if(d.reboot_required===true)diag.append(el('small','warning','Требуется перезагрузка'));
     if(d.removal_preflight)drawRemovalStatus(diag,d,true);
     if(e){const history=disclosure('Последняя ошибка','agent-error-'+d.id);history.append(el('small','device-sub',time(e.updated_at)),el('small','device-sub',e.message||labels[e.status]),button('Детали',()=>openAgentDevice(d,e.kind==='agent'?'agent':'jobs')));diag.append(history)}
