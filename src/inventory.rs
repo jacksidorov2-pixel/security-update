@@ -1,5 +1,6 @@
 //! Inventory only: no shell, sudo, repository refresh or installation.
 use crate::{Available, Inventory, Package, Platform, SourceStatus, AGENT_VERSION, MAX_PACKAGES, PROTOCOL, valid_text};
+use sha2::{Digest,Sha256};
 use std::{path::Path, time::Duration, collections::BTreeSet};
 use tokio::{process::Command, time::timeout};
 mod zypper;
@@ -345,6 +346,23 @@ async fn macos(i:&mut Inventory,store_enabled:bool){
         status(i,mau::CATALOG,"unavailable","Microsoft AutoUpdate catalogue exceeded its time budget");
     }
 }
+pub fn linux_openvpn_identifier(raw:&[u8])->Option<String>{
+    let machine=raw.strip_suffix(b"\n").unwrap_or(raw);
+    if machine.len()!=32||!machine.iter().all(u8::is_ascii_hexdigit)||machine.iter().any(u8::is_ascii_uppercase){return None}
+    let mut h=Sha256::new();h.update(b"OpenVPN 3");h.update(machine);h.update(b"Linux");Some(crate::release::hex(&h.finalize()))
+}
+async fn device_identifier(platform:Platform)->(Option<String>,Option<String>){
+    match platform{
+        Platform::Linux=>{
+            let value=std::fs::read("/etc/machine-id").ok().and_then(|v|linux_openvpn_identifier(&v));
+            let kind=value.as_ref().map(|_|"openvpn3_machine_hash".into());(value,kind)
+        },
+        Platform::Macos=>{
+            let value=run("/usr/sbin/ioreg",&["-rd1","-c","IOPlatformExpertDevice"],5).await.ok().filter(|(rc,_)|*rc==0).and_then(|(_,output)|output.lines().find(|line|line.contains("\"IOPlatformUUID\"")).and_then(|line|line.split_once('=')).map(|(_,value)|value.trim().trim_matches('"').to_owned())).and_then(|value|uuid::Uuid::parse_str(&value).ok()).filter(|value|!value.is_nil()).map(|value|value.to_string());
+            let kind=value.as_ref().map(|_|"platform_uuid".into());(value,kind)
+        }
+    }
+}
 pub async fn identity()->Inventory{
     let platform=if cfg!(target_os="macos"){Platform::Macos}else{Platform::Linux};
     // Prefer the actual displayed ComputerName on macOS, where the network
@@ -361,7 +379,8 @@ pub async fn identity()->Inventory{
     let release=std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let distro_id=(platform==Platform::Linux).then(||os_release(&release,"ID")).filter(|v|!v.is_empty());
     let distro_version=(platform==Platform::Linux).then(||os_release(&release,"VERSION_ID")).filter(|v|!v.is_empty());
-    Inventory{protocol:PROTOCOL,agent_version:AGENT_VERSION.into(),platform,hostname,os_version,arch:std::env::consts::ARCH.into(),packages:vec![],available:vec![],sources:vec![],reboot_required:None,macos_major_policy:None,mac_apps:vec![],distro_id,distro_version,native_apt:false,native_snap:false,native_rpm:false,agent_release_key:crate::release::pinned_key().ok(),apt_evidence:vec![],rpm_advisories:vec![],rpm_advisory_at:None,rpm_candidate_origins:vec![],rpm_candidate_evidence:vec![]}
+    let (hardware_uuid,hardware_uuid_kind)=device_identifier(platform).await;
+    Inventory{protocol:PROTOCOL,agent_version:AGENT_VERSION.into(),platform,hostname,os_version,arch:std::env::consts::ARCH.into(),hardware_uuid,hardware_uuid_kind,packages:vec![],available:vec![],sources:vec![],reboot_required:None,macos_major_policy:None,mac_apps:vec![],distro_id,distro_version,native_apt:false,native_snap:false,native_rpm:false,agent_release_key:crate::release::pinned_key().ok(),apt_evidence:vec![],rpm_advisories:vec![],rpm_advisory_at:None,rpm_candidate_origins:vec![],rpm_candidate_evidence:vec![]}
 }
 /// Only for an approved Mac with no previous inventory. The agent immediately
 /// follows this with a full scan; no patch candidate is claimed here.
@@ -383,7 +402,7 @@ pub async fn collect_with_store(store_enabled:bool)->Inventory{
     device_observations::collect(&mut i).await;
     i
 }
-#[cfg(test)]mod tests{use super::*;#[test]fn apt_parse(){assert_eq!(dpkg_rows("git:amd64\t2.0\tinstalled\tgit\t2.0\nfoo:amd64\t1.0\tconfig-files\tfoo\t1.0"),vec![("git:amd64","2.0","git","2.0")]);}#[test]fn alpine(){assert_eq!(apk_rows("P:foo-bar\nV:1.0-r0\nA:x86_64\n\n"),vec![("foo-bar".into(),"1.0-r0".into())]);}#[test]fn parse_release(){assert_eq!(os_release("ID=ubuntu\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"","PRETTY_NAME"),"Ubuntu 24.04 LTS");}}
+#[cfg(test)]mod tests{use super::*;#[test]fn apt_parse(){assert_eq!(dpkg_rows("git:amd64\t2.0\tinstalled\tgit\t2.0\nfoo:amd64\t1.0\tconfig-files\tfoo\t1.0"),vec![("git:amd64","2.0","git","2.0")]);}#[test]fn alpine(){assert_eq!(apk_rows("P:foo-bar\nV:1.0-r0\nA:x86_64\n\n"),vec![("foo-bar".into(),"1.0-r0".into())]);}#[test]fn parse_release(){assert_eq!(os_release("ID=ubuntu\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"","PRETTY_NAME"),"Ubuntu 24.04 LTS");}#[test]fn openvpn_machine_id(){let id=b"0123456789abcdef0123456789abcdef";let expected="ea8e1d91a828af98191e7402f1dff3c50ff36ba746f2a208dca68665940b013e";assert_eq!(linux_openvpn_identifier(id).as_deref(),Some(expected));assert_eq!(linux_openvpn_identifier(&[id.as_slice(),b"\n"].concat()).as_deref(),Some(expected));assert!(linux_openvpn_identifier(b"").is_none());assert!(linux_openvpn_identifier(b"0123456789ABCDEF0123456789ABCDEF").is_none());assert!(linux_openvpn_identifier(&[id.as_slice(),b"\n\n"].concat()).is_none());}}
 
 #[cfg(test)]mod snap_tests{use super::*;#[test]fn real_list_columns(){
     let t="Name                 Version               Rev   Channel          Publisher    Notes\ncore22               20261106              3177  latest/stable    canonical    base\nfirmware-updater     0+git.021a495         293   latest/stable    canonical    -\n";

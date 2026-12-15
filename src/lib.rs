@@ -32,6 +32,8 @@ pub struct SourceStatus { pub source: String, pub state: String, pub detail: Str
 pub struct Inventory {
     pub protocol: u32, pub agent_version: String, pub platform: Platform,
     pub hostname: String, pub os_version: String, pub arch: String,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub hardware_uuid: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub hardware_uuid_kind: Option<String>,
     pub packages: Vec<Package>, pub available: Vec<Available>, pub sources: Vec<SourceStatus>,
     pub reboot_required: Option<bool>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub macos_major_policy: Option<inventory::apple::MajorPreference>,
@@ -83,6 +85,7 @@ pub struct EnrollmentRequest {
     pub hostname: String, pub os_version: String, pub arch: String,
     pub agent_version: String, pub username: Option<String>,
     pub hardware_uuid: Option<String>,
+    #[serde(default)] pub hardware_uuid_kind: Option<String>,
 }
 fn default_true()->bool{true}
 fn is_true(v:&bool)->bool{*v}
@@ -90,13 +93,22 @@ fn default_interval()->u64{60}
 fn default_inventory_interval()->u64{3600}
 /// Reject control characters and bound all user/agent-provided text.
 pub fn valid_text(s:&str, max:usize)->bool { !s.is_empty() && s.len()<=max && !s.chars().any(char::is_control) }
+pub fn valid_device_identifier(platform:Platform,value:Option<&str>,kind:Option<&str>)->bool{
+    match (platform,value,kind){
+        (_,None,None)=>true,
+        (Platform::Linux,Some(v),Some("openvpn3_machine_hash"))=>v.len()==64&&v.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()),
+        (Platform::Linux,Some(v),None|Some("platform_uuid_legacy"))|(Platform::Macos,Some(v),None|Some("platform_uuid"))=>uuid::Uuid::parse_str(v).is_ok_and(|u|!u.is_nil()),
+        _=>false,
+    }
+}
 pub fn valid_inventory(i:&Inventory)->bool {
     i.protocol==PROTOCOL && inventory::macos_apps::valid_inventory(i) && inventory::mau::valid_inventory(i) && inventory::apple::valid_preference(i) && vendor_evidence::valid(i) && valid_text(&i.hostname,253) && valid_text(&i.os_version,200) && valid_text(&i.arch,32) && valid_text(&i.agent_version,40)
         && i.distro_id.as_ref().is_none_or(|s|valid_text(s,40)) && i.distro_version.as_ref().is_none_or(|s|valid_text(s,40))
+        && valid_device_identifier(i.platform,i.hardware_uuid.as_deref(),i.hardware_uuid_kind.as_deref())
         && i.agent_release_key.as_ref().is_none_or(|key|release::valid_public_key(key))
         && i.packages.len()<=MAX_PACKAGES && i.available.len()<=MAX_PACKAGES && i.sources.len()<=40
         && i.packages.iter().all(|p|valid_text(&p.source,32)&&valid_text(&p.name,300)&&valid_text(&p.version,300)&&p.source_package.as_ref().is_none_or(|v|valid_text(v,300))&&p.source_version.as_ref().is_none_or(|v|valid_text(v,300))&&p.cask_identity.as_ref().is_none_or(|e|p.source==inventory::cask::APP&&inventory::cask::valid_evidence(e)))
         && i.available.iter().all(|p|valid_text(&p.source,32)&&valid_text(&p.name,300)&&valid_text(&p.target,300)&&p.cask_pin.as_ref().is_none_or(|pin|p.source==inventory::cask::APP&&inventory::cask::valid_pin(pin)))
         && i.sources.iter().all(|s|valid_text(&s.source,32)&&matches!(s.state.as_str(),"ok"|"unavailable"|"cached"|"not_supported")&&valid_text(&s.detail,300))
 }
-#[cfg(test)] mod tests { use super::*; #[test] fn protocol_rejects_arbitrary_command(){assert!(serde_json::from_str::<NewJob>(r#"{"kind":"scan","command":"sudo bash"}"#).is_err());assert!(serde_json::from_str::<NewJob>(r#"{"kind":"shell"}"#).is_err());} #[test] fn text_validation(){assert!(!valid_text("bad\nname",30));assert!(!valid_text("",3));assert!(valid_text("Firefox",20));} }
+#[cfg(test)] mod tests { use super::*; #[test] fn protocol_rejects_arbitrary_command(){assert!(serde_json::from_str::<NewJob>(r#"{"kind":"scan","command":"sudo bash"}"#).is_err());assert!(serde_json::from_str::<NewJob>(r#"{"kind":"shell"}"#).is_err());} #[test] fn text_validation(){assert!(!valid_text("bad\nname",30));assert!(!valid_text("",3));assert!(valid_text("Firefox",20));} #[test]fn device_identifier_validation(){let hash="a".repeat(64);assert!(valid_device_identifier(Platform::Linux,Some(&hash),Some("openvpn3_machine_hash")));assert!(!valid_device_identifier(Platform::Macos,Some(&hash),Some("openvpn3_machine_hash")));assert!(valid_device_identifier(Platform::Linux,Some("123e4567-e89b-12d3-a456-426614174000"),None));assert!(!valid_device_identifier(Platform::Linux,Some(&hash.to_uppercase()),Some("openvpn3_machine_hash")));} }

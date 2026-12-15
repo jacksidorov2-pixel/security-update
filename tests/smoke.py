@@ -52,7 +52,8 @@ with tempfile.TemporaryDirectory() as work:
         ap='/api/v1/admin/devices';call(ap,status=401)
         a=call(ap,ADMIN,{'label':'PILOT-LINUX','platform':'linux'});b=call(ap,ADMIN,{'label':'PILOT-MAC','platform':'macos'});id=a['device_id'];key=a['token'];other=b['token'];agent=f'/api/v1/agent/{id}'
         assert key!=other;call(agent+'/poll',other,{},status=401);call(ap,key,status=401)
-        snap={'protocol':1,'agent_version':'0.1.0','platform':'linux','hostname':'PILOT-LINUX','os_version':'Ubuntu','arch':'x86_64','packages':[{'source':'apt','name':'git:amd64','version':'1.0'}],'available':[{'source':'apt','name':'git','target':'2.0'}],'sources':[{'source':'apt','state':'ok','detail':'verified'}],'reboot_required':False}
+        linux_uuid='ea8e1d91a828af98191e7402f1dff3c50ff36ba746f2a208dca68665940b013e'
+        snap={'protocol':1,'agent_version':'0.1.0','platform':'linux','hostname':'PILOT-LINUX','os_version':'Ubuntu','arch':'x86_64','hardware_uuid':linux_uuid,'hardware_uuid_kind':'openvpn3_machine_hash','packages':[{'source':'apt','name':'git:amd64','version':'1.0'}],'available':[{'source':'apt','name':'git','target':'2.0'}],'sources':[{'source':'apt','state':'ok','detail':'verified'}],'reboot_required':False}
         def confirm_station(device_id):
             route=ap+'/'+device_id
             classification=call(route,ADMIN)['device']['classification']
@@ -64,6 +65,7 @@ with tempfile.TemporaryDirectory() as work:
         bk=call(kp,ADMIN,{'label':'Test batch','ttl_minutes':60,'max_uses':1})
         secret=bk['key'];eid=str(uuid.uuid4());etoken=uuid.uuid4().hex+uuid.uuid4().hex
         payload={'device_id':eid,'token':etoken,'platform':'linux','hostname':'AUTO-LINUX','os_version':'Ubuntu','arch':'x86_64','agent_version':'0.2.0','username':'employee','hardware_uuid':None}
+        call('/api/v1/enroll',secret,dict(payload,hardware_uuid=linux_uuid),status=400)
         call('/api/v1/enroll','0'*64,payload,status=401)
         assert call('/api/v1/enroll',secret,payload)['approval']=='pending'
         assert call('/api/v1/enroll',secret,payload)['device_id']==eid
@@ -79,6 +81,12 @@ with tempfile.TemporaryDirectory() as work:
         call(ap+'/'+eid+'/approve',etoken,{},status=401)
         call(ap+'/'+eid+'/approve',ADMIN,{})
         assert call(epath+'/status',etoken)['approval']=='approved'
+        call(epath+'/inventory',etoken,snap)
+        observed=call(ap+'/'+eid,ADMIN)['device']['enrollment'];assert observed['hardware_uuid']==linux_uuid and observed['hardware_uuid_kind']=='openvpn3_machine_hash'
+        changed_uuid='b'*64;call(epath+'/inventory',etoken,dict(snap,hardware_uuid=changed_uuid))
+        observed=call(ap+'/'+eid,ADMIN)['device']['enrollment'];assert observed['hardware_uuid']==changed_uuid
+        with sqlite3.connect(str(Path(work)/'test.db')) as conn:
+            assert conn.execute("SELECT count(*) FROM device_identifiers WHERE device_id=? AND kind='openvpn3_machine_hash'",(eid,)).fetchone()[0]==2
         call(epath+'/inventory',etoken,snap)
         confirm_station(eid)
         call(kp+'/'+bk['id']+'/revoke',ADMIN,{})
