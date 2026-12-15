@@ -16,9 +16,7 @@ fn scoped(feed:&Option<FeedStamp>,vendor:&str)->Option<FeedStamp>{
 }
 #[derive(Clone,PartialEq,Eq)]struct DeviceMeta{id:String,label:String,revision:i64,inventory_at:Option<i64>,workstation:bool}
 fn active_devices(c:&Connection)->Result<Vec<DeviceMeta>,ApiError>{
-    // This query is on every registry page/filter request. Avoid two
-    // correlated subqueries per device; both relations are one-to-one.
-    let mut q=c.prepare("SELECT d.id,d.label,d.inventory_revision,d.inventory_at,COALESCE(r.override_role,json_extract(r.automatic_json,'$.role'),'unknown')='workstation' FROM devices d LEFT JOIN device_roles r ON r.device_id=d.id LEFT JOIN enrollments e ON e.device_id=d.id WHERE d.revoked=0 AND COALESCE(e.state,'approved')='approved' ORDER BY d.label,d.id")?;
+    let mut q=c.prepare("SELECT id,label,inventory_revision,inventory_at,COALESCE((SELECT COALESCE(override_role,json_extract(automatic_json,'$.role')) FROM device_roles WHERE device_id=devices.id),'unknown')='workstation' FROM devices WHERE revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved' ORDER BY label,id")?;
     let rows=q.query_map([],|r|Ok(DeviceMeta{id:r.get(0)?,label:r.get(1)?,revision:r.get(2)?,inventory_at:r.get(3)?,workstation:r.get(4)?}))?.collect::<Result<Vec<_>,_>>()?;Ok(rows)
 }
 #[derive(Clone)]struct CatalogItem{source:String,name:String,target:String,installed:Option<String>,candidate:Option<Update>}
@@ -218,16 +216,14 @@ fn list_key(s:&App,snap:&Snapshot,feed:Option<FeedStamp>,devices:Vec<DeviceMeta>
     ListKey{generation:snap.generation,devices,feed,risk:risk::display_stamp(&s.risk.path)}
 }
 fn list_aggregate(s:&App,snap:&Snapshot,key:ListKey)->Arc<ListAggregate>{
-    // Serialize only identical cold aggregate construction. Previously every
-    // concurrent miss walked the full fleet and rebuilt the same risk JSON.
-    // The mutex is never held by the background per-device indexer.
-    if let Ok(mut cache)=s.registry.list_cache.lock(){
-        if let Some(a)=cache.as_ref().filter(|a|a.key==key&&a.at.elapsed()<LIST_CACHE_TTL){return a.clone()}
-        let at=std::time::Instant::now();let (aggregate,complete)=build_list_aggregate(s,snap,key,at);let aggregate=Arc::new(aggregate);
-        if complete&&aggregate.rows.len()<=LIST_CACHE_MAX&&aggregate.key.risk==risk::display_stamp(&s.risk.path){*cache=Some(aggregate.clone());}
-        return aggregate
+    if let Ok(cache)=s.registry.list_cache.lock(){if let Some(a)=cache.as_ref().filter(|a|a.key==key&&a.at.elapsed()<LIST_CACHE_TTL){return a.clone()}}
+    let at=std::time::Instant::now();
+    let (aggregate,complete)=build_list_aggregate(s,snap,key,at);
+    let aggregate=Arc::new(aggregate);
+    if complete&&aggregate.rows.len()<=LIST_CACHE_MAX&&aggregate.key.risk==risk::display_stamp(&s.risk.path){
+        if let Ok(mut cache)=s.registry.list_cache.lock(){*cache=Some(aggregate.clone());}
     }
-    Arc::new(build_list_aggregate(s,snap,key,std::time::Instant::now()).0)
+    aggregate
 }
 fn build_list_aggregate(s:&App,snap:&Snapshot,key:ListKey,at:std::time::Instant)->(ListAggregate,bool){
     let devices=&key.devices;let feed=&key.feed;let mut map=BTreeMap::<String,Summary>::new();let(mut evaluated,mut affected,mut indexing,mut stale)=(0,0,0,0);
