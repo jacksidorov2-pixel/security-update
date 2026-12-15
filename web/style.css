@@ -141,3 +141,12 @@ body{background:var(--bg)}.top{height:auto;min-height:60px;padding:10px 24px}.lo
 .layout-target .layout-tools{outline:2px solid currentColor;outline-offset:2px}
 @media(max-width:1050px){.layout-widget[data-size="third"]{grid-column:span 6}}
 @media(max-width:720px){.layout-widget[data-size="half"],.layout-widget[data-size="third"]{grid-column:span 12}}
+
+/* Local dashboard selector shares the existing compact layout and theme. */
+.dashboard-profiles{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap;width:100%;min-width:0}
+.dashboard-profiles>label{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.dashboard-profiles select{max-width:min(100%,28rem);min-width:0}
+.dashboard-profile-tools{min-width:0;max-width:100%;margin:0}
+.dashboard-profile-tools input{max-width:100%;width:24rem}
+.dashboard-profile-tools .actions{flex-wrap:wrap}
+@media(max-width:720px){.dashboard-profiles>label,.dashboard-profiles select,.dashboard-profile-tools{width:100%;max-width:100%}}
