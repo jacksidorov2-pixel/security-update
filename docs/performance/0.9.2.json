@@ -1,0 +1,119 @@
+{
+  "version": "0.9.2",
+  "dataset": {
+    "devices": 1500,
+    "unique_cves": 200,
+    "findings_per_device": 12,
+    "confirmed_pairs": 18000
+  },
+  "measurements": {
+    "fleet_cold": {
+      "samples": 1,
+      "p50_ms": 111.12,
+      "p95_ms": 111.12,
+      "response_bytes": 55418
+    },
+    "fleet_warm": {
+      "samples": 20,
+      "p50_ms": 108.78,
+      "p95_ms": 113.62,
+      "response_bytes": 55418
+    },
+    "device_cold": {
+      "samples": 1,
+      "p50_ms": 2.27,
+      "p95_ms": 2.27,
+      "response_bytes": 7926
+    },
+    "device_warm": {
+      "samples": 20,
+      "p50_ms": 1.33,
+      "p95_ms": 1.36,
+      "response_bytes": 7926
+    },
+    "device_switching": {
+      "samples": 40,
+      "p50_ms": 1.68,
+      "p95_ms": 1.74,
+      "response_bytes": 7926
+    },
+    "concurrent_refresh": {
+      "samples": 24,
+      "p50_ms": 675.49,
+      "p95_ms": 1047.84,
+      "response_bytes": 55418
+    },
+    "ui_registry_render": {
+      "samples": 6,
+      "p50_ms": 1,
+      "p95_ms": 470,
+      "response_bytes": 0
+    },
+    "ui_device_render": {
+      "samples": 8,
+      "p50_ms": 54,
+      "p95_ms": 67,
+      "response_bytes": 0
+    }
+  },
+  "targets_ms": {
+    "fleet_warm": 1000,
+    "device_warm": 1000,
+    "device_switching": 2000,
+    "concurrent_refresh": 2000,
+    "ui_registry_render": 2000,
+    "ui_device_render": 2000
+  },
+  "baseline_version": "0.9.1-alpha.10",
+  "comparison": {
+    "fleet_cold": {
+      "baseline_p95_ms": 129.24,
+      "allowed_p95_ms": 258.48,
+      "delta_ms": -18.12
+    },
+    "fleet_warm": {
+      "baseline_p95_ms": 130.12,
+      "allowed_p95_ms": 260.24,
+      "delta_ms": -16.5
+    },
+    "device_cold": {
+      "baseline_p95_ms": 2.46,
+      "allowed_p95_ms": 102.46,
+      "delta_ms": -0.19
+    },
+    "device_warm": {
+      "baseline_p95_ms": 1.89,
+      "allowed_p95_ms": 101.89,
+      "delta_ms": -0.53
+    },
+    "device_switching": {
+      "baseline_p95_ms": 1.65,
+      "allowed_p95_ms": 101.65,
+      "delta_ms": 0.09
+    },
+    "concurrent_refresh": {
+      "baseline_p95_ms": 1073.23,
+      "allowed_p95_ms": 2000,
+      "delta_ms": -25.39
+    },
+    "ui_registry_render": {
+      "baseline_p95_ms": 480,
+      "allowed_p95_ms": 960,
+      "delta_ms": -10
+    },
+    "ui_device_render": {
+      "baseline_p95_ms": 78,
+      "allowed_p95_ms": 178,
+      "delta_ms": -11
+    }
+  },
+  "failures": [],
+  "source": {
+    "run_id": 49491359705,
+    "artifact_id": 16855763381,
+    "head_sha": "2c0dd34b0e40fed5041b387832ab686e1bf0594e",
+    "artifact_digest": "sha256:34a76f58f702dd06d66beea3f8667aad2c5dd1226e607011b0633e9f5e219c2a",
+    "runner": "GitHub Actions ubuntu-latest",
+    "captured_at": "2026-12-15"
+  }
+}
