@@ -169,6 +169,7 @@ jobs:
         run: |
           version="$(target/release/isec-agent --version)"
           server_version="$(target/release/isec-server --version)"
+          [[ "$server_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$version" = "$(cat AGENT_VERSION)"
           test "$server_version" = "$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
           echo "server_version=$server_version" >> "$GITHUB_OUTPUT"
