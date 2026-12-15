@@ -109,7 +109,8 @@ with tempfile.TemporaryDirectory() as work:
             assert call('/api/v1/agent/'+cfg['device_id']+'/status',cfg['token'])['approval']=='pending'
             assert subprocess.run(args,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10).returncode!=0
             kf.unlink()
-        call(agent+'/inventory',key,snap);call(agent+'/inventory',key,dict(snap,platform='macos'),status=400)
+        call(agent+'/inventory',key,snap);assert call(ap+'/'+id,ADMIN)['device']['enrollment']['hardware_uuid']==linux_uuid
+        call(agent+'/inventory',key,dict(snap,platform='macos'),status=400)
         snap['packages'][0]['version']='2.0';call(agent+'/inventory',key,snap)
         detail=call(ap+'/'+id,ADMIN);assert detail['inventory']['packages'][0]['version']=='2.0';assert detail['changes'][0]['details']['items'][0]['before']==['1.0']
         # Failure to read a source must never create a false removal.
