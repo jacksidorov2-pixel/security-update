@@ -16,7 +16,10 @@ fn scoped(feed:&Option<FeedStamp>,vendor:&str)->Option<FeedStamp>{
 }
 #[derive(Clone,PartialEq,Eq)]struct DeviceMeta{id:String,label:String,revision:i64,inventory_at:Option<i64>,workstation:bool}
 fn active_devices(c:&Connection)->Result<Vec<DeviceMeta>,ApiError>{
-    let mut q=c.prepare("SELECT id,label,inventory_revision,inventory_at,COALESCE((SELECT COALESCE(override_role,json_extract(automatic_json,'$.role')) FROM device_roles WHERE device_id=devices.id),'unknown')='workstation' FROM devices WHERE revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved' ORDER BY label,id")?;
+    // Both related tables are one-to-one by device_id. Explicit joins avoid
+    // two correlated lookups for every row on each registry request; this is
+    // material at 5000+ devices and preserves the exact approval/role rules.
+    let mut q=c.prepare("SELECT d.id,d.label,d.inventory_revision,d.inventory_at,COALESCE(r.override_role,json_extract(r.automatic_json,'$.role'),'unknown')='workstation' FROM devices d LEFT JOIN enrollments e ON e.device_id=d.id LEFT JOIN device_roles r ON r.device_id=d.id WHERE d.revoked=0 AND COALESCE(e.state,'approved')='approved' ORDER BY d.label,d.id")?;
     let rows=q.query_map([],|r|Ok(DeviceMeta{id:r.get(0)?,label:r.get(1)?,revision:r.get(2)?,inventory_at:r.get(3)?,workstation:r.get(4)?}))?.collect::<Result<Vec<_>,_>>()?;Ok(rows)
 }
 #[derive(Clone)]struct CatalogItem{source:String,name:String,target:String,installed:Option<String>,candidate:Option<Update>}
@@ -555,5 +558,16 @@ mod mosaic_tests{
         let result=mosaic_counts(&BTreeMap::new(),|_,_|panic!("no findings"));
         assert_eq!(result["priority"],"unknown");
         assert_eq!(result["confirmed"],0);
+    }
+    #[test]
+    fn active_device_join_preserves_approval_and_role_semantics(){
+        let c=Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE devices(id TEXT PRIMARY KEY,label TEXT,inventory_revision INTEGER,inventory_at INTEGER,revoked INTEGER);CREATE TABLE enrollments(device_id TEXT PRIMARY KEY,state TEXT);CREATE TABLE device_roles(device_id TEXT PRIMARY KEY,automatic_json TEXT,override_role TEXT);
+            INSERT INTO devices VALUES('legacy','A',1,10,0),('pending','B',2,20,0),('server','C',3,30,0),('override','D',4,40,0),('revoked','E',5,50,1);
+            INSERT INTO enrollments VALUES('pending','pending'),('server','approved'),('override','approved');
+            INSERT INTO device_roles VALUES('server','{\"role\":\"server\"}',NULL),('override','{\"role\":\"server\"}','workstation');").unwrap();
+        let rows=active_devices(&c).unwrap();
+        assert_eq!(rows.iter().map(|m|m.id.as_str()).collect::<Vec<_>>(),vec!["legacy","server","override"]);
+        assert_eq!(rows.iter().map(|m|m.workstation).collect::<Vec<_>>(),vec![false,false,true]);
     }
 }
