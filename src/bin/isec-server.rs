@@ -26,6 +26,7 @@ use uuid::Uuid;
 #[path="isec-server/app_cve.rs"] mod app_cve;
 #[path="isec-server/sources.rs"] mod sources;
 #[path="isec-server/roles.rs"] mod roles;
+#[path="isec-server/apple_retry.rs"] mod apple_retry;
 
 #[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,debian_cache:std::path::PathBuf,debian_sync:vulnerability::SyncState,rhel_cache:std::path::PathBuf,rhel_sync:vulnerability::SyncState,rpm_cache:std::path::PathBuf,rpm_sync:vulnerability::SyncState,apple_cache:std::path::PathBuf,apple_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache,assessment_cache:view_api::AssessmentCache,registry:registry::Registry,risk:risk::StateHandle}
 fn vendor_assessment(s:&App,i:Option<&Inventory>,full:bool)->Value{
@@ -210,7 +211,7 @@ async fn submit_inventory(State(s):State<App>,h:HeaderMap,Path(id):Path<String>,
             let change=json!({"before":previous.as_ref().map(|x|&x.1),"before_kind":previous.as_ref().map(|x|&x.0),"after":value,"after_kind":kind});audit(&tx,"agent","device.uuid.changed",&id,&change.to_string())?;
         }
     }
-    let serialized=serde_json::to_string(&i).map_err(|_|bad("invalid inventory"))?;tx.execute("UPDATE devices SET last_seen=?2,inventory_at=?2,inventory_json=?3,inventory_revision=inventory_revision+1,restore_pending_inventory=0,label=?4 WHERE id=?1",params![id,now(),serialized,label])?;roles::observe(&tx,&id,i.platform.as_str(),Some(&i),None)?;server_plans::reconcile(&tx,&id)?;patch_api::reconcile_major_preference(&tx,&id,&i)?;patch_api::reconcile_apple(&tx,&id,&i)?;patch_api::reconcile_store(&tx,&id,&i)?;tx.commit()?;s.registry.wake.notify_one();Ok(Json(json!({"ok":true,"server_time":now()})))
+    let serialized=serde_json::to_string(&i).map_err(|_|bad("invalid inventory"))?;tx.execute("UPDATE devices SET last_seen=?2,inventory_at=?2,inventory_json=?3,inventory_revision=inventory_revision+1,restore_pending_inventory=0,label=?4 WHERE id=?1",params![id,now(),serialized,label])?;let revision:i64=tx.query_row("SELECT inventory_revision FROM devices WHERE id=?1",[&id],|r|r.get(0))?;apple_retry::reconcile(&tx,&id,&i,revision)?;roles::observe(&tx,&id,i.platform.as_str(),Some(&i),None)?;server_plans::reconcile(&tx,&id)?;patch_api::reconcile_major_preference(&tx,&id,&i)?;patch_api::reconcile_apple(&tx,&id,&i)?;patch_api::reconcile_store(&tx,&id,&i)?;tx.commit()?;s.registry.wake.notify_one();Ok(Json(json!({"ok":true,"server_time":now()})))
 }
 async fn poll(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api<Option<Lease>>{let mut c=db(&s)?;let tx=c.transaction()?;device_auth(&tx,&id,&h)?;expire(&tx)?;tx.execute("UPDATE devices SET last_seen=?2 WHERE id=?1",params![id,now()])?;let row:Option<(String,String,i64)>=tx.query_row("SELECT id,kind,expires_at FROM jobs WHERE device_id=?1 AND kind='scan' AND status='queued' ORDER BY created_at,id LIMIT 1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;let lease=if let Some((job,kind,expires))=row{let nonce=random_token();let until=(now()+900).min(expires);tx.execute("UPDATE jobs SET status='leased',nonce=?2,lease_until=?3,updated_at=?4 WHERE id=?1",params![job,nonce,until,now()])?;Some(Lease{id:job,kind:if kind=="scan"{JobKind::Scan}else{JobKind::RequestUpdate},nonce,expires_at:until})}else{None};tx.commit()?;Ok(Json(lease)) }
 async fn result(State(s):State<App>,h:HeaderMap,Path((id,job)):Path<(String,String)>,Json(r):Json<JobResult>)->Api{
@@ -402,7 +403,7 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     if !listen.ip().is_loopback(){return Err("ISEC_LISTEN must be loopback; configure ISEC_HTTPS_LISTEN for agents".into())}
     let admin=token_env("ISEC_ADMIN_TOKEN")?;
     let path=std::env::var("ISEC_DB").unwrap_or_else(|_|"isec.db".into());private_database(&path)?;
-    let c=Connection::open(&path)?;initialize(&c)?;
+    let c=Connection::open(&path)?;initialize(&c)?;apple_retry::initialize(&c)?;
     let vulnerability_cache=vulnerability::cache_path(std::path::Path::new(&path));
     let enabled=std::env::var("ISEC_VULN_SYNC").as_deref()!=Ok("0");
     let feed_sync=vulnerability::SyncState::new(enabled);
@@ -446,6 +447,7 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     tokio::spawn(dashboard_events::maintain(s.clone()));
     tokio::spawn(dashboard_history::maintain(s.clone()));
     tokio::spawn(policy::maintain(s.clone()));
+    tokio::spawn(apple_retry::maintain(s.clone()));
     let listener=tokio::net::TcpListener::bind(listen).await?;
     let (agent_tls,portal_tls)=https_listeners().await?;
     println!("ISEC Update Center http://{listen} (operator loopback only)");

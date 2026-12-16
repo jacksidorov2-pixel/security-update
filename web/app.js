@@ -205,6 +205,7 @@ function drawAppleUpdateDiagnostics(c,d,diag){
   if(diag.catalog_status!=='ok')panel.append(el('p','warning','Ноль подтверждённых обновлений не означает, что исправления отсутствуют.'));
   if(diag.review_only_count)panel.append(el('small','muted','Предложения только для обзора: '+diag.review_only_count));
   if(diag.unattributed_review_count)panel.append(el('small','muted','Из них не сопоставлены с продуктом: '+diag.unattributed_review_count));
+  if(diag.retry){const exhausted=diag.retry.state==='exhausted';panel.append(el('small',exhausted?'warning':'muted',exhausted?'Автоматические повторные проверки исчерпаны; требуется проверка оператора.':'Повторная проверка каталога запланирована: попытка '+(diag.retry.attempts+1)+' из '+diag.retry.max_attempts+' · '+time(diag.retry.next_at)));}
   c.append(panel)
 }
 function drawUpdates(c,d,inv){

@@ -93,14 +93,14 @@ pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):P
         return Ok(Json(json!({"assessment":assessment,"feed_sync":assessment_sync(&s,&assessment)})))
     }
     if matches!(section.as_str(),"inventory"|"updates"){
-        let (raw,workstation)={let c=db(&s)?;(if section=="updates"{c.query_row("SELECT CASE WHEN restore_pending_inventory=1 THEN NULL ELSE inventory_json END FROM devices WHERE id=?1",[&id],|r|r.get::<_,Option<String>>(0)).optional()?.ok_or_else(missing)?}else{inventory_raw(&c,&id)?},roles::workstation(&c,&id)?)};
+        let (raw,workstation,retry)={let c=db(&s)?;(if section=="updates"{c.query_row("SELECT CASE WHEN restore_pending_inventory=1 THEN NULL ELSE inventory_json END FROM devices WHERE id=?1",[&id],|r|r.get::<_,Option<String>>(0)).optional()?.ok_or_else(missing)?}else{inventory_raw(&c,&id)?},roles::workstation(&c,&id)?,if section=="updates"{apple_retry::status(&c,&id)?}else{None})};
         let value=tokio::task::spawn_blocking(move||{
             let mut inv=raw.and_then(|r|serde_json::from_str::<Inventory>(&r).ok());
             let eligible=if section=="updates"&&workstation{inv.as_ref().map(|i|isec_update_center::patch::available_plan(i).updates).unwrap_or_default()}else{vec![]};
             let major=if section=="updates"&&workstation{inv.as_ref().map(isec_update_center::inventory::apple::major_candidates).unwrap_or_default()}else{vec![]};
             let mau=if section=="updates"&&workstation{inv.as_ref().map(isec_update_center::inventory::mau::native_candidates).unwrap_or_default()}else{vec![]};
             let store=if section=="updates"&&workstation{inv.as_ref().map(isec_update_center::inventory::macos_apps::manual_candidates).unwrap_or_default()}else{vec![]};
-            let apple_diagnostics=if section=="updates"{inv.as_ref().filter(|i|i.platform==Platform::Macos).map(|i|apple_catalog_state(i,&eligible))}else{None};
+            let mut apple_diagnostics=if section=="updates"{inv.as_ref().filter(|i|i.platform==Platform::Macos).map(|i|apple_catalog_state(i,&eligible))}else{None};if let (Some(d),Some(r))=(apple_diagnostics.as_mut(),retry){d["retry"]=r}
             let macos_catalog:Vec<Value>=if section=="updates"{inv.as_ref().map(|i|{
                 let offered:BTreeSet<_>=eligible.iter().chain(store.iter()).chain(mau.iter()).map(|p|p.name.as_str()).collect();
                 i.mac_apps.iter().filter(|a|!a.store_key().is_some_and(|k|offered.contains(k.as_str()))
