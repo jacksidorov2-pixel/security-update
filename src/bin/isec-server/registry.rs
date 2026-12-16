@@ -24,7 +24,7 @@ fn active_devices(c:&Connection)->Result<Vec<DeviceMeta>,ApiError>{
 }
 #[derive(Clone)]struct CatalogItem{source:String,name:String,target:String,installed:Option<String>,candidate:Option<Update>}
 #[derive(Clone)]struct Entry{revision:i64,inventory_digest:Option<[u8;32]>,feed:Option<FeedStamp>,calculated_at:i64,assessment:Value,status:String,vendor:String,os:String,os_group:String,updates:Vec<CatalogItem>,counts:Value,findings:BTreeMap<String,Vec<Value>>,fixes:BTreeMap<String,Vec<Update>>}
-#[derive(Clone,Default)]struct Snapshot{built_at:Option<i64>,generation:u64,entries:BTreeMap<String,Arc<Entry>>}
+#[derive(Clone,Default)]struct Snapshot{built_at:Option<i64>,generation:u64,devices:Vec<DeviceMeta>,entries:BTreeMap<String,Arc<Entry>>}
 #[derive(Default)]pub(super) struct RegistryState{cache:Mutex<Snapshot>,list_cache:Mutex<Option<Arc<ListAggregate>>>,pub(super) wake:tokio::sync::Notify}
 pub(super) type Registry=Arc<RegistryState>;
 pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
@@ -153,7 +153,8 @@ fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>,feed:&Option<FeedStam
 fn rebuild(s:&App)->Result<(),ApiError>{
     let feed=stamp(s);let old=snapshot(s);let devices={let c=db(s)?;active_devices(&c)?};
     let active=devices.iter().map(|m|m.id.clone()).collect::<BTreeSet<_>>();
-    for meta in devices{
+    let mut updates=Vec::new();
+    for meta in &devices{
         if matching(&old,&meta,&feed).is_some_and(|e|now().saturating_sub(e.calculated_at)<if e.status=="feed_unavailable"{30}else{300}){continue}
         let raw:Option<(Option<String>,i64)>={let c=db(s)?;c.query_row("SELECT CASE WHEN restore_pending_inventory=1 THEN NULL ELSE inventory_json END,inventory_revision FROM devices WHERE id=?1 AND revoked=0",[&meta.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?};
         let Some((raw,revision))=raw else{continue};if revision!=meta.revision{continue}
@@ -173,12 +174,21 @@ fn rebuild(s:&App)->Result<(),ApiError>{
             let ids=entry.findings.iter().filter(|(_,items)|items.iter().any(mosaic_confirmed)).map(|(id,_)|id.clone()).collect::<BTreeSet<_>>();
             if let Err(_)=dashboard_events::observe_cves(s,&meta.id,meta.revision,&ids){eprintln!("dashboard CVE observation failed")}
         }
-        // Publish each completed device, never discard an entire fleet pass
-        // merely because another feed arrived. A stale input stamp is visible
-        // to readers but strict matching still gates all actions.
-        if let Ok(mut cache)=s.registry.cache.lock(){cache.entries.insert(meta.id,entry);cache.built_at=Some(now());cache.generation=cache.generation.wrapping_add(1);}
+        // A stale input stamp remains visible after publication and strict
+        // matching still gates all actions if a feed changes during this pass.
+        updates.push((meta.id.clone(),entry));
     }
-    if let Ok(mut cache)=s.registry.cache.lock(){let before=cache.entries.len();cache.entries.retain(|id,_|active.contains(id));if before!=cache.entries.len(){cache.generation=cache.generation.wrapping_add(1);}}
+    // Publish a coherent fleet generation. Readers never rebuild the same
+    // aggregate for thousands of intermediate generations while several
+    // inventories are being accepted concurrently.
+    if let Ok(mut cache)=s.registry.cache.lock(){
+        let before=cache.entries.len();let devices_changed=cache.devices!=devices;
+        for(id,entry)in updates.iter().cloned(){cache.entries.insert(id,entry);}
+        cache.entries.retain(|id,_|active.contains(id));
+        if !updates.is_empty()||before!=cache.entries.len()||devices_changed{
+            cache.devices=devices;cache.built_at=Some(now());cache.generation=cache.generation.wrapping_add(1);
+        }
+    }
     Ok(())
 }
 pub(super) async fn maintain(s:App){loop{
@@ -213,18 +223,24 @@ pub(super) async fn list(State(s):State<App>,h:HeaderMap,Query(f):Query<Filter>)
 // repeated filtering, paging or ordinary UI refreshes.
 const LIST_CACHE_MAX:usize=50_000;
 const LIST_CACHE_TTL:std::time::Duration=std::time::Duration::from_secs(20);
+const LIST_CACHE_PARTIAL_TTL:std::time::Duration=std::time::Duration::from_secs(2);
 #[derive(PartialEq,Eq)]struct ListKey{generation:u64,devices:Vec<DeviceMeta>,feed:Option<FeedStamp>,risk:Option<risk::DisplayStamp>}
-struct ListAggregate{mosaic:BTreeMap<String,Value>,key:ListKey,at:std::time::Instant,rows:Vec<(String,Summary,Value)>,evaluated:usize,affected:usize,indexing:usize,stale:usize,indexed_at:Option<i64>,risk_summary:Value}
+struct ListAggregate{mosaic:BTreeMap<String,Value>,key:ListKey,at:std::time::Instant,complete:bool,rows:Vec<(String,Summary,Value)>,evaluated:usize,affected:usize,indexing:usize,stale:usize,indexed_at:Option<i64>,risk_summary:Value}
 fn list_key(s:&App,snap:&Snapshot,feed:Option<FeedStamp>,devices:Vec<DeviceMeta>)->ListKey{
     ListKey{generation:snap.generation,devices,feed,risk:risk::display_stamp(&s.risk.path)}
 }
 fn list_aggregate(s:&App,snap:&Snapshot,key:ListKey)->Arc<ListAggregate>{
-    if let Ok(cache)=s.registry.list_cache.lock(){if let Some(a)=cache.as_ref().filter(|a|a.key==key&&a.at.elapsed()<LIST_CACHE_TTL){return a.clone()}}
+    // Keep the lock across a miss: a cold fleet aggregation is intentionally
+    // single-flight, so concurrent UI requests cannot duplicate the same
+    // CPU-heavy 5000-device walk. Incomplete advisory metadata is cached only
+    // briefly; approvals and policies never use this display cache.
+    let Ok(mut cache)=s.registry.list_cache.lock()else{return Arc::new(build_list_aggregate(s,snap,key,std::time::Instant::now()).0)};
+    if let Some(a)=cache.as_ref().filter(|a|a.key==key&&a.at.elapsed()<if a.complete{LIST_CACHE_TTL}else{LIST_CACHE_PARTIAL_TTL}){return a.clone()}
     let at=std::time::Instant::now();
-    let (aggregate,complete)=build_list_aggregate(s,snap,key,at);
+    let (aggregate,_complete)=build_list_aggregate(s,snap,key,at);
     let aggregate=Arc::new(aggregate);
-    if complete&&aggregate.rows.len()<=LIST_CACHE_MAX&&aggregate.key.risk==risk::display_stamp(&s.risk.path){
-        if let Ok(mut cache)=s.registry.list_cache.lock(){*cache=Some(aggregate.clone());}
+    if aggregate.rows.len()<=LIST_CACHE_MAX&&aggregate.key.risk==risk::display_stamp(&s.risk.path){
+        *cache=Some(aggregate.clone());
     }
     aggregate
 }
@@ -254,7 +270,7 @@ fn build_list_aggregate(s:&App,snap:&Snapshot,key:ListKey,at:std::time::Instant)
         if r["priority"]=="p1"{urgent+=1}if r["kev"]==true{kev_count+=1}if !r["cvss"].is_null(){cvss_scored+=1}if !r["epss"].is_null(){epss_scored+=1}if r["public_exploit"]["status"]=="present"{public_exploits+=1}if r["public_exploit"]["combined"]==true{exploit_epss+=1}
         (id,x,r)
     }).collect();
-    (ListAggregate{mosaic,key,at,rows,evaluated,affected,indexing,stale,indexed_at:snap.built_at,risk_summary:json!({"urgent":urgent,"kev":kev_count,"cvss_scored":cvss_scored,"epss_scored":epss_scored,"public_exploits":public_exploits,"exploit_epss":exploit_epss})},complete)
+    (ListAggregate{mosaic,key,at,complete,rows,evaluated,affected,indexing,stale,indexed_at:snap.built_at,risk_summary:json!({"urgent":urgent,"kev":kev_count,"cvss_scored":cvss_scored,"epss_scored":epss_scored,"public_exploits":public_exploits,"exploit_epss":exploit_epss})},complete)
 }
 // Only version-confirmed vendor findings and the existing local repository
 // advisory evidence enter the confirmed mosaic. All other evidence is review.
@@ -372,7 +388,10 @@ fn mosaic_confirmed(v:&Value)->bool{
 }
 
 fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
-    let(snap,feed,devices)=current(s)?;
+    // The registry publishes device metadata and calculated entries as one
+    // informational snapshot. Strict approval paths still call current() and
+    // read SQLite directly before making any change.
+    let snap=snapshot(s);let feed=stamp(s);let devices=snap.devices.clone();
     let aggregate=list_aggregate(s,&snap,list_key(s,&snap,feed,devices));
     let q=f.q.to_ascii_lowercase();
     let score=|r:&Value,k:&str|r[k]["score"].as_f64().unwrap_or(-1.0);
