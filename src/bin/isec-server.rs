@@ -27,6 +27,7 @@ use uuid::Uuid;
 #[path="isec-server/sources.rs"] mod sources;
 #[path="isec-server/roles.rs"] mod roles;
 #[path="isec-server/apple_retry.rs"] mod apple_retry;
+#[path="isec-server/mattermost.rs"] mod mattermost;
 
 #[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,debian_cache:std::path::PathBuf,debian_sync:vulnerability::SyncState,rhel_cache:std::path::PathBuf,rhel_sync:vulnerability::SyncState,rpm_cache:std::path::PathBuf,rpm_sync:vulnerability::SyncState,apple_cache:std::path::PathBuf,apple_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache,assessment_cache:view_api::AssessmentCache,registry:registry::Registry,risk:risk::StateHandle}
 fn vendor_assessment(s:&App,i:Option<&Inventory>,full:bool)->Value{
@@ -427,6 +428,7 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     }
     sources::apply(&c,&feed_sync,&debian_sync,&rhel_sync,&rpm_sync,&apple_sync,&risk)?;
     if risk_enabled{tokio::spawn(risk::maintain(risk.clone()));}
+    let mattermost=mattermost::Client::from_env()?;
     let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),debian_cache:debian_cache.clone(),debian_sync:debian_sync.clone(),rhel_cache:rhel_cache.clone(),rhel_sync:rhel_sync.clone(),rpm_cache:rpm_cache.clone(),rpm_sync:rpm_sync.clone(),apple_cache:apple_cache.clone(),apple_sync:apple_sync.clone(),release_dir,install_cache:Default::default(),assessment_cache:Default::default(),registry:Default::default(),risk};
     if enabled{tokio::spawn(vulnerability::maintain(vulnerability_cache,feed_sync));}
     if debian_enabled{tokio::spawn(debian::maintain(debian_cache,debian_sync));}
@@ -447,7 +449,7 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     tokio::spawn(dashboard_events::maintain(s.clone()));
     tokio::spawn(dashboard_history::maintain(s.clone()));
     tokio::spawn(policy::maintain(s.clone()));
-    tokio::spawn(apple_retry::maintain(s.clone()));
+    tokio::spawn(apple_retry::maintain(s.clone(),mattermost));
     let listener=tokio::net::TcpListener::bind(listen).await?;
     let (agent_tls,portal_tls)=https_listeners().await?;
     println!("ISEC Update Center http://{listen} (operator loopback only)");
