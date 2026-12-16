@@ -41,7 +41,7 @@ fn apple_catalog_state(i:&Inventory,eligible:&[isec_update_center::patch::Update
     use isec_update_center::{inventory::apple,patch::{self,PatchSource}};
     let source=|name:&str|i.sources.iter().find(|s|s.source==name).map(|s|s.state.as_str());
     let state=match source("apple_updates"){Some("ok")=>"ok",None=>"missing",_=>"unavailable"};
-    let products:Vec<Value>=["macOS","Safari"].iter().map(|&name|{
+    let products:Vec<Value>=["macOS","Safari",apple::CLT].iter().map(|&name|{
         let installed=i.packages.iter().filter(|p|p.source=="apple"&&p.name==name).collect::<Vec<_>>();
         let current=if installed.len()==1&&apple::installed_valid(name,&installed[0].version){Some(installed[0].version.as_str())}else{None};
         let exact:Vec<_>=i.available.iter().filter(|p|p.source=="apple"&&p.name==name).map(|p|p.target.as_str()).collect();

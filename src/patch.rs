@@ -280,6 +280,7 @@ fn cask_matches(i:&Inventory,u:&Update,v:&str)->bool{
 // Do not send expanded names to historical binaries. This is a compatibility
 // gate only; 0.8.22+ agents use the local evidence rules for any official name.
 pub fn compatible_update_name(i:&Inventory,source:PatchSource,name:&str)->bool{
+    if source==PatchSource::Apple&&name==crate::inventory::apple::CLT{return crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,8,36))}
     if source==PatchSource::MacosBundleManual{return crate::inventory::macos_apps::bundle_handoff_inventory(i)}
     if crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,8,22)){return true}
     match source{
