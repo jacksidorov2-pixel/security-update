@@ -24,7 +24,7 @@ fn active_devices(c:&Connection)->Result<Vec<DeviceMeta>,ApiError>{
 }
 #[derive(Clone)]struct CatalogItem{source:String,name:String,target:String,installed:Option<String>,candidate:Option<Update>}
 #[derive(Clone)]struct Entry{revision:i64,inventory_digest:Option<[u8;32]>,feed:Option<FeedStamp>,calculated_at:i64,assessment:Value,status:String,vendor:String,os:String,os_group:String,updates:Vec<CatalogItem>,counts:Value,findings:BTreeMap<String,Vec<Value>>,fixes:BTreeMap<String,Vec<Update>>}
-#[derive(Clone,Default)]struct Snapshot{built_at:Option<i64>,generation:u64,devices:Vec<DeviceMeta>,entries:BTreeMap<String,Arc<Entry>>}
+#[derive(Clone,Default)]struct Snapshot{built_at:Option<i64>,generation:u64,entries:BTreeMap<String,Arc<Entry>>}
 #[derive(Default)]pub(super) struct RegistryState{cache:Mutex<Snapshot>,list_cache:Mutex<Option<Arc<ListAggregate>>>,pub(super) wake:tokio::sync::Notify}
 pub(super) type Registry=Arc<RegistryState>;
 pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
@@ -182,11 +182,11 @@ fn rebuild(s:&App)->Result<(),ApiError>{
     // aggregate for thousands of intermediate generations while several
     // inventories are being accepted concurrently.
     if let Ok(mut cache)=s.registry.cache.lock(){
-        let before=cache.entries.len();let devices_changed=cache.devices!=devices;
+        let before=cache.entries.len();
         for(id,entry)in updates.iter().cloned(){cache.entries.insert(id,entry);}
         cache.entries.retain(|id,_|active.contains(id));
-        if !updates.is_empty()||before!=cache.entries.len()||devices_changed{
-            cache.devices=devices;cache.built_at=Some(now());cache.generation=cache.generation.wrapping_add(1);
+        if !updates.is_empty()||before!=cache.entries.len(){
+            cache.built_at=Some(now());cache.generation=cache.generation.wrapping_add(1);
         }
     }
     Ok(())
@@ -224,7 +224,12 @@ pub(super) async fn list(State(s):State<App>,h:HeaderMap,Query(f):Query<Filter>)
 const LIST_CACHE_MAX:usize=50_000;
 const LIST_CACHE_TTL:std::time::Duration=std::time::Duration::from_secs(20);
 const LIST_CACHE_PARTIAL_TTL:std::time::Duration=std::time::Duration::from_secs(2);
-#[derive(PartialEq,Eq)]struct ListKey{generation:u64,devices:Vec<DeviceMeta>,feed:Option<FeedStamp>,risk:Option<risk::DisplayStamp>}
+struct ListKey{generation:u64,devices:Vec<DeviceMeta>,feed:Option<FeedStamp>,risk:Option<risk::DisplayStamp>}
+impl PartialEq for ListKey{fn eq(&self,other:&Self)->bool{
+    self.generation==other.generation&&self.feed==other.feed&&self.risk==other.risk&&self.devices.len()==other.devices.len()
+        &&self.devices.iter().zip(&other.devices).all(|(a,b)|a.id==b.id&&a.workstation==b.workstation)
+}}
+impl Eq for ListKey{}
 struct ListAggregate{mosaic:BTreeMap<String,Value>,key:ListKey,at:std::time::Instant,complete:bool,rows:Vec<(String,Summary,Value)>,evaluated:usize,affected:usize,indexing:usize,stale:usize,indexed_at:Option<i64>,risk_summary:Value}
 fn list_key(s:&App,snap:&Snapshot,feed:Option<FeedStamp>,devices:Vec<DeviceMeta>)->ListKey{
     ListKey{generation:snap.generation,devices,feed,risk:risk::display_stamp(&s.risk.path)}
@@ -388,10 +393,9 @@ fn mosaic_confirmed(v:&Value)->bool{
 }
 
 fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
-    // The registry publishes device metadata and calculated entries as one
-    // informational snapshot. Strict approval paths still call current() and
-    // read SQLite directly before making any change.
-    let snap=snapshot(s);let feed=stamp(s);let devices=snap.devices.clone();
+    // Active membership and role come directly from SQLite, so revocation and
+    // approval remain immediate even while the informational index refreshes.
+    let(snap,feed,devices)=current(s)?;
     let aggregate=list_aggregate(s,&snap,list_key(s,&snap,feed,devices));
     let q=f.q.to_ascii_lowercase();
     let score=|r:&Value,k:&str|r[k]["score"].as_f64().unwrap_or(-1.0);
@@ -543,6 +547,15 @@ pub(super) fn policy_devices(s:&App,ids:&BTreeSet<String>)->Result<Vec<PolicyDev
 #[cfg(test)]
 mod mosaic_tests{
     use super::*;
+    #[test]
+    fn list_key_coalesces_only_inventory_revisions(){
+        let meta=|id:&str,revision,workstation|DeviceMeta{id:id.into(),label:id.into(),revision,inventory_at:Some(revision),workstation};
+        let key=|generation,devices|ListKey{generation,devices,feed:None,risk:None};
+        assert!(key(1,vec![meta("a",1,true)])==key(1,vec![meta("a",2,true)]));
+        assert!(key(1,vec![meta("a",1,true)])!=key(1,vec![meta("a",1,false)]));
+        assert!(key(1,vec![meta("a",1,true)])!=key(1,vec![]));
+        assert!(key(1,vec![meta("a",1,true)])!=key(2,vec![meta("a",1,true)]));
+    }
     #[test]
     fn confirmed_deduplicated_and_review_separate(){
         let f=BTreeMap::from([
