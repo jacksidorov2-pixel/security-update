@@ -19,6 +19,10 @@ detail.apple_update_diagnostics={catalog_status:'unavailable',products:[{product
 const updates=E('div');drawUpdates(updates,{id:'mac',platform:'macos',approval:'approved'},inv);
 assert.ok(visible(updates).includes('Каталог Apple недоступен или не получен'));assert.ok(visible(updates).includes('Повторная проверка каталога запланирована: попытка 2 из 3'));assert.ok(visible(updates).includes('Ноль подтверждённых обновлений не означает'));assert.ok(contents(updates).includes('Demo <script>'));assert.ok(contents(updates).includes('регион US'));assert.ok(!visible(updates).includes('регион US'));assert.ok(visible(updates).includes('только обзор'));assert.equal(flatten(updates).filter(e=>e.type==='checkbox').length,0);
 assert.equal(flatten(updates).find(e=>e.textContent==='Одобрить все обновления').disabled,true);
+detail.apple_update_diagnostics={catalog_status:'unavailable',products:[{product:'macOS',installed:'27.2.1@26B131',status:'catalog_unavailable',exact_targets:[],candidate_targets:[]}],review_only_count:0,retry:{state:'exhausted',attempts:3,max_attempts:3,next_at:1770000000,notification:{state:'delivered',attempts:1,max_attempts:5,delivered_at:1770000100}}};
+const notified=E('div');drawUpdates(notified,{id:'mac-notified',platform:'macos',approval:'approved'},inv);
+assert.ok(visible(notified).includes('Автоматические повторные проверки исчерпаны'));
+assert.ok(visible(notified).includes('Оператор уведомлён в Mattermost'));
 detail.apple_update_diagnostics={catalog_status:'ok',agent_version:'0.8.37',clt_status:'receipt_format_unrecognized',products:[{product:'macOS',installed:'27.2.1@26B131',status:'review_only_catalog',exact_targets:[],candidate_targets:[]},{product:'Command Line Tools for Xcode',status:'installed_unknown',exact_targets:[],candidate_targets:[]}],review_only_count:2};
 const cltDiag=E('div');drawUpdates(cltDiag,{id:'mac-clt',platform:'macos',approval:'approved'},inv);
 assert.ok(visible(cltDiag).includes('агент 0.8.37'));
