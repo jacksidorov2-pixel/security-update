@@ -15,8 +15,9 @@ const inv={platform:'macos',mac_apps:[app],packages:[],sources:[],available:[{so
 const ui=E('div');drawMacApps(ui,inv);assert.ok(contents(ui).includes('Demo <script>'));assert.ok(contents(ui).includes('Сборка 42'));assert.ok(contents(ui).includes('Team AB12345678'));assert.ok(contents(ui).includes('только обзор'));assert.ok(visible(ui).includes('Demo <script>'));assert.ok(visible(ui).includes('1.9'));assert.ok(!visible(ui).includes('Team AB12345678'));assert.ok(!visible(ui).includes('Сборка 42'));
 const filter=flatten(ui).find(x=>x.tag==='select');filter.value='homebrew_receipt';filter.change();assert.ok(!contents(ui).includes('Demo <script>'));
 filter.value='app_store_receipt';filter.change();assert.ok(contents(ui).includes('Demo <script>'));
+detail.apple_update_diagnostics={catalog_status:'unavailable',products:[{product:'macOS',installed:'27.2.1@26B131',status:'catalog_unavailable',exact_targets:[],candidate_targets:[]}],review_only_count:0};
 const updates=E('div');drawUpdates(updates,{id:'mac',platform:'macos',approval:'approved'},inv);
-assert.ok(contents(updates).includes('Demo <script>'));assert.ok(contents(updates).includes('регион US'));assert.ok(!visible(updates).includes('регион US'));assert.ok(visible(updates).includes('только обзор'));assert.equal(flatten(updates).filter(e=>e.type==='checkbox').length,0);
+assert.ok(visible(updates).includes('Каталог Apple недоступен или не получен'));assert.ok(visible(updates).includes('Ноль подтверждённых обновлений не означает'));assert.ok(contents(updates).includes('Demo <script>'));assert.ok(contents(updates).includes('регион US'));assert.ok(!visible(updates).includes('регион US'));assert.ok(visible(updates).includes('только обзор'));assert.equal(flatten(updates).filter(e=>e.type==='checkbox').length,0);
 assert.equal(flatten(updates).find(e=>e.textContent==='Одобрить все обновления').disabled,true);
 const pages={...app,name:'Pages',relative_path:'Pages.app',bundle_id:'com.apple.iWork.Pages',store_id:'409201541',apple_signature_verified:true};
 const candidate={source:'app_store_manual',name:'409201541:com.apple.iWork.Pages',installed:'1.9',target:'1.10'};

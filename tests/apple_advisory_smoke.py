@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as work:
         ('100003','macOS Sequoia 15.6','macOS Sequoia',[('macOS Sequoia','CVE-2026-10003')]),
         ('100004','Safari 18.6','macOS Ventura and macOS Sonoma',[('macOS Sonoma','CVE-2026-10004'),('macOS Ventura','CVE-2026-10005')]),
         ('100005','Safari 26','macOS Sonoma and macOS Sequoia',[('macOS Sonoma and macOS Sequoia','CVE-2026-10006')]),
-        ('100006','macOS Golden Gate 27.2.2','macOS Golden Gate',[('macOS Golden Gate','CVE-2026-10007')]),
+        ('100006','macOS Golden Gate 27.3','macOS Golden Gate',[('macOS Golden Gate','CVE-2026-10007')]),
         ('100007','Safari 27.2','macOS Sequoia and macOS Tahoe',[('macOS Sequoia and macOS Tahoe','CVE-2026-10008')]),
     ]
     index='<h1>Apple security releases</h1><table>'+''.join(
@@ -115,6 +115,40 @@ with tempfile.TemporaryDirectory() as work:
         assert ids(assess(d))=={'CVE-2026-10003','CVE-2026-10006','CVE-2026-10008'}
         d,_,_=device(inv('27.2.1@27C100','27.1'))
         assert ids(assess(d))=={'CVE-2026-10007'}
+        # A published fix is not itself an installable offer. Reproduce the
+        # observed 27.2.1 -> 27.3 gap with an old compatible agent.
+        golden=inv('27.2.1@26B131','27.1')
+        golden['agent_version']='0.8.22'
+        golden['macos_major_policy']={'major':27,'keep_current':True}
+        golden['available']=[]
+        g,ga,gt=device(golden)
+        def fix():return next(x for x in assess(g)['items'] if x['cve']=='CVE-2026-10007')['apple_fix_offer']
+        def diag():return call(g+'/view/updates')['apple_update_diagnostics']
+        assert fix()=={'status':'not_offered','target':None},fix()
+        assert diag()['catalog_status']=='ok' and diag()['products'][0]['status']=='not_offered'
+        assert call(g+'/view/updates')['eligible_updates']==[]
+        golden['sources']=[dict(x,state='unavailable') if x['source']=='apple_updates' else x for x in golden['sources']]
+        call(ga+'/inventory',gt,golden)
+        assert fix()['status']=='catalog_unavailable' and diag()['catalog_status']=='unavailable'
+        golden['sources']=[dict(x,state='ok') if x['source']=='apple_updates' else x for x in golden['sources']]
+        golden['available']=[dict(source='apple_catalog',name='Unrecognized Apple label',target='27.3')]
+        call(ga+'/inventory',gt,golden)
+        assert fix()['status']=='review_only_catalog' and not call(g+'/view/updates')['eligible_updates']
+        golden['available']=[dict(source='apple',name='macOS',target='27.3@26C100')]
+        call(ga+'/inventory',gt,golden)
+        assert fix()=={'status':'candidate','target':'27.3@26C100'},fix()
+        assert diag()['products'][0]['candidate_targets']==['27.3@26C100']
+        assert call(g+'/view/updates')['eligible_updates'][0]['target']=='27.3@26C100'
+        # Ambiguous exact offers cannot be approved by the diagnostic.
+        golden['available'].append(dict(source='apple',name='macOS',target='27.4@26D100'))
+        call(ga+'/inventory',gt,golden)
+        assert fix()['status']=='blocked' and not call(g+'/view/updates')['eligible_updates']
+        # A newer version below the advisory fix is not a matching candidate.
+        golden['available']=[dict(source='apple',name='macOS',target='27.2.2@26B200')]
+        call(ga+'/inventory',gt,golden)
+        assert fix()['status']=='not_offered',fix()
+        # The diagnostic does not turn advisory review into CVE auto-approval.
+        assert call(ap+'/vulnerabilities/CVE-2026-10007/approve',body={})['created']==0
         d,_,_=device(inv('12.7.6@21H100','17.0'))
         assert assess(d)['status']=='release_not_covered'
         d,_,_=device(inv('14.7.2@23H311',None))
