@@ -32,6 +32,7 @@ fn clt_version(v:&str)->Option<String>{
     if parts[3]!=0{return None}
     Some(if parts[2]==0{format!("{}.{}",parts[0],parts[1])}else{format!("{}.{}.{}",parts[0],parts[1],parts[2])})
 }
+#[cfg(any(target_os="macos",test))]
 fn clt_receipt(raw:&str)->Option<String>{
     let mut ids=raw.lines().filter_map(|l|l.strip_prefix("package-id: "));
     if ids.next()!=Some("com.apple.pkg.CLTools_Executables")||ids.next().is_some(){return None}
@@ -309,7 +310,7 @@ mod tests{
         assert_eq!(clt_receipt(receipt).as_deref(),Some("27.2"));
         assert!(clt_receipt(&receipt.replace("CLTools_Executables","Other")).is_none());
         assert!(clt_receipt(&receipt.replace("0.1.1760670222","2.1.1760670222")).is_none());
-        let installed=BTreeMap::from([("macOS","27.2.1@26B131".into()),(CLT,"27.2".into())]);
+        let installed:BTreeMap<&str,String>=BTreeMap::from([("macOS","27.2.1@26B131".into()),(CLT,"27.2".into())]);
         let mut i:Inventory=serde_json::from_value(serde_json::json!({"protocol":1,"agent_version":"0.8.36","platform":"macos","hostname":"pilot","os_version":"27.2.1","arch":"aarch64","packages":[],"available":[],"sources":[],"reboot_required":false})).unwrap();
         for (name,v) in &installed{add(&mut i,"apple",name,v);}
         status(&mut i,"apple","ok","fixture");
