@@ -16,7 +16,10 @@ fn scoped(feed:&Option<FeedStamp>,vendor:&str)->Option<FeedStamp>{
 }
 #[derive(Clone,PartialEq,Eq)]struct DeviceMeta{id:String,label:String,revision:i64,inventory_at:Option<i64>,workstation:bool}
 fn active_devices(c:&Connection)->Result<Vec<DeviceMeta>,ApiError>{
-    let mut q=c.prepare("SELECT id,label,inventory_revision,inventory_at,COALESCE((SELECT COALESCE(override_role,json_extract(automatic_json,'$.role')) FROM device_roles WHERE device_id=devices.id),'unknown')='workstation' FROM devices WHERE revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved' ORDER BY label,id")?;
+    // Both related tables are one-to-one by device_id. Explicit joins avoid
+    // two correlated lookups for every row on each registry request; this is
+    // material at 5000+ devices and preserves the exact approval/role rules.
+    let mut q=c.prepare("SELECT d.id,d.label,d.inventory_revision,d.inventory_at,COALESCE(r.override_role,json_extract(r.automatic_json,'$.role'),'unknown')='workstation' FROM devices d LEFT JOIN enrollments e ON e.device_id=d.id LEFT JOIN device_roles r ON r.device_id=d.id WHERE d.revoked=0 AND COALESCE(e.state,'approved')='approved' ORDER BY d.label,d.id")?;
     let rows=q.query_map([],|r|Ok(DeviceMeta{id:r.get(0)?,label:r.get(1)?,revision:r.get(2)?,inventory_at:r.get(3)?,workstation:r.get(4)?}))?.collect::<Result<Vec<_>,_>>()?;Ok(rows)
 }
 #[derive(Clone)]struct CatalogItem{source:String,name:String,target:String,installed:Option<String>,candidate:Option<Update>}
@@ -150,7 +153,8 @@ fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>,feed:&Option<FeedStam
 fn rebuild(s:&App)->Result<(),ApiError>{
     let feed=stamp(s);let old=snapshot(s);let devices={let c=db(s)?;active_devices(&c)?};
     let active=devices.iter().map(|m|m.id.clone()).collect::<BTreeSet<_>>();
-    for meta in devices{
+    let mut updates=Vec::new();
+    for meta in &devices{
         if matching(&old,&meta,&feed).is_some_and(|e|now().saturating_sub(e.calculated_at)<if e.status=="feed_unavailable"{30}else{300}){continue}
         let raw:Option<(Option<String>,i64)>={let c=db(s)?;c.query_row("SELECT CASE WHEN restore_pending_inventory=1 THEN NULL ELSE inventory_json END,inventory_revision FROM devices WHERE id=?1 AND revoked=0",[&meta.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?};
         let Some((raw,revision))=raw else{continue};if revision!=meta.revision{continue}
@@ -170,12 +174,21 @@ fn rebuild(s:&App)->Result<(),ApiError>{
             let ids=entry.findings.iter().filter(|(_,items)|items.iter().any(mosaic_confirmed)).map(|(id,_)|id.clone()).collect::<BTreeSet<_>>();
             if let Err(_)=dashboard_events::observe_cves(s,&meta.id,meta.revision,&ids){eprintln!("dashboard CVE observation failed")}
         }
-        // Publish each completed device, never discard an entire fleet pass
-        // merely because another feed arrived. A stale input stamp is visible
-        // to readers but strict matching still gates all actions.
-        if let Ok(mut cache)=s.registry.cache.lock(){cache.entries.insert(meta.id,entry);cache.built_at=Some(now());cache.generation=cache.generation.wrapping_add(1);}
+        // A stale input stamp remains visible after publication and strict
+        // matching still gates all actions if a feed changes during this pass.
+        updates.push((meta.id.clone(),entry));
     }
-    if let Ok(mut cache)=s.registry.cache.lock(){let before=cache.entries.len();cache.entries.retain(|id,_|active.contains(id));if before!=cache.entries.len(){cache.generation=cache.generation.wrapping_add(1);}}
+    // Publish a coherent fleet generation. Readers never rebuild the same
+    // aggregate for thousands of intermediate generations while several
+    // inventories are being accepted concurrently.
+    if let Ok(mut cache)=s.registry.cache.lock(){
+        let before=cache.entries.len();
+        for(id,entry)in updates.iter().cloned(){cache.entries.insert(id,entry);}
+        cache.entries.retain(|id,_|active.contains(id));
+        if !updates.is_empty()||before!=cache.entries.len(){
+            cache.built_at=Some(now());cache.generation=cache.generation.wrapping_add(1);
+        }
+    }
     Ok(())
 }
 pub(super) async fn maintain(s:App){loop{
@@ -210,18 +223,29 @@ pub(super) async fn list(State(s):State<App>,h:HeaderMap,Query(f):Query<Filter>)
 // repeated filtering, paging or ordinary UI refreshes.
 const LIST_CACHE_MAX:usize=50_000;
 const LIST_CACHE_TTL:std::time::Duration=std::time::Duration::from_secs(20);
-#[derive(PartialEq,Eq)]struct ListKey{generation:u64,devices:Vec<DeviceMeta>,feed:Option<FeedStamp>,risk:Option<risk::DisplayStamp>}
-struct ListAggregate{mosaic:BTreeMap<String,Value>,key:ListKey,at:std::time::Instant,rows:Vec<(String,Summary,Value)>,evaluated:usize,affected:usize,indexing:usize,stale:usize,indexed_at:Option<i64>,risk_summary:Value}
+const LIST_CACHE_PARTIAL_TTL:std::time::Duration=std::time::Duration::from_secs(2);
+struct ListKey{generation:u64,devices:Vec<DeviceMeta>,feed:Option<FeedStamp>,risk:Option<risk::DisplayStamp>}
+impl PartialEq for ListKey{fn eq(&self,other:&Self)->bool{
+    self.generation==other.generation&&self.feed==other.feed&&self.risk==other.risk&&self.devices.len()==other.devices.len()
+        &&self.devices.iter().zip(&other.devices).all(|(a,b)|a.id==b.id&&a.workstation==b.workstation)
+}}
+impl Eq for ListKey{}
+struct ListAggregate{mosaic:BTreeMap<String,Value>,key:ListKey,at:std::time::Instant,complete:bool,rows:Vec<(String,Summary,Value)>,evaluated:usize,affected:usize,indexing:usize,stale:usize,indexed_at:Option<i64>,risk_summary:Value}
 fn list_key(s:&App,snap:&Snapshot,feed:Option<FeedStamp>,devices:Vec<DeviceMeta>)->ListKey{
     ListKey{generation:snap.generation,devices,feed,risk:risk::display_stamp(&s.risk.path)}
 }
 fn list_aggregate(s:&App,snap:&Snapshot,key:ListKey)->Arc<ListAggregate>{
-    if let Ok(cache)=s.registry.list_cache.lock(){if let Some(a)=cache.as_ref().filter(|a|a.key==key&&a.at.elapsed()<LIST_CACHE_TTL){return a.clone()}}
+    // Keep the lock across a miss: a cold fleet aggregation is intentionally
+    // single-flight, so concurrent UI requests cannot duplicate the same
+    // CPU-heavy 5000-device walk. Incomplete advisory metadata is cached only
+    // briefly; approvals and policies never use this display cache.
+    let Ok(mut cache)=s.registry.list_cache.lock()else{return Arc::new(build_list_aggregate(s,snap,key,std::time::Instant::now()).0)};
+    if let Some(a)=cache.as_ref().filter(|a|a.key==key&&a.at.elapsed()<if a.complete{LIST_CACHE_TTL}else{LIST_CACHE_PARTIAL_TTL}){return a.clone()}
     let at=std::time::Instant::now();
-    let (aggregate,complete)=build_list_aggregate(s,snap,key,at);
+    let (aggregate,_complete)=build_list_aggregate(s,snap,key,at);
     let aggregate=Arc::new(aggregate);
-    if complete&&aggregate.rows.len()<=LIST_CACHE_MAX&&aggregate.key.risk==risk::display_stamp(&s.risk.path){
-        if let Ok(mut cache)=s.registry.list_cache.lock(){*cache=Some(aggregate.clone());}
+    if aggregate.rows.len()<=LIST_CACHE_MAX&&aggregate.key.risk==risk::display_stamp(&s.risk.path){
+        *cache=Some(aggregate.clone());
     }
     aggregate
 }
@@ -251,7 +275,7 @@ fn build_list_aggregate(s:&App,snap:&Snapshot,key:ListKey,at:std::time::Instant)
         if r["priority"]=="p1"{urgent+=1}if r["kev"]==true{kev_count+=1}if !r["cvss"].is_null(){cvss_scored+=1}if !r["epss"].is_null(){epss_scored+=1}if r["public_exploit"]["status"]=="present"{public_exploits+=1}if r["public_exploit"]["combined"]==true{exploit_epss+=1}
         (id,x,r)
     }).collect();
-    (ListAggregate{mosaic,key,at,rows,evaluated,affected,indexing,stale,indexed_at:snap.built_at,risk_summary:json!({"urgent":urgent,"kev":kev_count,"cvss_scored":cvss_scored,"epss_scored":epss_scored,"public_exploits":public_exploits,"exploit_epss":exploit_epss})},complete)
+    (ListAggregate{mosaic,key,at,complete,rows,evaluated,affected,indexing,stale,indexed_at:snap.built_at,risk_summary:json!({"urgent":urgent,"kev":kev_count,"cvss_scored":cvss_scored,"epss_scored":epss_scored,"public_exploits":public_exploits,"exploit_epss":exploit_epss})},complete)
 }
 // Only version-confirmed vendor findings and the existing local repository
 // advisory evidence enter the confirmed mosaic. All other evidence is review.
@@ -369,6 +393,8 @@ fn mosaic_confirmed(v:&Value)->bool{
 }
 
 fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
+    // Active membership and role come directly from SQLite, so revocation and
+    // approval remain immediate even while the informational index refreshes.
     let(snap,feed,devices)=current(s)?;
     let aggregate=list_aggregate(s,&snap,list_key(s,&snap,feed,devices));
     let q=f.q.to_ascii_lowercase();
@@ -522,6 +548,15 @@ pub(super) fn policy_devices(s:&App,ids:&BTreeSet<String>)->Result<Vec<PolicyDev
 mod mosaic_tests{
     use super::*;
     #[test]
+    fn list_key_coalesces_only_inventory_revisions(){
+        let meta=|id:&str,revision,workstation|DeviceMeta{id:id.into(),label:id.into(),revision,inventory_at:Some(revision),workstation};
+        let key=|generation,devices|ListKey{generation,devices,feed:None,risk:None};
+        assert!(key(1,vec![meta("a",1,true)])==key(1,vec![meta("a",2,true)]));
+        assert!(key(1,vec![meta("a",1,true)])!=key(1,vec![meta("a",1,false)]));
+        assert!(key(1,vec![meta("a",1,true)])!=key(1,vec![]));
+        assert!(key(1,vec![meta("a",1,true)])!=key(2,vec![meta("a",1,true)]));
+    }
+    #[test]
     fn confirmed_deduplicated_and_review_separate(){
         let f=BTreeMap::from([
           ("CVE-2026-1".to_owned(),vec![json!({"state":"affected_version","priority":"high"}),json!({"state":"affected_version","priority":"medium"}),json!({"state":"reported_needs_review","priority":"critical"})]),
@@ -555,5 +590,16 @@ mod mosaic_tests{
         let result=mosaic_counts(&BTreeMap::new(),|_,_|panic!("no findings"));
         assert_eq!(result["priority"],"unknown");
         assert_eq!(result["confirmed"],0);
+    }
+    #[test]
+    fn active_device_join_preserves_approval_and_role_semantics(){
+        let c=Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE devices(id TEXT PRIMARY KEY,label TEXT,inventory_revision INTEGER,inventory_at INTEGER,revoked INTEGER);CREATE TABLE enrollments(device_id TEXT PRIMARY KEY,state TEXT);CREATE TABLE device_roles(device_id TEXT PRIMARY KEY,automatic_json TEXT,override_role TEXT);
+            INSERT INTO devices VALUES('legacy','A',1,10,0),('pending','B',2,20,0),('server','C',3,30,0),('override','D',4,40,0),('revoked','E',5,50,1);
+            INSERT INTO enrollments VALUES('pending','pending'),('server','approved'),('override','approved');
+            INSERT INTO device_roles VALUES('server','{\"role\":\"server\"}',NULL),('override','{\"role\":\"server\"}','workstation');").unwrap();
+        let rows=active_devices(&c).unwrap();
+        assert_eq!(rows.iter().map(|m|m.id.as_str()).collect::<Vec<_>>(),vec!["legacy","server","override"]);
+        assert_eq!(rows.iter().map(|m|m.workstation).collect::<Vec<_>>(),vec![false,false,true]);
     }
 }

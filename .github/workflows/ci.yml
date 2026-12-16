@@ -68,11 +68,14 @@ jobs:
       - name: Benchmark vulnerability API and real Chromium views (1500 devices)
         run: python3 tests/vulnerability_performance.py --output target/vulnerability-performance.json --baseline tests/vulnerability-performance-baseline.json
         timeout-minutes: 8
+      - name: Extended vulnerability API and real Chromium pilot (5000 devices)
+        run: python3 tests/vulnerability_performance.py --devices 5000 --output target/vulnerability-performance-5000.json
+        timeout-minutes: 15
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: vulnerability-performance-${{ github.sha }}
-          path: target/vulnerability-performance.json
+          path: target/vulnerability-performance*.json
           if-no-files-found: warn
       - run: python3 tests/linux_expansion_smoke.py
       - run: python3 tests/macos_smoke.py
