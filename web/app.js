@@ -190,16 +190,21 @@ function drawAppleUpdateDiagnostics(c,d,diag){
   if(!diag)return;
   const panel=disclosure('Диагностика Apple Software Update','apple-update-diagnostics-'+d.id);
   panel.open=diag.catalog_status!=='ok'||diag.products?.some(p=>p.product==='macOS'&&p.status!=='candidate');
-  panel.append(el('small','muted','Снимок устройства: '+time(d.inventory_at)+' · каталог не является гарантией текущей доступности.'));
+  panel.append(el('small','muted','Снимок устройства: '+time(d.inventory_at)+' · агент '+(diag.agent_version||'—')+' · каталог не является гарантией текущей доступности.'));
   for(const p of diag.products||[]){
     const candidate=p.status==='candidate';
     const item=el('div','list-row'),left=el('div');
     left.append(el('b','',p.product),el('small',candidate?'muted':'warning',appleOfferText(p.status)),el('small','muted','Установлено: '+(p.installed||'нет данных')));
+    if(p.product==='Command Line Tools for Xcode'&&p.status==='installed_unknown'){
+      const reasons={executable_missing:'Исполняемый файл CLT отсутствует; установка не подтверждена',executable_untrusted:'Не подтверждена защита исполняемого файла CLT',executable_unreadable:'Не удалось проверить исполняемый файл CLT',receipt_format_unrecognized:'Формат версии Apple receipt не распознан',receipt_query_nonzero:'Apple receipt отсутствует или pkgutil вернул ошибку',receipt_query_timeout:'Истекло время проверки Apple receipt',receipt_query_failed:'Не удалось запросить Apple receipt'};
+      left.append(el('small','muted',reasons[diag.clt_status]||'Для уточнения причины нужен новый снимок агента.'));
+    }
     const targets=p.candidate_targets?.length?p.candidate_targets:p.exact_targets||[];
     item.append(left,el('div','value',targets.join(', ')||'—'));panel.append(item)
   }
   if(diag.catalog_status!=='ok')panel.append(el('p','warning','Ноль подтверждённых обновлений не означает, что исправления отсутствуют.'));
   if(diag.review_only_count)panel.append(el('small','muted','Предложения только для обзора: '+diag.review_only_count));
+  if(diag.unattributed_review_count)panel.append(el('small','muted','Из них не сопоставлены с продуктом: '+diag.unattributed_review_count));
   c.append(panel)
 }
 function drawUpdates(c,d,inv){
