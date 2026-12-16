@@ -236,6 +236,13 @@ mod tests{
         assert!(major_upgrade("macOS","15.7.2@24G311","26.2@25C100"));
         assert!(!major_upgrade("macOS","26.2@25C100","15.7.2@24G311"));
     }
+    #[test]fn golden_gate_minor_offer(){
+        let sample="Software Update Tool\nFinding available software\nSoftware Update found the following new or updated software:\n* Label: macOS Golden Gate 27.3-26C100\n\tTitle: macOS Golden Gate 27.3, Version: 27.3, Size: 1000000KiB, Recommended: YES, Action: restart,\n";
+        let rows=parse_list(sample).unwrap();
+        assert_eq!(rows[0].exact(),Some(("macOS","27.3@26C100".into())));
+        assert!(upgrade("macOS","27.2.1@26B131","27.3@26C100"));
+        assert!(!major_upgrade("macOS","27.2.1@26B131","27.3@26C100"));
+    }
     #[test]fn compare_exact_label(){
         let rows=parse_list(SAMPLE).unwrap();let mut installed=BTreeMap::from([("macOS","14.7.2@23H311".into())]);
         assert_eq!(select(&plan(),&rows,&installed,false),Some(vec!["macOS Sonoma 14.7.7-23H723".into()]));
