@@ -114,7 +114,7 @@ fn claim_notice(c:&Connection,time:i64)->rusqlite::Result<Option<Notice>>{
 }
 
 fn notice_text(notice:&Notice)->String{
-    let label:String=notice.label.replace(['\r','\n']," ").chars().take(160).collect();
+    let label:String=notice.label.replace('\r'," ").replace('\n'," ").replace('`',"'").chars().take(160).collect();
     format!("**Инфраскоп:** Apple Software Update catalogue недоступен после {MAX_ATTEMPTS} автоматических проверок. Устройство: `{label}` (`{}`). Требуется проверка оператора; установка ПО не запускалась.",notice.device_id)
 }
 
