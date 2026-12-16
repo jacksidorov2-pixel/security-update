@@ -1,4 +1,31 @@
-# Инфраскоп · 0.9.11
+# Инфраскоп · 0.9.12
+
+## 0.9.12 — Mattermost для исчерпанного Apple retry
+
+- После трёх безуспешных автоматических проверок Apple Software Update catalogue сервер отправляет одно операторское уведомление через настроенный входящий Mattermost webhook. Доставка имеет отдельный лимит пяти попыток с backoff; успешный свежий каталог очищает состояние эпизода и разрешает уведомление только для следующего нового сбоя.
+- Webhook включается только через файл, заданный `ISEC_MATTERMOST_WEBHOOK_FILE`. Файл не должен быть доступен другим пользователям; URL обязан использовать HTTPS. URL и ответ Mattermost не сохраняются в БД, UI, аудите или журнале; redirects запрещены. В аудит попадает только типизированный итог доставки.
+- Уведомление содержит название и ID устройства, не запускает scan, approval или установку. Консоль показывает доставку, ограниченный повтор либо окончательную ошибку.
+- Сервер 0.9.12. macOS остаётся 0.8.37, Linux 0.8.35, wire protocol 1; новые агентские артефакты не публикуются.
+
+Настройка необязательной интеграции:
+
+```bash
+sudo install -d -o root -g isec-update -m 750 /etc/isec-update
+sudoedit /etc/isec-update/mattermost-webhook
+sudo chown root:isec-update /etc/isec-update/mattermost-webhook
+sudo chmod 640 /etc/isec-update/mattermost-webhook
+sudo mkdir -p /etc/systemd/system/isec-server.service.d
+sudoedit /etc/systemd/system/isec-server.service.d/mattermost.conf
+```
+
+Содержимое drop-in без самого секрета:
+
+```ini
+[Service]
+Environment="ISEC_MATTERMOST_WEBHOOK_FILE=/etc/isec-update/mattermost-webhook"
+```
+
+Файл webhook содержит ровно один HTTPS URL входящего webhook. После изменения выполните `sudo systemctl daemon-reload && sudo systemctl restart isec-server`. Некорректный URL или небезопасные права останавливают запуск вместо молчаливого отключения уведомлений.
 
 ## 0.9.11 — устранение усиления записей при Apple retry
 
