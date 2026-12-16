@@ -97,7 +97,18 @@ pub async fn local_major()->Option<u32>{
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Offer{pub label:String,pub title:String,pub version:String,pub restart:bool,pub action_known:bool}
 fn safe_label(label:&str)->bool{
-    crate::valid_text(label,240)&&!label.starts_with('-')&&label.chars().all(|c|c.is_ascii_alphanumeric()||" ._+-()".contains(c))
+    crate::valid_text(label,240)&&!label.starts_with('-')&&label.chars().all(|c|c.is_ascii_alphanumeric()||" ._+-()".contains(c)||c=='\u{a0}')
+}
+/// Apple uses U+00A0 in some product names. Normalize only this known
+/// separator for comparisons; never rewrite the actual native install label.
+fn comparison_text(s:&str)->String{s.replace('\u{a0}'," ")}
+/// Display-only product attribution for unrecognized catalogue entries.
+pub fn review_product(label:&str)->Option<&'static str>{
+    let label=comparison_text(label);
+    if label=="macOS"||label.starts_with("macOS "){Some("macOS")}
+    else if label==CLT||label.starts_with(&format!("{CLT} "))||label.starts_with(&format!("{CLT}-")){Some(CLT)}
+    else if label.strip_prefix("Safari").is_some_and(|s|s.is_empty()||s.starts_with(' ')||s.starts_with('-')||s.as_bytes().first().is_some_and(u8::is_ascii_digit)){Some("Safari")}
+    else{None}
 }
 /// Apple's current list prints Label followed by a comma-separated Title /
 /// Version / Size / Recommended / optional Action record. Never infer a
@@ -140,18 +151,20 @@ impl Offer{
     pub fn exact(&self)->Option<(&'static str,String)>{
         if !self.action_known||!safe_label(&self.label){return None}
         version_parts(&self.version)?;
-        if self.title=="Safari"&&!self.restart&&self.label.starts_with("Safari")&&self.label.ends_with(&format!("-{}",self.version)){
+        let label=comparison_text(&self.label);
+        let title=comparison_text(&self.title);
+        if title=="Safari"&&!self.restart&&label.starts_with("Safari")&&label.ends_with(&format!("-{}",self.version)){
             return Some(("Safari",self.version.clone()))
         }
         // CLT is a separate Apple product, not an arbitrary catalogue label.
         // Match both known exact label shapes and the matching title/version.
-        if !self.restart&&(self.title==CLT||self.title==format!("{CLT} {}",self.version)){
+        if !self.restart&&(title==CLT||title==format!("{CLT} {}",self.version)){
             let short=format!("{CLT}-{}",self.version);
             let long=format!("{CLT} {}-{}",self.version,self.version);
-            if self.label==short||self.label==long{return Some((CLT,clt_version(&self.version)?))}
+            if label==short||label==long{return Some((CLT,clt_version(&self.version)?))}
             return None
         }
-        let (prefix,build)=self.label.rsplit_once('-')?;
+        let (prefix,build)=label.rsplit_once('-')?;
         let suffix=format!(" {}",self.version);
         let product=prefix.strip_suffix(&suffix)?;
         // Apple sometimes uses a bare product Title (macOS) instead of
@@ -159,11 +172,12 @@ impl Offer{
         // known macOS product, valid build, and a consistent title.
         // Absent Action is supported; an unrecognized action is still rejected.
         if !(product=="macOS"||product.starts_with("macOS "))||!build_valid(build){return None}
-        if !(self.title==prefix||self.title==product||self.title=="macOS"){return None}
+        if !(title==prefix||title==product||title=="macOS"){return None}
         Some(("macOS",format!("{}@{}",self.version,build)))
     }
 }
-async fn installed_versions()->BTreeMap<&'static str,String>{
+async fn installed_versions()->BTreeMap<&'static str,String>{installed_with_clt_status().await.0}
+async fn installed_with_clt_status()->(BTreeMap<&'static str,String>,&'static str){
     let mut result=BTreeMap::new();
     if let (Ok((0,version)),Ok((0,build)))=(run("/usr/bin/sw_vers",&["-productVersion"],5).await,run("/usr/bin/sw_vers",&["-buildVersion"],5).await){
         let v=format!("{}@{}",version.trim(),build.trim());
@@ -182,16 +196,30 @@ async fn installed_versions()->BTreeMap<&'static str,String>{
         }
     }
     // A receipt without the installed executable can survive manual deletion.
+    // Send only a bounded reason code, not the receipt contents or local paths.
     #[cfg(target_os="macos")]
-    {
+    let clt_status={
         use std::os::unix::fs::MetadataExt;
-        if std::fs::metadata("/Library/Developer/CommandLineTools/usr/bin/clang").is_ok_and(|m|m.is_file()&&m.uid()==0&&m.mode()&0o022==0){
-            if let Ok((0,raw))=run("/usr/sbin/pkgutil",&["--pkg-info=com.apple.pkg.CLTools_Executables"],5).await{
-                if let Some(v)=clt_receipt(&raw){result.insert(CLT,v);}
-            }
+        match std::fs::metadata("/Library/Developer/CommandLineTools/usr/bin/clang"){
+            Ok(m) if m.is_file()&&m.uid()==0&&m.mode()&0o022==0=>{
+                match run("/usr/sbin/pkgutil",&["--pkg-info","com.apple.pkg.CLTools_Executables"],5).await{
+                    Ok((0,raw))=>match clt_receipt(&raw){
+                        Some(v)=>{result.insert(CLT,v);"verified"},
+                        None=>"receipt_format_unrecognized",
+                    },
+                    Ok(_)=>"receipt_query_nonzero",
+                    Err(e) if e=="timeout"=>"receipt_query_timeout",
+                    Err(_)=>"receipt_query_failed",
+                }
+            },
+            Ok(_)=>"executable_untrusted",
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>"executable_missing",
+            Err(_)=>"executable_unreadable",
         }
-    }
-    result
+    };
+    #[cfg(not(target_os="macos"))]
+    let clt_status="not_supported";
+    (result,clt_status)
 }
 pub async fn catalogue()->Result<Vec<Offer>,String>{
     if !cfg!(target_os="macos"){return Err("Apple Software Update is macOS only".into())}
@@ -222,9 +250,10 @@ pub async fn resolve(plan:&crate::patch::Plan,allow_major:bool)->Result<Vec<Stri
     select(plan,&offers,&installed,allow_major).ok_or("Apple installed state or exact offered version changed; no installation started".into())
 }
 pub async fn collect_installed(i:&mut Inventory){
-    let installed=installed_versions().await;
+    let (installed,clt_status)=installed_with_clt_status().await;
     for (name,v) in &installed{add(i,"apple",name,v)}
     status(i,"apple",if installed.contains_key("macOS"){"ok"}else{"unavailable"},"Installed macOS version/build and system Safari version");
+    status(i,"apple_clt",if clt_status=="verified"{"ok"}else{"unavailable"},clt_status);
 }
 pub async fn collect_updates(i:&mut Inventory){
     let offers=match catalogue().await{Ok(v)=>v,Err(reason)=>{status(i,"apple_updates","unavailable",&reason);return}};
@@ -329,6 +358,37 @@ mod tests{
         assert!(select(&plan,&duplicate,&installed,false).is_none());
         let mut unknown=installed.clone();unknown.remove(CLT);
         assert!(select(&plan,&offers,&unknown,false).is_none());
+    }
+    #[test]fn observed_nbsp_label_keeps_original_native_argument(){
+        // Exact label from the 16 Dec device snapshot. Title/Action are
+        // representative fixtures because the old agent did not transmit them.
+        let raw="Software Update Tool\nFinding available software\nSoftware Update found the following new or updated software:\n* Label: macOS\u{a0}27.3-26C62\n Title: macOS\u{a0}27.3, Version: 27.3, Size: 100KiB, Recommended: YES, Action: restart,\n* Label: Command Line Tools for Xcode 27.3-27.3\n Title: Command Line Tools for Xcode 27.3, Version: 27.3, Size: 100KiB, Recommended: YES,\n";
+        let offers=parse_list(raw).unwrap();
+        assert_eq!(offers[0].exact(),Some(("macOS","27.3@26C62".into())));
+        assert_eq!(review_product(&offers[0].label),Some("macOS"));
+        assert_eq!(review_product(&offers[1].label),Some(CLT));
+        assert_eq!(review_product("Unknown Apple offer"),None);
+        let mut i:Inventory=serde_json::from_value(serde_json::json!({"protocol":1,"agent_version":"0.8.37","platform":"macos","hostname":"pilot","os_version":"27.2.1","arch":"aarch64","packages":[],"available":[],"sources":[],"reboot_required":false})).unwrap();
+        let installed=BTreeMap::from([("macOS","27.2.1@26B131".to_owned()),("Safari","27.2".to_owned())]);
+        for (name,v) in &installed{add(&mut i,"apple",name,v);}
+        status(&mut i,"apple","ok","fixture");
+        collect_offers(&mut i,offers.clone());
+        let plan=crate::patch::available_plan(&i);
+        assert_eq!(plan.updates.len(),1);
+        assert_eq!(plan.updates[0].target,"27.3@26C62");
+        assert!(!crate::patch::is_major_plan(&plan));
+        assert_eq!(select(&plan,&offers,&installed,false),Some(vec!["macOS\u{a0}27.3-26C62".into()]));
+        assert!(i.available.iter().any(|a|a.source=="apple_catalog"&&a.name=="Command Line Tools for Xcode 27.3-27.3"));
+        for bad in [raw.replace("macOS\u{a0}27.3-26C62","macOS\u{200b}27.3-26C62"),raw.replace("macOS\u{a0}27.3-26C62","macOS; 27.3-26C62"),raw.replace("Action: restart","Action: shutdown")]{
+            assert!(parse_list(&bad).unwrap()[0].exact().is_none());
+        }
+        let mut ambiguous=offers.clone();
+        let mut alternate=offers[0].clone();alternate.label=alternate.label.replace('\u{a0}'," ");
+        ambiguous.push(alternate);
+        assert!(select(&plan,&ambiguous,&installed,false).is_none());
+        i.available.clear();i.sources.retain(|s|s.source=="apple");
+        collect_offers(&mut i,ambiguous);
+        assert!(crate::patch::available_plan(&i).updates.is_empty());
     }
     #[test]fn compare_exact_label(){
         let rows=parse_list(SAMPLE).unwrap();let mut installed=BTreeMap::from([("macOS","14.7.2@23H311".into())]);

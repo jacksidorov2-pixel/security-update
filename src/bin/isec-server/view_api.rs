@@ -46,10 +46,13 @@ fn apple_catalog_state(i:&Inventory,eligible:&[isec_update_center::patch::Update
         let current=if installed.len()==1&&apple::installed_valid(name,&installed[0].version){Some(installed[0].version.as_str())}else{None};
         let exact:Vec<_>=i.available.iter().filter(|p|p.source=="apple"&&p.name==name).map(|p|p.target.as_str()).collect();
         let candidates:Vec<_>=eligible.iter().filter(|u|u.source==PatchSource::Apple&&u.name==name).map(|u|u.target.as_str()).collect();
-        let reason=if state!="ok"{"catalog_unavailable"}else if current.is_none(){"installed_unknown"}else if !candidates.is_empty(){"candidate"}else if !exact.is_empty(){"blocked"}else if i.available.iter().any(|p|p.source=="apple_catalog"){"review_only_catalog"}else{"not_offered"};
+        let reason=if state!="ok"{"catalog_unavailable"}else if current.is_none(){"installed_unknown"}else if !candidates.is_empty(){"candidate"}else if !exact.is_empty(){"blocked"}else if i.available.iter().any(|p|p.source=="apple_catalog"&&apple::review_product(&p.name)==Some(name)){"review_only_catalog"}else{"not_offered"};
         json!({"product":name,"installed":current,"status":reason,"exact_targets":exact,"candidate_targets":candidates})
     }).collect();
+    let clt_status=i.sources.iter().find(|s|s.source=="apple_clt").map(|s|s.detail.as_str());
     json!({"catalog_status":state,"native_ready":patch::supported_source(i,PatchSource::Apple),"products":products,
+        "agent_version":i.agent_version,"clt_status":clt_status,
+        "unattributed_review_count":i.available.iter().filter(|p|p.source=="apple_catalog"&&apple::review_product(&p.name).is_none()).count(),
         "review_only_count":i.available.iter().filter(|p|p.source=="apple_catalog").count(),
         "major_offer_count":i.available.iter().filter(|p|p.source==apple::MAJOR_REVIEW).count()})
 }
@@ -66,7 +69,7 @@ fn apple_fix_offer(i:&Inventory,eligible:&[isec_update_center::patch::Update],fi
     let catalogue_ok=i.sources.iter().any(|s|s.source=="apple_updates"&&s.state=="ok");
     let candidate=eligible.iter().find(|u|u.source==PatchSource::Apple&&u.name==name&&u.installed==observed&&matching(&u.target));
     let exact=i.available.iter().any(|u|u.source=="apple"&&u.name==name&&matching(&u.target));
-    let state=if !catalogue_ok{"catalog_unavailable"}else if candidate.is_some(){"candidate"}else if exact{"blocked"}else if i.available.iter().any(|p|p.source=="apple_catalog"){"review_only_catalog"}else{"not_offered"};
+    let state=if !catalogue_ok{"catalog_unavailable"}else if candidate.is_some(){"candidate"}else if exact{"blocked"}else if i.available.iter().any(|p|p.source=="apple_catalog"&&apple::review_product(&p.name)==Some(name)){"review_only_catalog"}else{"not_offered"};
     Some(json!({"status":state,"target":candidate.map(|u|&u.target)}))
 }
 pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):Path<(String,String)>)->Api{

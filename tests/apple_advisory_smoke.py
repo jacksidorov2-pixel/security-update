@@ -133,7 +133,21 @@ with tempfile.TemporaryDirectory() as work:
         golden['sources']=[dict(x,state='ok') if x['source']=='apple_updates' else x for x in golden['sources']]
         golden['available']=[dict(source='apple_catalog',name='Unrecognized Apple label',target='27.3')]
         call(ga+'/inventory',gt,golden)
-        assert fix()['status']=='review_only_catalog' and not call(g+'/view/updates')['eligible_updates']
+        assert fix()['status']=='not_offered' and diag()['unattributed_review_count']==1
+        assert not call(g+'/view/updates')['eligible_updates']
+        golden['available']=[dict(source='apple_catalog',name='macOS\u00a027.3-26C62',target='27.3'),dict(source='apple_catalog',name='Command Line Tools for Xcode 27.3-27.3',target='27.3')]
+        call(ga+'/inventory',gt,golden)
+        assert fix()['status']=='review_only_catalog'
+        products={p['product']:p for p in diag()['products']}
+        assert products['macOS']['status']=='review_only_catalog' and products['Safari']['status']=='not_offered'
+        assert products['Command Line Tools for Xcode']['status']=='installed_unknown'
+        golden['agent_version']='0.8.37'
+        golden['sources'].append(dict(source='apple_clt',state='unavailable',detail='receipt_format_unrecognized'))
+        golden['available']=[dict(source='apple',name='macOS',target='27.3@26C62'),dict(source='apple_catalog',name='Command Line Tools for Xcode 27.3-27.3',target='27.3')]
+        call(ga+'/inventory',gt,golden)
+        assert diag()['clt_status']=='receipt_format_unrecognized' and diag()['agent_version']=='0.8.37'
+        assert fix()=={'status':'candidate','target':'27.3@26C62'}
+        assert [u['name'] for u in call(g+'/view/updates')['eligible_updates']]==['macOS']
         golden['available']=[dict(source='apple',name='macOS',target='27.3@26C100')]
         call(ga+'/inventory',gt,golden)
         assert fix()=={'status':'candidate','target':'27.3@26C100'},fix()
