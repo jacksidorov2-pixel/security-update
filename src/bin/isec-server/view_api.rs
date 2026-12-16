@@ -75,13 +75,16 @@ pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):P
         let (revision,raw)={let c=db(&s)?;c.query_row("SELECT inventory_revision,CASE WHEN restore_pending_inventory=1 THEN NULL ELSE inventory_json END FROM devices WHERE id=?1",[&id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?))).optional()?.ok_or_else(missing)?};
         // Only Apple findings need catalogue linkage; keep the Linux hot path unchanged.
         let mut assessment=assessed_view(&s,&id,revision,raw).await?;
-        if assessment["items"].as_array().is_some_and(|items|items.iter().any(|f|f["evidence"]=="apple_security_advisory")){
+        if assessment["vendor"]=="apple"&&assessment["items"].as_array().is_some_and(|items|items.iter().any(|f|f["evidence"]=="apple_security_advisory")){
             let (current_revision,raw,workstation)={let c=db(&s)?;let (rev,raw)=c.query_row("SELECT inventory_revision,CASE WHEN restore_pending_inventory=1 THEN NULL ELSE inventory_json END FROM devices WHERE id=?1",[&id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?))).optional()?.ok_or_else(missing)?;(rev,raw,roles::workstation(&c,&id)?)};
             if current_revision==revision{
-                if let Some(i)=raw.and_then(|r|serde_json::from_str::<Inventory>(&r).ok()).filter(|i|i.platform==Platform::Macos){
-                    let eligible=if workstation{isec_update_center::patch::available_plan(&i).updates}else{vec![]};
-                    if let Some(items)=assessment["items"].as_array_mut(){for f in items{if let Some(offer)=apple_fix_offer(&i,&eligible,f){f["apple_fix_offer"]=offer;}}}
-                }
+                assessment=tokio::task::spawn_blocking(move||{
+                    if let Some(i)=raw.and_then(|r|serde_json::from_str::<Inventory>(&r).ok()).filter(|i|i.platform==Platform::Macos){
+                        let eligible=if workstation{isec_update_center::patch::available_plan(&i).updates}else{vec![]};
+                        if let Some(items)=assessment["items"].as_array_mut(){for f in items{if let Some(offer)=apple_fix_offer(&i,&eligible,f){f["apple_fix_offer"]=offer;}}}
+                    }
+                    assessment
+                }).await.map_err(|_|bad("Apple catalogue diagnostics unavailable"))?;
             }
         }
         return Ok(Json(json!({"assessment":assessment,"feed_sync":assessment_sync(&s,&assessment)})))
