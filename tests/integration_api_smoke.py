@@ -36,7 +36,8 @@ with tempfile.TemporaryDirectory() as work:
                 return json.loads(result.read())
         except urllib.error.HTTPError as error:
             assert error.code==status,(path,error.code,status,error.read())
-            payload=error.read()\n            return json.loads(payload) if payload else None
+            payload=error.read()
+            return json.loads(payload) if payload else None
 
     try:
         for _ in range(100):
