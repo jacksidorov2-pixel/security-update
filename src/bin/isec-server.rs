@@ -28,8 +28,9 @@ use uuid::Uuid;
 #[path="isec-server/roles.rs"] mod roles;
 #[path="isec-server/apple_retry.rs"] mod apple_retry;
 #[path="isec-server/mattermost.rs"] mod mattermost;
+#[path="isec-server/integration_api.rs"] mod integration_api;
 
-#[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,debian_cache:std::path::PathBuf,debian_sync:vulnerability::SyncState,rhel_cache:std::path::PathBuf,rhel_sync:vulnerability::SyncState,rpm_cache:std::path::PathBuf,rpm_sync:vulnerability::SyncState,apple_cache:std::path::PathBuf,apple_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache,assessment_cache:view_api::AssessmentCache,registry:registry::Registry,risk:risk::StateHandle}
+#[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,debian_cache:std::path::PathBuf,debian_sync:vulnerability::SyncState,rhel_cache:std::path::PathBuf,rhel_sync:vulnerability::SyncState,rpm_cache:std::path::PathBuf,rpm_sync:vulnerability::SyncState,apple_cache:std::path::PathBuf,apple_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache,assessment_cache:view_api::AssessmentCache,registry:registry::Registry,risk:risk::StateHandle,integration_token:Option<[u8;32]>}
 fn vendor_assessment(s:&App,i:Option<&Inventory>,full:bool)->Value{
     let base=primary_assessment(s,i,full||i.is_some_and(|i|i.platform==Platform::Macos||i.distro_id.as_deref()==Some("fedora")));
     if let Some(i)=i{
@@ -337,6 +338,7 @@ fn operator_routes()->Router<App>{
         .route("/api/v1/admin/vulnerabilities/{cve}",get(registry::detail))
         .route("/api/v1/admin/vulnerabilities/{cve}/approve",post(registry::approve_cve))
         .route("/api/v1/admin/devices/{id}/patches/{job}/cancel",post(patch_api::cancel))
+        .merge(integration_api::routes())
         .layer(tower_http::compression::CompressionLayer::new().gzip(true))
 }
 // Both TLS sockets reuse the same configured identity. Any partial or invalid
@@ -403,6 +405,8 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     let listen:SocketAddr=std::env::var("ISEC_LISTEN").unwrap_or_else(|_|"127.0.0.1:8080".into()).parse()?;
     if !listen.ip().is_loopback(){return Err("ISEC_LISTEN must be loopback; configure ISEC_HTTPS_LISTEN for agents".into())}
     let admin=token_env("ISEC_ADMIN_TOKEN")?;
+    let integration_token=integration_api::load_token()?;
+    if integration_token.as_ref().is_some_and(|token|bool::from(token.ct_eq(&admin))){return Err("integration token must differ from the administrator token".into())}
     let path=std::env::var("ISEC_DB").unwrap_or_else(|_|"isec.db".into());private_database(&path)?;
     let c=Connection::open(&path)?;initialize(&c)?;apple_retry::initialize(&c)?;
     let vulnerability_cache=vulnerability::cache_path(std::path::Path::new(&path));
@@ -429,7 +433,7 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     sources::apply(&c,&feed_sync,&debian_sync,&rhel_sync,&rpm_sync,&apple_sync,&risk)?;
     if risk_enabled{tokio::spawn(risk::maintain(risk.clone()));}
     let mattermost=mattermost::Client::from_env()?;
-    let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),debian_cache:debian_cache.clone(),debian_sync:debian_sync.clone(),rhel_cache:rhel_cache.clone(),rhel_sync:rhel_sync.clone(),rpm_cache:rpm_cache.clone(),rpm_sync:rpm_sync.clone(),apple_cache:apple_cache.clone(),apple_sync:apple_sync.clone(),release_dir,install_cache:Default::default(),assessment_cache:Default::default(),registry:Default::default(),risk};
+    let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),debian_cache:debian_cache.clone(),debian_sync:debian_sync.clone(),rhel_cache:rhel_cache.clone(),rhel_sync:rhel_sync.clone(),rpm_cache:rpm_cache.clone(),rpm_sync:rpm_sync.clone(),apple_cache:apple_cache.clone(),apple_sync:apple_sync.clone(),release_dir,install_cache:Default::default(),assessment_cache:Default::default(),registry:Default::default(),risk,integration_token};
     if enabled{tokio::spawn(vulnerability::maintain(vulnerability_cache,feed_sync));}
     if debian_enabled{tokio::spawn(debian::maintain(debian_cache,debian_sync));}
     if rhel_enabled{let app=s.clone();tokio::spawn(rhel_vex::maintain(rhel_cache,rhel_sync,move||{

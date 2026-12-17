@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Read-only integration API authentication, bounded export and cursor behavior."""
+import json, os, socket, subprocess, tempfile, time, urllib.error, urllib.request
+from pathlib import Path
+
+admin='a'*64
+integration='b'*64
+with socket.socket() as sock:
+    sock.bind(('127.0.0.1',0))
+    port=sock.getsockname()[1]
+base=f'http://127.0.0.1:{port}'
+
+with tempfile.TemporaryDirectory() as work:
+    root=Path(work)
+    token_file=root/'integration.token'
+    token_file.write_text(integration+'\n')
+    token_file.chmod(0o600)
+    env=dict(os.environ,
+        ISEC_ADMIN_TOKEN=admin,
+        ISEC_INTEGRATION_TOKEN_FILE=str(token_file),
+        ISEC_DB=str(root/'test.db'),
+        ISEC_LISTEN=f'127.0.0.1:{port}',
+        ISEC_VULN_SYNC='0',
+        ISEC_RISK_SYNC='0',
+        ISEC_APPLE_SYNC='0')
+    process=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
+
+    def call(path,token=None,body=None,status=200,method=None):
+        headers={'Content-Type':'application/json'}
+        if token is not None:headers['Authorization']='Bearer '+token
+        data=None if body is None else json.dumps(body).encode()
+        request=urllib.request.Request(base+path,data=data,headers=headers,method=method)
+        try:
+            with urllib.request.urlopen(request,timeout=15) as result:
+                assert result.status==status,(path,result.status,status)
+                return json.loads(result.read())
+        except urllib.error.HTTPError as error:
+            assert error.code==status,(path,error.code,status,error.read())
+            payload=error.read()
+            return json.loads(payload) if payload else None
+
+    try:
+        for _ in range(100):
+            try:
+                if call('/healthz')['status']=='ok':break
+            except OSError:
+                time.sleep(.1)
+        else:
+            raise AssertionError('server did not start')
+
+        call('/api/v1/integrations/v1/summary',status=401)
+        call('/api/v1/integrations/v1/summary',admin,status=401)
+        call('/api/v1/admin/devices',integration,status=401)
+        created=call('/api/v1/admin/devices',admin,{'label':'n8n-fixture','platform':'linux'})
+        assert created['device_id']
+
+        summary=call('/api/v1/integrations/v1/summary',integration)
+        assert summary['schema_version']==1
+        assert summary['server_version']=='0.9.13'
+        assert summary['fleet']['approved']==1
+        assert summary['fleet']['platforms']=={'linux':1}
+        assert summary['fleet']['roles']=={'unknown':1}
+        assert summary['risk']['approved_devices']==1
+
+        first=call('/api/v1/integrations/v1/events?after_id=0&limit=1',integration)
+        assert first['schema_version']==1 and len(first['items'])==1
+        assert first['next_cursor']==first['items'][-1]['id']
+        second=call('/api/v1/integrations/v1/events?after_id='+str(first['next_cursor'])+'&limit=500',integration)
+        assert all(item['id']>first['next_cursor'] for item in second['items'])
+        call('/api/v1/integrations/v1/events?limit=0',integration,status=400)
+        call('/api/v1/integrations/v1/events?limit=501',integration,status=400)
+        call('/api/v1/integrations/v1/summary',integration,{},status=405,method='POST')
+
+        contract=call('/api/v1/integrations/v1/openapi.json',integration)
+        assert contract['openapi']=='3.1.0'
+        assert contract['security']==[{'bearerAuth':[]}]
+        assert set(contract['paths'])=={
+            '/api/v1/integrations/v1/summary',
+            '/api/v1/integrations/v1/events',
+            '/api/v1/integrations/v1/openapi.json'}
+        print('PASS: separate read-only token, bounded summary/events export, cursor and authenticated OpenAPI')
+    finally:
+        process.terminate()
+        try:process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill();process.wait()
+        stderr=process.stderr.read()
+        assert integration not in stderr and admin not in stderr
