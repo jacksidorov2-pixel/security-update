@@ -6,6 +6,7 @@ use std::{error::Error,path::Path};
 const ENV_FILE:&str="ISEC_INTEGRATION_TOKEN_FILE";
 const MAX_FILE_BYTES:u64=1024;
 const MAX_EVENTS:i64=500;
+const MAX_DEVICES:i64=500;
 
 pub(super) fn load_token()->Result<Option<[u8;32]>,Box<dyn Error>>{
     let Some(path)=std::env::var_os(ENV_FILE)else{return Ok(None)};
@@ -38,6 +39,7 @@ pub(super) fn routes()->Router<App>{
     Router::new()
         .route("/api/v1/integrations/v1/summary",get(summary))
         .route("/api/v1/integrations/v1/events",get(events))
+        .route("/api/v1/integrations/v1/devices",get(devices))
         .route("/api/v1/integrations/v1/openapi.json",get(openapi))
 }
 
@@ -101,6 +103,48 @@ async fn events(State(s):State<App>,headers:HeaderMap,Query(query):Query<EventQu
     Ok(Json(json!({"schema_version":1,"generated_at":now(),"after_id":after,"next_cursor":next_cursor,"has_more":has_more,"items":rows})))
 }
 
+
+#[derive(Default,Deserialize)]
+struct DeviceQuery{
+    after_id:Option<String>,
+    limit:Option<i64>,
+}
+
+async fn devices(State(s):State<App>,headers:HeaderMap,Query(query):Query<DeviceQuery>)->Api{
+    authorize(&s,&headers)?;
+    let after=query.after_id.unwrap_or_default();
+    let limit=query.limit.unwrap_or(100);
+    if (!after.is_empty()&&Uuid::parse_str(&after).is_err())||!(1..=MAX_DEVICES).contains(&limit){
+        return Err(bad("after_id must be an empty cursor or UUID and limit must be 1..500"))
+    }
+    let connection=db(&s)?;
+    let mut statement=connection.prepare("SELECT device.id,device.label,device.platform,device.created_at,device.last_seen,device.inventory_at,json_extract(summary.summary_json,'$.hostname'),json_extract(summary.summary_json,'$.os_version'),json_extract(summary.summary_json,'$.agent_version'),COALESCE(role.override_role,json_extract(role.automatic_json,'$.role'),'unknown'),COALESCE(role.environment,json_extract(role.automatic_json,'$.environment')),COALESCE(json_extract(role.automatic_json,'$.arch'),json_extract(summary.summary_json,'$.arch')),device.inventory_revision FROM devices device LEFT JOIN device_inventory_summary summary ON summary.device_id=device.id LEFT JOIN device_roles role ON role.device_id=device.id WHERE device.id>?1 AND device.revoked=0 AND device.archived_at IS NULL AND COALESCE((SELECT state FROM enrollments WHERE device_id=device.id),'approved')='approved' ORDER BY device.id LIMIT ?2")?;
+    let generated_at=now();
+    let mut rows=statement.query_map(params![after,limit+1],|row|{
+        let last_seen:Option<i64>=row.get(4)?;
+        Ok(json!({
+            "id":row.get::<_,String>(0)?,
+            "label":row.get::<_,String>(1)?,
+            "platform":row.get::<_,String>(2)?,
+            "created_at":row.get::<_,i64>(3)?,
+            "last_seen":last_seen,
+            "inventory_at":row.get::<_,Option<i64>>(5)?,
+            "online":last_seen.is_some_and(|seen|generated_at.saturating_sub(seen)<=360),
+            "hostname":row.get::<_,Option<String>>(6)?,
+            "os_version":row.get::<_,Option<String>>(7)?,
+            "agent_version":row.get::<_,Option<String>>(8)?,
+            "role":row.get::<_,String>(9)?,
+            "environment":row.get::<_,Option<String>>(10)?,
+            "arch":row.get::<_,Option<String>>(11)?,
+            "inventory_revision":row.get::<_,i64>(12)?,
+        }))
+    })?.collect::<Result<Vec<_>,_>>()?;
+    let has_more=rows.len() as i64>limit;
+    if has_more{rows.truncate(limit as usize)}
+    let next_cursor=rows.last().and_then(|row|row["id"].as_str()).unwrap_or(&after).to_owned();
+    Ok(Json(json!({"schema_version":1,"generated_at":generated_at,"after_id":after,"next_cursor":next_cursor,"has_more":has_more,"items":rows})))
+}
+
 async fn openapi(State(s):State<App>,headers:HeaderMap)->Api{
     authorize(&s,&headers)?;
     Ok(Json(json!({
@@ -110,6 +154,10 @@ async fn openapi(State(s):State<App>,headers:HeaderMap)->Api{
         "security":[{"bearerAuth":[]}],
         "paths":{
             "/api/v1/integrations/v1/summary":{"get":{"summary":"Current fleet and risk summary","responses":{"200":{"description":"Versioned summary"}}}},
+            "/api/v1/integrations/v1/devices":{"get":{"summary":"Cursor-based active device export","parameters":[
+                {"name":"after_id","in":"query","schema":{"type":"string","format":"uuid"}},
+                {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":500}}
+            ],"responses":{"200":{"description":"Ascending active device page"}}}},
             "/api/v1/integrations/v1/events":{"get":{"summary":"Cursor-based audit event export","parameters":[
                 {"name":"after_id","in":"query","schema":{"type":"integer","minimum":0}},
                 {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":500}}
