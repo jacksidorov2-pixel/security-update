@@ -56,11 +56,26 @@ with tempfile.TemporaryDirectory() as work:
 
         summary=call('/api/v1/integrations/v1/summary',integration)
         assert summary['schema_version']==1
-        assert summary['server_version']=='0.9.13'
+        assert summary['server_version']=='0.9.14'
         assert summary['fleet']['approved']==1
         assert summary['fleet']['platforms']=={'linux':1}
         assert summary['fleet']['roles']=={'unknown':1}
         assert summary['risk']['approved_devices']==1
+
+        devices=call('/api/v1/integrations/v1/devices?limit=1',integration)
+        assert devices['schema_version']==1 and len(devices['items'])==1
+        device=devices['items'][0]
+        assert device['id']==created['device_id']
+        assert device['label']=='n8n-fixture' and device['platform']=='linux'
+        assert device['role']=='unknown' and device['online'] is False
+        assert set(device)=={'id','label','platform','created_at','last_seen','inventory_at',
+                             'online','hostname','os_version','agent_version','role',
+                             'environment','arch','inventory_revision'}
+        assert devices['next_cursor']==created['device_id']
+        assert call('/api/v1/integrations/v1/devices?after_id='+devices['next_cursor'],integration)['items']==[]
+        call('/api/v1/integrations/v1/devices?after_id=not-a-uuid',integration,status=400)
+        call('/api/v1/integrations/v1/devices?limit=501',integration,status=400)
+        call('/api/v1/integrations/v1/devices',integration,{},status=405,method='POST')
 
         first=call('/api/v1/integrations/v1/events?after_id=0&limit=1',integration)
         assert first['schema_version']==1 and len(first['items'])==1
@@ -77,8 +92,9 @@ with tempfile.TemporaryDirectory() as work:
         assert set(contract['paths'])=={
             '/api/v1/integrations/v1/summary',
             '/api/v1/integrations/v1/events',
+            '/api/v1/integrations/v1/devices',
             '/api/v1/integrations/v1/openapi.json'}
-        print('PASS: separate read-only token, bounded summary/events export, cursor and authenticated OpenAPI')
+        print('PASS: separate read-only token, bounded summary/events/device export, cursors and authenticated OpenAPI')
     finally:
         process.terminate()
         try:process.wait(timeout=5)
