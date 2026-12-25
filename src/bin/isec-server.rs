@@ -28,6 +28,7 @@ use uuid::Uuid;
 #[path="isec-server/roles.rs"] mod roles;
 #[path="isec-server/apple_retry.rs"] mod apple_retry;
 #[path="isec-server/mattermost.rs"] mod mattermost;
+#[path="isec-server/audit_webhook.rs"] mod audit_webhook;
 #[path="isec-server/integration_api.rs"] mod integration_api;
 
 #[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,debian_cache:std::path::PathBuf,debian_sync:vulnerability::SyncState,rhel_cache:std::path::PathBuf,rhel_sync:vulnerability::SyncState,rpm_cache:std::path::PathBuf,rpm_sync:vulnerability::SyncState,apple_cache:std::path::PathBuf,apple_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache,assessment_cache:view_api::AssessmentCache,registry:registry::Registry,risk:risk::StateHandle,integration_token:Option<[u8;32]>}
@@ -406,9 +407,12 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     if !listen.ip().is_loopback(){return Err("ISEC_LISTEN must be loopback; configure ISEC_HTTPS_LISTEN for agents".into())}
     let admin=token_env("ISEC_ADMIN_TOKEN")?;
     let integration_token=integration_api::load_token()?;
+    let (agent_tls,portal_tls)=https_listeners().await?;
+    let audit_hook=audit_webhook::configured(&admin,integration_token.as_ref())?;
     if integration_token.as_ref().is_some_and(|token|bool::from(token.ct_eq(&admin))){return Err("integration token must differ from the administrator token".into())}
     let path=std::env::var("ISEC_DB").unwrap_or_else(|_|"isec.db".into());private_database(&path)?;
     let c=Connection::open(&path)?;initialize(&c)?;apple_retry::initialize(&c)?;
+    if audit_hook.is_some(){audit_webhook::initialize(&c)?;}
     let vulnerability_cache=vulnerability::cache_path(std::path::Path::new(&path));
     let enabled=std::env::var("ISEC_VULN_SYNC").as_deref()!=Ok("0");
     let feed_sync=vulnerability::SyncState::new(enabled);
@@ -453,9 +457,9 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     tokio::spawn(dashboard_events::maintain(s.clone()));
     tokio::spawn(dashboard_history::maintain(s.clone()));
     tokio::spawn(policy::maintain(s.clone()));
+    if let Some(hook)=audit_hook{tokio::spawn(audit_webhook::maintain(s.clone(),hook));}
     tokio::spawn(apple_retry::maintain(s.clone(),mattermost));
     let listener=tokio::net::TcpListener::bind(listen).await?;
-    let (agent_tls,portal_tls)=https_listeners().await?;
     println!("ISEC Update Center http://{listen} (operator loopback only)");
     let local=router(s.clone());let agent=public_router(s.clone());let portal=portal_router(s);
     tokio::try_join!(

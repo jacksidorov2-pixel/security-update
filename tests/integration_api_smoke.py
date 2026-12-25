@@ -23,6 +23,14 @@ with tempfile.TemporaryDirectory() as work:
         ISEC_VULN_SYNC='0',
         ISEC_RISK_SYNC='0',
         ISEC_APPLE_SYNC='0')
+    env.pop('ISEC_AUDIT_WEBHOOK_FILE',None)
+    hook=root/'hook'
+    hook.write_text('https://n8n.example/webhook/private-test-path\n'+integration+'\n')
+    hook.chmod(0o600)
+    rejected=subprocess.run(['target/debug/isec-server'],env=dict(env,ISEC_AUDIT_WEBHOOK_FILE=str(hook)),
+                            capture_output=True,text=True,timeout=10)
+    assert rejected.returncode!=0 and 'separate 64 hex' in rejected.stderr
+    assert integration not in rejected.stderr and 'private-test-path' not in rejected.stderr
     process=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
 
     def call(path,token=None,body=None,status=200,method=None):
@@ -56,7 +64,7 @@ with tempfile.TemporaryDirectory() as work:
 
         summary=call('/api/v1/integrations/v1/summary',integration)
         assert summary['schema_version']==1
-        assert summary['server_version']=='0.9.14'
+        assert summary['server_version']=='0.9.15'
         assert summary['fleet']['approved']==1
         assert summary['fleet']['platforms']=={'linux':1}
         assert summary['fleet']['roles']=={'unknown':1}
@@ -84,6 +92,7 @@ with tempfile.TemporaryDirectory() as work:
         # Fixed UUIDs make the lexical cursor boundary deterministic across runs.
         ids=[f'{prefix}0000000-0000-4000-8000-000000000001' for prefix in 'Aabcdef']
         with sqlite3.connect(env['ISEC_DB']) as db:
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='audit_webhook_state'").fetchall()
             db.execute('UPDATE devices SET revoked=1 WHERE id=?',(created['device_id'],))
             db.executemany("INSERT INTO devices(id,label,platform,token_hash,created_at) VALUES(?,?,'linux',randomblob(32),1)",
                            [(uid,'fixture-'+uid[0]) for uid in ids])
