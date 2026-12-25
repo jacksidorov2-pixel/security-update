@@ -6,21 +6,25 @@
 
 ## Включение
 
-API выключен, пока не задан `ISEC_INTEGRATION_TOKEN_FILE`. Файл должен:
+API закрыт, пока не задан хотя бы один файл токена чтения. Файл должен:
 
 - быть обычным файлом, не symlink;
 - содержать случайный токен длиной 32–512 символов без пробелов;
-- не быть доступным другим пользователям;
+- запрещать групповую запись и любой доступ для остальных пользователей;
 - читаться пользователем службы `isec-update`.
 
 Пример подготовки без передачи токена в аргументах процесса:
 
 ```bash
 sudo install -d -o root -g isec-update -m 750 /etc/isec-update
-umask 077
-openssl rand -hex 32 | sudo tee /etc/isec-update/integration-token >/dev/null
-sudo chown root:isec-update /etc/isec-update/integration-token
-sudo chmod 640 /etc/isec-update/integration-token
+sudo bash -ec '
+  umask 077
+  set -C
+  file=/etc/isec-update/integration-token
+  openssl rand -hex 32 > "$file"
+  chown root:isec-update "$file"
+  chmod 640 "$file"
+'
 ```
 
 Добавьте в systemd drop-in:
@@ -47,6 +51,42 @@ Authorization: Bearer <integration-token>
 
 Администраторский токен не принимается. Интеграционный токен не принимается
 маршрутами `/api/v1/admin/*`.
+
+## Раздельные права чтения
+
+С версии 0.9.16 задайте только нужные переменные. Каждый файл содержит
+свой токен. Для любого настроенного токена доступен также `openapi.json`.
+
+| Переменная | Разрешённые маршруты данных |
+|---|---|
+| `ISEC_INTEGRATION_SUMMARY_TOKEN_FILE` | `summary` |
+| `ISEC_INTEGRATION_EVENTS_TOKEN_FILE` | `events` |
+| `ISEC_INTEGRATION_DEVICES_TOKEN_FILE` | `devices` |
+| `ISEC_INTEGRATION_TOKEN_FILE` | Все три маршрута, совместимость с 0.9.13–0.9.15 |
+
+Например, для n8n, который только читает аудит, создайте по инструкции
+выше отдельный файл `/etc/isec-update/events-token`. В drop-in укажите
+
+```ini
+[Service]
+Environment="ISEC_INTEGRATION_EVENTS_TOKEN_FILE=/etc/isec-update/events-token"
+```
+
+1. Перед обновлением проверьте права и на старый общий файл. С 0.9.16
+   групповая запись вызывает отказ запуска. Все ключи чтения, ключ webhook
+   и admin должны различаться.
+2. Добавьте отдельные токены, выполните `sudo systemctl daemon-reload` и
+   `sudo systemctl restart isec-server`. Переведите клиентов на новые
+   credentials. Общий токен сохраняет прежние права, пока он задан.
+3. Проверьте с токеном событий GET events (200), summary и devices (403).
+   Отсутствующий или неизвестный токен возвращает 401. Схема указывает
+   требуемое право в `x-required-scope`. Токены чтения не дают прав admin.
+4. После миграции уберите переменную общего токена из всех источников
+   конфигурации, повторите daemon-reload и перезапуск. Убедитесь, что
+   прежний токен получает 401. При ротации файла тоже нужен перезапуск.
+5. Если потребуется откат на 0.9.15, учтите, что она игнорирует отдельные
+   токены. Отключите webhook либо восстановите предыдущую конфигурацию
+   общего токена и согласуйте возврат клиентам более широких прав.
 
 ## Методы
 
@@ -116,7 +156,7 @@ inventory, findings и содержимое пакетов не экспорти
 ## Уведомление n8n
 
 С 0.9.15 доступен один исходящий HTTPS webhook. Без переменной
-`ISEC_AUDIT_WEBHOOK_FILE` отправки нет. Включите read-only API выше.
+`ISEC_AUDIT_WEBHOOK_FILE` отправки нет. Настройте токен events или общий токен чтения.
 Используйте доверенный адрес production Webhook в n8n, POST и Header Auth.
 Для проверки заголовка `Authorization` задайте значение `Bearer <ключ>`.
 Ключ для входящего сигнала должен отличаться от ключа чтения API и admin.
@@ -164,4 +204,4 @@ Environment="ISEC_AUDIT_WEBHOOK_FILE=/etc/isec-update/audit-hook"
 4. Для отключения уберите только эту переменную, выполните daemon-reload и
    перезапуск. HTTP API и ранее сохранённый курсор n8n остаются доступны.
 
-Управление подписками и раздельные права на маршруты пока не реализованы.
+Управление подписками пока не реализовано.

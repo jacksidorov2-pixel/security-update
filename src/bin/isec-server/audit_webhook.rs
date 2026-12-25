@@ -16,14 +16,16 @@ pub(super) struct Hook {
 
 pub(super) fn configured(
     admin: &[u8; 32],
-    integration: Option<&[u8; 32]>,
+    integration: &super::integration_api::Readers,
 ) -> Result<Option<Hook>, Box<dyn Error>> {
     let Some(path) = std::env::var_os(FILE) else { return Ok(None) };
-    let reader = integration.ok_or("audit webhook requires the read-only integration API")?;
-    load(Path::new(&path), admin, reader).map(Some)
+    if !integration.can_read_events() {
+        return Err("audit webhook requires an events reader".into());
+    }
+    load(Path::new(&path), admin, |hash| integration.contains(hash)).map(Some)
 }
 
-fn load(path: &Path, admin: &[u8; 32], reader: &[u8; 32]) -> Result<Hook, Box<dyn Error>> {
+fn load(path: &Path, admin: &[u8; 32], is_reader: impl Fn(&[u8; 32]) -> bool) -> Result<Hook, Box<dyn Error>> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() || !(1..=4096).contains(&meta.len()) {
         return Err("invalid audit webhook file".into());
@@ -49,7 +51,7 @@ fn load(path: &Path, admin: &[u8; 32], reader: &[u8; 32]) -> Result<Hook, Box<dy
     }
     let hash = digest(key);
     if lines.next().is_some() || key.len() != 64 || !key.bytes().all(|c| c.is_ascii_hexdigit())
-        || bool::from(hash.ct_eq(admin) | hash.ct_eq(reader))
+        || bool::from(hash.ct_eq(admin)) || is_reader(&hash)
     {
         return Err("expected a separate 64 hex character audit webhook key".into());
     }
@@ -181,7 +183,7 @@ mod tests {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("hook");
-        let read = || load(&p, &digest(&"a".repeat(64)), &digest(&"b".repeat(64)));
+        let read = || load(&p, &digest(&"a".repeat(64)), |hash| hash == &digest(&"b".repeat(64)));
         let good = "https://n8n.example/webhook/test";
         let key = "c".repeat(64);
         fs::write(&p, format!("{good}\n{key}\n")).unwrap();
@@ -189,7 +191,7 @@ mod tests {
         assert!(read().is_ok());
         let link = tmp.path().join("link");
         symlink(&p, &link).unwrap();
-        assert!(load(&link, &[0;32], &[1;32]).is_err());
+        assert!(load(&link, &[0;32], |_| false).is_err());
         for url in ["http://n8n.example/h", "https://a:b@n8n.example/h",
                     "https://n8n.example/h?q", "https://n8n.example/h#x", "https://n8n.example"] {
             fs::write(&p, format!("{url}\n{key}")).unwrap();

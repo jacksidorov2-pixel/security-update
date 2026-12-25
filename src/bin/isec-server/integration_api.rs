@@ -3,21 +3,66 @@ use axum::{Router,extract::Query,routing::get};
 use serde::Deserialize;
 use std::{error::Error,path::Path};
 
-const ENV_FILE:&str="ISEC_INTEGRATION_TOKEN_FILE";
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope { All, Summary, Events, Devices }
+
+#[derive(Clone, Default)]
+pub(super) struct Readers(Vec<([u8; 32], Scope)>);
+
+impl Readers {
+    pub(super) fn load(admin: &[u8; 32]) -> Result<Self, Box<dyn Error>> {
+        let mut readers = Self::default();
+        for (name, scope) in [
+            ("ISEC_INTEGRATION_TOKEN_FILE", Scope::All),
+            ("ISEC_INTEGRATION_SUMMARY_TOKEN_FILE", Scope::Summary),
+            ("ISEC_INTEGRATION_EVENTS_TOKEN_FILE", Scope::Events),
+            ("ISEC_INTEGRATION_DEVICES_TOKEN_FILE", Scope::Devices),
+        ] {
+            if let Some(hash) = load_token(name)? {
+                if bool::from(hash.ct_eq(admin)) {
+                    return Err("integration token must differ from the administrator token".into());
+                }
+                if readers.lookup(&hash).is_some() {
+                    return Err("integration tokens must be distinct".into());
+                }
+                readers.0.push((hash, scope));
+            }
+        }
+        Ok(readers)
+    }
+
+    fn lookup(&self, hash: &[u8; 32]) -> Option<Scope> {
+        let mut found = None;
+        for (expected, scope) in &self.0 {
+            if bool::from(hash.ct_eq(expected)) {
+                found = Some(*scope);
+            }
+        }
+        found
+    }
+
+    pub(super) fn can_read_events(&self) -> bool {
+        self.0.iter().any(|(_, scope)| matches!(scope, Scope::All | Scope::Events))
+    }
+
+    pub(super) fn contains(&self, hash: &[u8; 32]) -> bool {
+        self.lookup(hash).is_some()
+    }
+}
 const MAX_FILE_BYTES:u64=1024;
 const MAX_EVENTS:i64=500;
 const MAX_DEVICES:i64=500;
 
-pub(super) fn load_token()->Result<Option<[u8;32]>,Box<dyn Error>>{
-    let Some(path)=std::env::var_os(ENV_FILE)else{return Ok(None)};
+fn load_token(name:&str)->Result<Option<[u8;32]>,Box<dyn Error>>{
+    let Some(path)=std::env::var_os(name)else{return Ok(None)};
     let path=Path::new(&path);
     let metadata=std::fs::symlink_metadata(path)?;
-    if !metadata.is_file(){return Err(format!("{ENV_FILE} must reference a regular file, not a symlink").into())}
-    if metadata.len()==0||metadata.len()>MAX_FILE_BYTES{return Err(format!("{ENV_FILE} must contain 1..={MAX_FILE_BYTES} bytes").into())}
+    if !metadata.is_file(){return Err(format!("{name} must reference a regular file, not a symlink").into())}
+    if metadata.len()==0||metadata.len()>MAX_FILE_BYTES{return Err(format!("{name} must contain 1..={MAX_FILE_BYTES} bytes").into())}
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode()&0o007!=0{return Err(format!("{ENV_FILE} must not be accessible to other users").into())}
+        if metadata.permissions().mode()&0o027!=0{return Err(format!("{name} must not allow group write or access by others").into())}
     }
     let raw=std::fs::read_to_string(path)?;
     parse_token(raw.trim()).map(Some)
@@ -30,9 +75,17 @@ fn parse_token(token:&str)->Result<[u8;32],Box<dyn Error>>{
     Ok(digest(token))
 }
 
-fn authorize(s:&App,headers:&HeaderMap)->Result<(),ApiError>{
-    let expected=s.integration_token.as_ref().ok_or_else(denied)?;
-    if bool::from(digest(bearer(headers)?).ct_eq(expected)){Ok(())}else{Err(denied())}
+fn authorize(s: &App, headers: &HeaderMap, required: Option<Scope>) -> Result<(), ApiError> {
+    if headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
+        return Err(denied());
+    }
+    let hash = digest(bearer(headers)?);
+    let scope = s.integration_readers.lookup(&hash).ok_or_else(denied)?;
+    // Only the schema is shared by all authenticated readers.
+    if required.is_some_and(|route| scope != Scope::All && scope != route) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "integration scope required"));
+    }
+    Ok(())
 }
 
 pub(super) fn routes()->Router<App>{
@@ -44,7 +97,7 @@ pub(super) fn routes()->Router<App>{
 }
 
 async fn summary(State(s):State<App>,headers:HeaderMap)->Api{
-    authorize(&s,&headers)?;
+    authorize(&s,&headers,Some(Scope::Summary))?;
     let risk=registry::dashboard_history_summary(&s)?;
     let connection=db(&s)?;
     let total:i64=connection.query_row("SELECT count(*) FROM devices device WHERE device.revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=device.id),'approved')='approved'",[],|row|row.get(0))?;
@@ -83,7 +136,7 @@ struct EventQuery{
 }
 
 async fn events(State(s):State<App>,headers:HeaderMap,Query(query):Query<EventQuery>)->Api{
-    authorize(&s,&headers)?;
+    authorize(&s,&headers,Some(Scope::Events))?;
     let after=query.after_id.unwrap_or(0);
     let limit=query.limit.unwrap_or(100);
     if after<0||!(1..=MAX_EVENTS).contains(&limit){return Err(bad("after_id must be non-negative and limit must be 1..500"))}
@@ -111,7 +164,7 @@ struct DeviceQuery{
 }
 
 async fn devices(State(s):State<App>,headers:HeaderMap,Query(query):Query<DeviceQuery>)->Api{
-    authorize(&s,&headers)?;
+    authorize(&s,&headers,Some(Scope::Devices))?;
     let limit=query.limit.unwrap_or(100);
     if !(1..=MAX_DEVICES).contains(&limit){
         return Err(bad("limit must be 1..500"))
@@ -156,23 +209,23 @@ async fn devices(State(s):State<App>,headers:HeaderMap,Query(query):Query<Device
 }
 
 async fn openapi(State(s):State<App>,headers:HeaderMap)->Api{
-    authorize(&s,&headers)?;
+    authorize(&s,&headers,None)?;
     Ok(Json(json!({
         "openapi":"3.1.0",
         "info":{"title":"Инфраскоп read-only integration API","version":"1"},
         "servers":[{"url":"/"}],
         "security":[{"bearerAuth":[]}],
         "paths":{
-            "/api/v1/integrations/v1/summary":{"get":{"summary":"Current fleet and risk summary","responses":{"200":{"description":"Versioned summary"}}}},
-            "/api/v1/integrations/v1/devices":{"get":{"summary":"Cursor-based active device export","parameters":[
+            "/api/v1/integrations/v1/summary":{"get":{"x-required-scope":"summary","summary":"Current fleet and risk summary","responses":{"401":{"description":"Missing or invalid reader token"},"403":{"description":"Insufficient read scope"},"200":{"description":"Versioned summary"}}}},
+            "/api/v1/integrations/v1/devices":{"get":{"x-required-scope":"devices","summary":"Cursor-based active device export","parameters":[
                 {"name":"after_id","in":"query","schema":{"type":"string","format":"uuid"}},
                 {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":500}}
-            ],"responses":{"200":{"description":"Ascending active device page"}}}},
-            "/api/v1/integrations/v1/events":{"get":{"summary":"Cursor-based audit event export","parameters":[
+            ],"responses":{"401":{"description":"Missing or invalid reader token"},"403":{"description":"Insufficient read scope"},"200":{"description":"Ascending active device page"}}}},
+            "/api/v1/integrations/v1/events":{"get":{"x-required-scope":"events","summary":"Cursor-based audit event export","parameters":[
                 {"name":"after_id","in":"query","schema":{"type":"integer","minimum":0}},
                 {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":500}}
-            ],"responses":{"200":{"description":"Ascending event page"}}}},
-            "/api/v1/integrations/v1/openapi.json":{"get":{"summary":"This contract","responses":{"200":{"description":"OpenAPI document"}}}}
+            ],"responses":{"401":{"description":"Missing or invalid reader token"},"403":{"description":"Insufficient read scope"},"200":{"description":"Ascending event page"}}}},
+            "/api/v1/integrations/v1/openapi.json":{"get":{"summary":"This contract","responses":{"401":{"description":"Missing or invalid reader token"},"200":{"description":"OpenAPI document"}}}}
         },
         "components":{"securitySchemes":{"bearerAuth":{"type":"http","scheme":"bearer"}}}
     })))
@@ -181,6 +234,23 @@ async fn openapi(State(s):State<App>,headers:HeaderMap)->Api{
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    #[test]
+    fn webhook_needs_event_access() {
+        let mut readers = Readers::default();
+        assert!(!readers.can_read_events());
+        assert!(!readers.contains(&[1; 32]));
+        readers.0.push(([1; 32], Scope::Summary));
+        readers.0.push(([2; 32], Scope::Devices));
+        assert!(readers.contains(&[1; 32]));
+        assert!(!readers.can_read_events());
+        for scope in [Scope::Events, Scope::All] {
+            let mut configured = readers.clone();
+            configured.0.push(([3; 32], scope));
+            assert!(configured.can_read_events());
+            assert!(configured.lookup(&[3; 32]) == Some(scope));
+        }
+    }
 
     #[test]
     fn token_validation_is_strict(){
