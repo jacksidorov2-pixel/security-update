@@ -31,7 +31,7 @@ use uuid::Uuid;
 #[path="isec-server/audit_webhook.rs"] mod audit_webhook;
 #[path="isec-server/integration_api.rs"] mod integration_api;
 
-#[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,debian_cache:std::path::PathBuf,debian_sync:vulnerability::SyncState,rhel_cache:std::path::PathBuf,rhel_sync:vulnerability::SyncState,rpm_cache:std::path::PathBuf,rpm_sync:vulnerability::SyncState,apple_cache:std::path::PathBuf,apple_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache,assessment_cache:view_api::AssessmentCache,registry:registry::Registry,risk:risk::StateHandle,integration_readers:integration_api::Readers}
+#[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,debian_cache:std::path::PathBuf,debian_sync:vulnerability::SyncState,rhel_cache:std::path::PathBuf,rhel_sync:vulnerability::SyncState,rpm_cache:std::path::PathBuf,rpm_sync:vulnerability::SyncState,apple_cache:std::path::PathBuf,apple_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache,assessment_cache:view_api::AssessmentCache,registry:registry::Registry,risk:risk::StateHandle,integration_readers:integration_api::Readers,audit_slots:Vec<u8>}
 fn vendor_assessment(s:&App,i:Option<&Inventory>,full:bool)->Value{
     let base=primary_assessment(s,i,full||i.is_some_and(|i|i.platform==Platform::Macos||i.distro_id.as_deref()==Some("fedora")));
     if let Some(i)=i{
@@ -300,6 +300,8 @@ fn operator_routes()->Router<App>{
         .route("/api/v1/admin/devices/{id}/jobs",post(create_job))
         .route("/api/v1/admin/devices/{id}/jobs/{job}/cancel",post(cancel_job))
         .route("/api/v1/admin/audit",get(audit_log))
+        .route("/api/v1/admin/audit-subscriptions",get(audit_webhook::list))
+        .route("/api/v1/admin/audit-subscriptions/{slot}",post(audit_webhook::set_paused))
         .route("/api/v1/admin/vulnerability-feed",get(feed_status).post(feed_refresh))
         .route("/api/v1/admin/risk-feeds",get(risk_status).post(risk_refresh))
         .route("/api/v1/admin/sources",get(sources::list))
@@ -408,10 +410,11 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     let admin=token_env("ISEC_ADMIN_TOKEN")?;
     let integration_readers=integration_api::Readers::load(&admin)?;
     let (agent_tls,portal_tls)=https_listeners().await?;
-    let audit_hook=audit_webhook::configured(&admin,&integration_readers)?;
+    let audit_hooks=audit_webhook::configured(&admin,&integration_readers)?;
     let path=std::env::var("ISEC_DB").unwrap_or_else(|_|"isec.db".into());private_database(&path)?;
     let c=Connection::open(&path)?;initialize(&c)?;apple_retry::initialize(&c)?;
-    if audit_hook.is_some(){audit_webhook::initialize(&c)?;}
+    let audit_slots:Vec<u8>=audit_hooks.iter().map(|(slot,_)|*slot).collect();
+    audit_webhook::initialize(&c,&audit_slots)?;
     let vulnerability_cache=vulnerability::cache_path(std::path::Path::new(&path));
     let enabled=std::env::var("ISEC_VULN_SYNC").as_deref()!=Ok("0");
     let feed_sync=vulnerability::SyncState::new(enabled);
@@ -436,7 +439,7 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     sources::apply(&c,&feed_sync,&debian_sync,&rhel_sync,&rpm_sync,&apple_sync,&risk)?;
     if risk_enabled{tokio::spawn(risk::maintain(risk.clone()));}
     let mattermost=mattermost::Client::from_env()?;
-    let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),debian_cache:debian_cache.clone(),debian_sync:debian_sync.clone(),rhel_cache:rhel_cache.clone(),rhel_sync:rhel_sync.clone(),rpm_cache:rpm_cache.clone(),rpm_sync:rpm_sync.clone(),apple_cache:apple_cache.clone(),apple_sync:apple_sync.clone(),release_dir,install_cache:Default::default(),assessment_cache:Default::default(),registry:Default::default(),risk,integration_readers};
+    let release_dir=std::env::var_os("ISEC_RELEASE_DIR").map(std::path::PathBuf::from).unwrap_or_else(||release::default_dir(std::path::Path::new(&path)));let s=App{db:Arc::new(Mutex::new(c)),admin,vulnerability_cache:vulnerability_cache.clone(),feed_sync:feed_sync.clone(),debian_cache:debian_cache.clone(),debian_sync:debian_sync.clone(),rhel_cache:rhel_cache.clone(),rhel_sync:rhel_sync.clone(),rpm_cache:rpm_cache.clone(),rpm_sync:rpm_sync.clone(),apple_cache:apple_cache.clone(),apple_sync:apple_sync.clone(),release_dir,install_cache:Default::default(),assessment_cache:Default::default(),registry:Default::default(),risk,integration_readers,audit_slots};
     if enabled{tokio::spawn(vulnerability::maintain(vulnerability_cache,feed_sync));}
     if debian_enabled{tokio::spawn(debian::maintain(debian_cache,debian_sync));}
     if rhel_enabled{let app=s.clone();tokio::spawn(rhel_vex::maintain(rhel_cache,rhel_sync,move||{
@@ -456,7 +459,7 @@ async fn main()->Result<(),Box<dyn std::error::Error>>{
     tokio::spawn(dashboard_events::maintain(s.clone()));
     tokio::spawn(dashboard_history::maintain(s.clone()));
     tokio::spawn(policy::maintain(s.clone()));
-    if let Some(hook)=audit_hook{tokio::spawn(audit_webhook::maintain(s.clone(),hook));}
+    for (slot,hook) in audit_hooks{tokio::spawn(audit_webhook::maintain(s.clone(),slot,hook));}
     tokio::spawn(apple_retry::maintain(s.clone(),mattermost));
     let listener=tokio::net::TcpListener::bind(listen).await?;
     println!("ISEC Update Center http://{listen} (operator loopback only)");
