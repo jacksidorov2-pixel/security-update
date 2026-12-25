@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Read-only integration API authentication, bounded export and cursor behavior."""
-import json, os, socket, subprocess, tempfile, time, urllib.error, urllib.request
+import json, os, socket, sqlite3, subprocess, tempfile, time, urllib.error, urllib.request
 from pathlib import Path
 
 admin='a'*64
@@ -76,6 +76,30 @@ with tempfile.TemporaryDirectory() as work:
         call('/api/v1/integrations/v1/devices?after_id=not-a-uuid',integration,status=400)
         call('/api/v1/integrations/v1/devices?limit=501',integration,status=400)
         call('/api/v1/integrations/v1/devices',integration,{},status=405,method='POST')
+
+        path='/api/v1/integrations/v1/devices'
+        call(path,status=401)
+        call(path,admin,status=401)
+        call(path+'?limit=0',integration,status=400)
+        # Fixed UUIDs make the lexical cursor boundary deterministic across runs.
+        ids=[f'{prefix}0000000-0000-4000-8000-000000000001' for prefix in 'Aabcdef']
+        with sqlite3.connect(env['ISEC_DB']) as db:
+            db.execute('UPDATE devices SET revoked=1 WHERE id=?',(created['device_id'],))
+            db.executemany("INSERT INTO devices(id,label,platform,token_hash,created_at) VALUES(?,?,'linux',randomblob(32),1)",
+                           [(uid,'fixture-'+uid[0]) for uid in ids])
+            db.execute("INSERT INTO enrollment_keys(id,label,token_hash,created_at,expires_at,max_uses) VALUES('key','fixture',randomblob(32),1,2,1)")
+            db.execute("INSERT INTO enrollments(device_id,key_id,state,metadata_json) VALUES(?,'key','pending','{}')",(ids[3],))
+            db.execute('UPDATE devices SET archived_at=2 WHERE id=?',(ids[4],))
+            db.execute('UPDATE devices SET revoked=1 WHERE id=?',(ids[5],))
+        db.close()
+        page=call(path+'?limit=1',integration)
+        assert page['has_more'] and page['next_cursor']==ids[0]
+        page=call(path+'?limit=2&after_id='+page['next_cursor'],integration)
+        assert [row['id'] for row in page['items']]==ids[1:3] and page['has_more']
+        for cursor in (page['next_cursor'],ids[2].upper(),ids[2].replace('-','')):
+            last=call(path+'?limit=500&after_id='+cursor,integration)
+            assert [row['id'] for row in last['items']]==[ids[6]]
+            assert not last['has_more'] and last['next_cursor']==ids[6]
 
         first=call('/api/v1/integrations/v1/events?after_id=0&limit=1',integration)
         assert first['schema_version']==1 and len(first['items'])==1

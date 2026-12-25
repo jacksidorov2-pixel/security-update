@@ -112,12 +112,22 @@ struct DeviceQuery{
 
 async fn devices(State(s):State<App>,headers:HeaderMap,Query(query):Query<DeviceQuery>)->Api{
     authorize(&s,&headers)?;
-    let after=query.after_id.unwrap_or_default();
     let limit=query.limit.unwrap_or(100);
-    if (!after.is_empty()&&Uuid::parse_str(&after).is_err())||!(1..=MAX_DEVICES).contains(&limit){
-        return Err(bad("after_id must be an empty cursor or UUID and limit must be 1..500"))
+    if !(1..=MAX_DEVICES).contains(&limit){
+        return Err(bad("limit must be 1..500"))
     }
     let connection=db(&s)?;
+    let mut after=query.after_id.unwrap_or_default();
+    if !after.is_empty(){
+        let canonical=Uuid::parse_str(&after).map_err(|_|bad("invalid device cursor"))?.to_string();
+        // Preserve exact cursors for older enrollments that stored the original UUID text.
+        // Otherwise compare normalized UUIDs so case changes cannot replay a page.
+        if after!=canonical && !connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1)",[&after],|row|row.get::<_,bool>(0)
+        )?{
+            after=canonical;
+        }
+    }
     let mut statement=connection.prepare("SELECT device.id,device.label,device.platform,device.created_at,device.last_seen,device.inventory_at,json_extract(summary.summary_json,'$.hostname'),json_extract(summary.summary_json,'$.os_version'),json_extract(summary.summary_json,'$.agent_version'),COALESCE(role.override_role,json_extract(role.automatic_json,'$.role'),'unknown'),COALESCE(role.environment,json_extract(role.automatic_json,'$.environment')),COALESCE(json_extract(role.automatic_json,'$.arch'),json_extract(summary.summary_json,'$.arch')),device.inventory_revision FROM devices device LEFT JOIN device_inventory_summary summary ON summary.device_id=device.id LEFT JOIN device_roles role ON role.device_id=device.id WHERE device.id>?1 AND device.revoked=0 AND device.archived_at IS NULL AND COALESCE((SELECT state FROM enrollments WHERE device_id=device.id),'approved')='approved' ORDER BY device.id LIMIT ?2")?;
     let generated_at=now();
     let mut rows=statement.query_map(params![after,limit+1],|row|{
