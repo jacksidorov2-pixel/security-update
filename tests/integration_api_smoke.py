@@ -24,6 +24,14 @@ with tempfile.TemporaryDirectory() as work:
         ISEC_RISK_SYNC='0',
         ISEC_APPLE_SYNC='0')
     env.pop('ISEC_AUDIT_WEBHOOK_FILE',None)
+    scoped={}
+    for route,letter in zip(('summary','events','devices'),'cde'):
+        p=root/(route+'.token')
+        p.write_text(letter*64+'\n')
+        p.chmod(0o600)
+        name='ISEC_INTEGRATION_'+route.upper()+'_TOKEN_FILE'
+        env.pop(name,None)
+        scoped[route]=(name,str(p),letter*64)
     hook=root/'hook'
     hook.write_text('https://n8n.example/webhook/private-test-path\n'+integration+'\n')
     hook.chmod(0o600)
@@ -31,6 +39,35 @@ with tempfile.TemporaryDirectory() as work:
                             capture_output=True,text=True,timeout=10)
     assert rejected.returncode!=0 and 'separate 64 hex' in rejected.stderr
     assert integration not in rejected.stderr and 'private-test-path' not in rejected.stderr
+    def refuse(settings,reason):
+        result=subprocess.run(['target/debug/isec-server'],env=settings,
+                              capture_output=True,text=True,timeout=10)
+        assert result.returncode!=0 and reason in result.stderr
+        assert all(secret not in result.stderr for secret in
+                   [admin,integration,'private-test-path']+[v[2] for v in scoped.values()])
+
+    summary_name,summary_file,summary_key=scoped['summary']
+    events_name,events_file,events_key=scoped['events']
+    limited=env.copy()
+    del limited['ISEC_INTEGRATION_TOKEN_FILE']
+    limited[summary_name]=summary_file
+    refuse(dict(limited,ISEC_AUDIT_WEBHOOK_FILE=str(hook)),'requires an events reader')
+    refuse({**limited,events_name:summary_file},'must be distinct')
+    refuse({**env,summary_name:str(token_file)},'must be distinct')
+    conflict=root/'conflict'
+    conflict.write_text(admin)
+    conflict.chmod(0o600)
+    refuse({**env,events_name:str(conflict)},'must differ from the administrator')
+    conflict.chmod(0o660)
+    refuse({**env,events_name:str(conflict)},'group write')
+    link=root/'link'
+    link.symlink_to(summary_file)
+    refuse({**env,events_name:str(link)},'not a symlink')
+    limited[events_name]=events_file
+    hook.write_text('https://n8n.example/webhook/private-test-path\n'+summary_key+'\n')
+    refuse(dict(limited,ISEC_AUDIT_WEBHOOK_FILE=str(hook)),'separate 64 hex')
+    for name,p,_ in scoped.values():
+        env[name]=p
     process=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
 
     def call(path,token=None,body=None,status=200,method=None):
@@ -64,7 +101,7 @@ with tempfile.TemporaryDirectory() as work:
 
         summary=call('/api/v1/integrations/v1/summary',integration)
         assert summary['schema_version']==1
-        assert summary['server_version']=='0.9.15'
+        assert summary['server_version']=='0.9.16'
         assert summary['fleet']['approved']==1
         assert summary['fleet']['platforms']=={'linux':1}
         assert summary['fleet']['roles']=={'unknown':1}
@@ -127,6 +164,16 @@ with tempfile.TemporaryDirectory() as work:
             '/api/v1/integrations/v1/events',
             '/api/v1/integrations/v1/devices',
             '/api/v1/integrations/v1/openapi.json'}
+        prefix='/api/v1/integrations/v1/'
+        for route,(_,_,key) in scoped.items():
+            call('/api/v1/admin/devices',key,status=401)
+            spec=call(prefix+'openapi.json',key)
+            for target in scoped:
+                op=spec['paths'][prefix+target]['get']
+                assert op['x-required-scope']==target and '403' in op['responses']
+                reply=call(prefix+target,key,status=200 if target==route else 403)
+                if target!=route:assert reply=={'error':'integration scope required'}
+            call(prefix+route,key,{},status=405,method='POST')
         print('PASS: separate read-only token, bounded summary/events/device export, cursors and authenticated OpenAPI')
     finally:
         process.terminate()
@@ -135,3 +182,31 @@ with tempfile.TemporaryDirectory() as work:
             process.kill();process.wait()
         stderr=process.stderr.read()
         assert integration not in stderr and admin not in stderr
+
+    # Restart without the legacy reader. An events token suffices for the webhook.
+    # This fixture never connects to a real receiver.
+    hook.write_text('https://127.0.0.1:1/fixture\n'+'f'*64+'\n')
+    limited['ISEC_AUDIT_WEBHOOK_FILE']=str(hook)
+    process=subprocess.Popen(['target/debug/isec-server'],env=limited,stdout=subprocess.DEVNULL,
+                             stderr=subprocess.PIPE,text=True)
+    try:
+        for _ in range(100):
+            try:
+                if call('/healthz')['status']=='ok':break
+            except OSError:
+                time.sleep(.1)
+        else:
+            raise AssertionError('scoped-only startup failed')
+        call(prefix+'events',events_key)
+        call(prefix+'events',integration,status=401)
+        call(prefix+'devices',scoped['devices'][2],status=401)
+        call(prefix+'events',summary_key,status=403)
+        call(prefix+'summary','f'*64,status=401)
+        print('PASS: scoped readers, key separation, legacy removal and events webhook')
+    finally:
+        process.terminate()
+        try:process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill();process.wait()
+        stderr=process.stderr.read()
+        assert all(key not in stderr for key in (summary_key,events_key,'f'*64))
