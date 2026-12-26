@@ -34,10 +34,25 @@ use uuid::Uuid;
 #[derive(Clone)]struct App{db:Arc<Mutex<Connection>>,admin:[u8;32],vulnerability_cache:std::path::PathBuf,feed_sync:vulnerability::SyncState,debian_cache:std::path::PathBuf,debian_sync:vulnerability::SyncState,rhel_cache:std::path::PathBuf,rhel_sync:vulnerability::SyncState,rpm_cache:std::path::PathBuf,rpm_sync:vulnerability::SyncState,apple_cache:std::path::PathBuf,apple_sync:vulnerability::SyncState,release_dir:std::path::PathBuf,install_cache:install_api::InstallCache,assessment_cache:view_api::AssessmentCache,registry:registry::Registry,risk:risk::StateHandle,integration_readers:integration_api::Readers,audit_slots:Vec<u8>}
 fn vendor_assessment(s:&App,i:Option<&Inventory>,full:bool)->Value{
     let base=primary_assessment(s,i,full||i.is_some_and(|i|i.platform==Platform::Macos||i.distro_id.as_deref()==Some("fedora")));
-    if let Some(i)=i{
-        return if i.platform==Platform::Macos||i.distro_id.as_deref()==Some("fedora"){app_cve::merge(&s.risk.path,i,base)}else{base};
+    let mut result = match i {
+        Some(inv) if inv.platform == Platform::Macos || inv.distro_id.as_deref() == Some("fedora") => {
+            app_cve::merge(&s.risk.path, inv, base)
+        }
+        _ => base,
+    };
+    // Empty local DNF results cannot stand in for unavailable updateinfo.
+    // Apply this after supplemental matching so positive evidence survives
+    // and an empty NVD match cannot turn unknown coverage back into zero.
+    if result["coverage"] == "available_advisories"
+        && result["central_status"] == "feed_unavailable"
+        && result["cve_count"].as_u64() == Some(0)
+    {
+        result["status"] = json!("feed_unavailable");
+        for key in ["total", "cve_count", "critical", "high", "review_cves", "review_total"] {
+            result[key] = Value::Null;
+        }
     }
-    base
+    result
 }
 fn primary_assessment(s:&App,i:Option<&Inventory>,full:bool)->Value{
     if let Some(i)=i.filter(|i|i.platform==Platform::Macos){return apple_advisory::assess(&s.apple_cache,i,if full{usize::MAX}else{2000})}

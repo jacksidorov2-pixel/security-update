@@ -47,12 +47,14 @@ with tempfile.TemporaryDirectory() as work:
         sources=[dict(source=s,state='ok',detail='fixture') for s in ('rpm','rpm_updates','rpm_advisories')],
         rpm_advisory_at=int(time.time()),rpm_advisories=[a,dict(a,cve='CVE-2026-1235',repo='third-party'),
             dict(a,cve='CVE-2026-1236',name='demo.i686'),dict(a,cve='CVE-2026-1237',name='kernel-core.x86_64',fixed='0:8-1')],reboot_required=None)
-    try:
+    def wait_ready():
         for _ in range(60):
             try:
                 if call('/healthz')['status']=='ok':break
             except OSError:time.sleep(.1)
         else:raise AssertionError('server not started')
+    try:
+        wait_ready()
         _,_,d=device('Fedora',raw)
         found=call(d+'/view/vulnerabilities')['assessment']
         assert found['status']=='partial' and found['cve_count']==1 and found['high']==1,found
@@ -140,5 +142,107 @@ with tempfile.TemporaryDirectory() as work:
         assert m['interval_hours']==24 and len(m['metadata']['scopes'])==2
         print('PASS: central RPM review, exact scope and EVR, deduplication, stale snapshot, candidate repository display, no CVE approval')
         print('PASS: RPM partial CVE assessment, exact EVR and architecture, no cross-distro or untrusted fix approval')
+        # Frozen Fedora 43 snapshot, no new agent requests after registration.
+        then=int(time.time())-8*86400
+        offline=dict(current,os_version='Fedora 43',distro_version='43',
+            packages=[dict(current['packages'][0],version='1:1-1.fc43')],
+            available=[],rpm_advisories=[],rpm_advisory_at=then,rpm_candidate_origins=[])
+        feed=Path(env['ISEC_DB']+'.rpm-updateinfo.sqlite')
+        scope='fedora/43/x86_64'
+        marker='CVE-2026-4311'
+        def publish(fixed,preserve=False):
+            tmp=feed.with_suffix('.next')
+            stat=feed.stat()
+            tmp.write_bytes(feed.read_bytes())
+            with sqlite3.connect(tmp) as db:
+                db.execute("INSERT OR REPLACE INTO scopes VALUES(?,?,1)",(scope,int(time.time())))
+                db.execute("DELETE FROM entries WHERE scope=?",(scope,))
+                db.execute("INSERT INTO entries VALUES(?,?,?,?,?,?)",(scope,'demo.x86_64',marker,fixed,'high','updates'))
+            db.close()
+            if preserve:
+                assert tmp.stat().st_size==stat.st_size
+                os.utime(tmp,ns=(stat.st_atime_ns,stat.st_mtime_ns))
+            tmp.replace(feed)
+            if preserve:
+                assert feed.stat().st_mtime_ns==stat.st_mtime_ns
+        def card():
+            return call(url+'/view/vulnerabilities')['assessment']
+        publish('1:1-1.fc43')
+        reg,_,url=device('Offline Fedora 43',offline)
+        did=reg['device_id']
+        with sqlite3.connect(env['ISEC_DB']) as db:
+            db.execute("UPDATE devices SET last_seen=?,inventory_at=? WHERE id=?",(then,then,did))
+        def snapshot():
+            with sqlite3.connect(env['ISEC_DB']) as db:
+                return db.execute("SELECT last_seen,inventory_at,inventory_revision,inventory_json FROM devices WHERE id=?",(did,)).fetchone()
+        frozen=snapshot()
+        assert frozen[:2]==(then,then)
+        def verify(stage,expected):
+            start=time.monotonic()
+            while True:
+                listing=call(ap+'/vulnerabilities')
+                device_row=next(x for x in call(ap+'/devices')['devices'] if x['id']==did)
+                counts=device_row['cve']
+                assessment=card()
+                matches=[x for x in listing['items'] if x['cve']==marker]
+                actual=[x['cve'] for x in assessment['items']]
+                elapsed=time.monotonic()-start
+                if (listing['indexing']==0 and not counts.get('refreshing') and
+                        counts.get('total')==len(expected)==len(matches) and actual==expected):
+                    break
+                assert elapsed<20,(stage,'missing',set(expected)-set(actual),'extra',set(actual)-set(expected),
+                                   'registry',len(matches),'counts',counts,'elapsed',elapsed)
+                time.sleep(.25)
+            assert snapshot()==frozen
+            assert counts['status']==assessment['native_status']=='stale' and counts['fetched_at']==then
+            assert assessment['central_status']=='ready' and assessment['central_feed']['fresh']
+            assert assessment['central_feed']['scope']==scope and assessment['central_feed']['checked_at']>then
+            assert counts['review_cves']==assessment['cve_count']==len(expected)
+            if expected:
+                assert matches[0]['review_devices']==1 and matches[0]['fixable_devices']==0
+                detail=call(ap+'/vulnerabilities/'+marker)
+                assert [x['device_id'] for x in detail['devices']]==[did]
+                assert detail['devices'][0]['inventory_at']==then and not detail['devices'][0]['updates']
+                assert call(ap+'/vulnerabilities/'+marker+'/approve',body={})['created']==0
+            print(f'PASS: offline Fedora 43 {stage}, missing=0 extra=0 native=stale central=fresh elapsed={elapsed:.3f}s')
+            return listing['unique_cves'],listing['affected']
+        baseline=verify('at fixed boundary',[])
+        # Replacing a file atomically can preserve both its length and mtime.
+        publish('1:2-1.fc43',True)
+        changed=verify('changed boundary',[marker])
+        assert changed==(baseline[0]+1,baseline[1]+1)
+        publish('1:2-1.fc43',True)
+        assert verify('reimport',[marker])==changed
+        p.terminate()
+        p.wait(timeout=10)
+        p=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL)
+        wait_ready()
+        assert verify('restart',[marker])==changed
+
+        # No central source and no native findings is unknown, not zero.
+        backup=feed.with_suffix('.offline')
+        feed.rename(backup)
+        unavailable=card()
+        assert unavailable['central_status']=='feed_unavailable' and unavailable['native_status']=='stale'
+        assert unavailable['status']=='feed_unavailable'
+        assert all(unavailable.get(k) is None for k in ('cve_count','total','critical','high'))
+        # A known native advisory must survive the very same outage.
+        known=call(central+'/view/vulnerabilities')['assessment']
+        assert known['central_status']=='feed_unavailable' and known['cve_count']==1
+        assert [x['cve'] for x in known['items']]==[a['cve']]
+        for _ in range(80):
+            counts=next(x for x in call(ap+'/devices')['devices'] if x['id']==did)['cve']
+            if counts['status']=='feed_unavailable' and not counts.get('refreshing'):break
+            time.sleep(.25)
+        else:raise AssertionError(counts)
+        assert counts['total'] is None and counts['fetched_at']==then
+        assert snapshot()==frozen
+        print('PASS: offline Fedora 43 unavailable feed, unknown totals, native evidence preserved')
+        backup.rename(feed)
+        assert verify('restore',[marker])==changed
+        publish('1:1-1.fc43',True)
+        assert verify('corrected boundary',[])==baseline
+        with sqlite3.connect(env['ISEC_DB']) as db:
+            assert not db.execute("SELECT 1 FROM patch_assignments WHERE device_id=?",(did,)).fetchone()
     finally:
         p.terminate();p.wait(timeout=10)
