@@ -47,12 +47,14 @@ with tempfile.TemporaryDirectory() as work:
         sources=[dict(source=s,state='ok',detail='fixture') for s in ('rpm','rpm_updates','rpm_advisories')],
         rpm_advisory_at=int(time.time()),rpm_advisories=[a,dict(a,cve='CVE-2026-1235',repo='third-party'),
             dict(a,cve='CVE-2026-1236',name='demo.i686'),dict(a,cve='CVE-2026-1237',name='kernel-core.x86_64',fixed='0:8-1')],reboot_required=None)
-    try:
+    def wait_ready():
         for _ in range(60):
             try:
                 if call('/healthz')['status']=='ok':break
             except OSError:time.sleep(.1)
         else:raise AssertionError('server not started')
+    try:
+        wait_ready()
         _,_,d=device('Fedora',raw)
         found=call(d+'/view/vulnerabilities')['assessment']
         assert found['status']=='partial' and found['cve_count']==1 and found['high']==1,found
@@ -211,6 +213,33 @@ with tempfile.TemporaryDirectory() as work:
         assert changed==(baseline[0]+1,baseline[1]+1)
         publish('1:2-1.fc43',True)
         assert verify('reimport',[marker])==changed
+        p.terminate()
+        p.wait(timeout=10)
+        p=subprocess.Popen(['target/debug/isec-server'],env=env,stdout=subprocess.DEVNULL)
+        wait_ready()
+        assert verify('restart',[marker])==changed
+
+        # No central source and no native findings is unknown, not zero.
+        backup=feed.with_suffix('.offline')
+        feed.rename(backup)
+        unavailable=card()
+        assert unavailable['central_status']=='feed_unavailable' and unavailable['native_status']=='stale'
+        assert unavailable['status']=='feed_unavailable'
+        assert all(unavailable.get(k) is None for k in ('cve_count','total','critical','high'))
+        # A known native advisory must survive the very same outage.
+        known=call(central+'/view/vulnerabilities')['assessment']
+        assert known['central_status']=='feed_unavailable' and known['cve_count']==1
+        assert [x['cve'] for x in known['items']]==[a['cve']]
+        for _ in range(80):
+            counts=next(x for x in call(ap+'/devices')['devices'] if x['id']==did)['cve']
+            if counts['status']=='feed_unavailable' and not counts.get('refreshing'):break
+            time.sleep(.25)
+        else:raise AssertionError(counts)
+        assert counts['total'] is None and counts['fetched_at']==then
+        assert snapshot()==frozen
+        print('PASS: offline Fedora 43 unavailable feed, unknown totals, native evidence preserved')
+        backup.rename(feed)
+        assert verify('restore',[marker])==changed
         publish('1:1-1.fc43',True)
         assert verify('corrected boundary',[])==baseline
         with sqlite3.connect(env['ISEC_DB']) as db:
