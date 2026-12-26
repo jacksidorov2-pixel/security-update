@@ -24,6 +24,9 @@ with tempfile.TemporaryDirectory() as work:
         ISEC_RISK_SYNC='0',
         ISEC_APPLE_SYNC='0')
     env.pop('ISEC_AUDIT_WEBHOOK_FILE',None)
+    for slot in range(2,17):
+        env.pop(f'ISEC_AUDIT_WEBHOOK_{slot}_FILE',None)
+    subscriptions='/api/v1/admin/audit-subscriptions'
     scoped={}
     for route,letter in zip(('summary','events','devices'),'cde'):
         p=root/(route+'.token')
@@ -96,12 +99,14 @@ with tempfile.TemporaryDirectory() as work:
         call('/api/v1/integrations/v1/summary',status=401)
         call('/api/v1/integrations/v1/summary',admin,status=401)
         call('/api/v1/admin/devices',integration,status=401)
+        assert call(subscriptions,admin)=={'items':[]}
+        call(subscriptions+'/1',admin,{'paused':True},status=404)
         created=call('/api/v1/admin/devices',admin,{'label':'n8n-fixture','platform':'linux'})
         assert created['device_id']
 
         summary=call('/api/v1/integrations/v1/summary',integration)
         assert summary['schema_version']==1
-        assert summary['server_version']=='0.9.16'
+        assert summary['server_version']=='0.9.17'
         assert summary['fleet']['approved']==1
         assert summary['fleet']['platforms']=={'linux':1}
         assert summary['fleet']['roles']=={'unknown':1}
@@ -187,6 +192,14 @@ with tempfile.TemporaryDirectory() as work:
     # This fixture never connects to a real receiver.
     hook.write_text('https://127.0.0.1:1/fixture\n'+'f'*64+'\n')
     limited['ISEC_AUDIT_WEBHOOK_FILE']=str(hook)
+    second=root/'second'
+    second.write_text('https://127.0.0.1:1/other\n'+'f'*64+'\n')
+    second.chmod(0o600)
+    limited['ISEC_AUDIT_WEBHOOK_16_FILE']=str(second)
+    refuse(limited,'duplicate audit webhook')
+    second.write_text('https://127.0.0.1:1/fixture\n'+'9'*64+'\n')
+    refuse(limited,'duplicate audit webhook')
+    second.write_text('https://127.0.0.1:1/other\n'+'9'*64+'\n')
     process=subprocess.Popen(['target/debug/isec-server'],env=limited,stdout=subprocess.DEVNULL,
                              stderr=subprocess.PIPE,text=True)
     try:
@@ -202,6 +215,24 @@ with tempfile.TemporaryDirectory() as work:
         call(prefix+'devices',scoped['devices'][2],status=401)
         call(prefix+'events',summary_key,status=403)
         call(prefix+'summary','f'*64,status=401)
+        for token in (None,events_key,summary_key,integration):
+            call(subscriptions,token,status=401)
+            call(subscriptions+'/16',token,{'paused':True},status=401)
+        call(subscriptions+'/2',admin,{'paused':True},status=404)
+        items=call(subscriptions,admin)['items']
+        assert [x['slot'] for x in items]==[1,16]
+        assert all(set(x)=={'slot','paused','delivered','pending','failures','next_try'} for x in items)
+        assert not any(x['paused'] for x in items)
+        for paused in (True,False):
+            for changed in (True,False):
+                result=call(subscriptions+'/16',admin,{'paused':paused})
+                assert result=={'slot':16,'paused':paused,'changed':changed}
+                assert [x['paused'] for x in call(subscriptions,admin)['items']]==[False,paused]
+        with sqlite3.connect(env['ISEC_DB']) as conn:
+            rows=conn.execute("SELECT action,detail FROM audit WHERE action LIKE 'audit_subscription_%' ORDER BY id").fetchall()
+            assert rows==[('audit_subscription_paused','slot=16'),('audit_subscription_resumed','slot=16')]
+        conn.close()
+        print('PASS: subscription isolation, admin-only control, idempotent audit')
         print('PASS: scoped readers, key separation, legacy removal and events webhook')
     finally:
         process.terminate()
@@ -209,4 +240,4 @@ with tempfile.TemporaryDirectory() as work:
         except subprocess.TimeoutExpired:
             process.kill();process.wait()
         stderr=process.stderr.read()
-        assert all(key not in stderr for key in (summary_key,events_key,'f'*64))
+        assert all(key not in stderr for key in (summary_key,events_key,'f'*64,'9'*64,'127.0.0.1:1/other'))
