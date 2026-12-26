@@ -106,7 +106,7 @@ with tempfile.TemporaryDirectory() as work:
 
         summary=call('/api/v1/integrations/v1/summary',integration)
         assert summary['schema_version']==1
-        assert summary['server_version']=='0.9.17'
+        assert summary['server_version']=='0.9.18'
         assert summary['fleet']['approved']==1
         assert summary['fleet']['platforms']=={'linux':1}
         assert summary['fleet']['roles']=={'unknown':1}
