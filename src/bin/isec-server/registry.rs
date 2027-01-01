@@ -3,9 +3,27 @@ use super::*;
 use axum::extract::Query;
 use isec_update_center::patch::{self,Plan,Update,PatchSource};
 use std::{cmp::Ordering,time::SystemTime};
-#[derive(Clone,PartialEq,Eq)]struct FileStamp{modified:SystemTime,size:u64}
+#[derive(Clone,PartialEq,Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    size: u64,
+    // Atomic replacements can preserve mtime and size. Include the file
+    // identity and change time from the same stat, without reading the feed.
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
 #[derive(Clone,Default,PartialEq,Eq)]pub(super) struct FeedStamp{canonical:Option<FileStamp>,debian:Option<FileStamp>,rhel:Option<FileStamp>,rpm:Option<FileStamp>,apple:Option<FileStamp>,nvd_app:Option<i64>}
-fn file_stamp(path:&std::path::Path)->Option<FileStamp>{let m=std::fs::metadata(path).ok()?;Some(FileStamp{modified:m.modified().ok()?,size:m.len()})}
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        modified: m.modified().ok()?,
+        size: m.len(),
+        #[cfg(unix)]
+        identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+    })
+}
 pub(super) fn stamp(s:&App)->Option<FeedStamp>{let canonical=file_stamp(&s.vulnerability_cache);let debian=file_stamp(&s.debian_cache);let rhel=file_stamp(&s.rhel_cache);let rpm=file_stamp(&s.rpm_cache);let apple=file_stamp(&s.apple_cache);let nvd_app=risk::app_generation(&s.risk.path);if nvd_app.is_none()&&apple.is_none()&&canonical.is_none()&&debian.is_none()&&rhel.is_none()&&rpm.is_none(){None}else{Some(FeedStamp{canonical,debian,rhel,rpm,apple,nvd_app})}}
 // A change to NVD must not invalidate Ubuntu/Debian vendor assessments or
 // their policy evidence. Only each platform's actual inputs are relevant.
