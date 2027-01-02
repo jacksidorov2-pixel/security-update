@@ -130,7 +130,30 @@ fn reference_cves(r:Reference,scope:&Scope)->Vec<String>{
 #[derive(Deserialize)]struct Collection{module:Option<serde::de::IgnoredAny>,#[serde(rename="package",default)]packages:Vec<Rpm>}
 #[derive(Deserialize)]struct Rpm{#[serde(rename="@name")]name:String,#[serde(rename="@arch")]arch:String,#[serde(rename="@epoch",default)]epoch:String,#[serde(rename="@version")]version:String,#[serde(rename="@release")]release:String}
 
-fn parse(raw:&[u8],scope:&Scope,repo:&str)->Result<BTreeSet<RpmAdvisory>,Error>{
+// Count each update exactly once by its first exclusion or acceptance.
+// Package exclusions use a separate unit and only cover eligible updates.
+#[derive(Default, serde::Serialize, Deserialize)]
+struct ImportReport {
+    repository: String,
+    updates: usize,
+    non_security: usize,
+    wrong_vendor_or_status: usize,
+    no_supported_cve: usize,
+    no_eligible_package: usize,
+    accepted: usize,
+    modular_packages: usize,
+    wrong_arch: usize,
+    invalid_package_or_release: usize,
+    records: usize,
+}
+
+#[derive(Default)]
+struct Snapshot {
+    rows: BTreeSet<RpmAdvisory>,
+    reports: Vec<ImportReport>,
+}
+
+fn parse(raw:&[u8],scope:&Scope,repo:&str)->Result<Snapshot,Error>{
     let mut reader=quick_xml::Reader::from_reader(raw);
     loop{use quick_xml::events::Event;match reader.read_event()?{
         Event::Start(e) if e.local_name().as_ref()==b"updates"=>break,
@@ -141,26 +164,62 @@ fn parse(raw:&[u8],scope:&Scope,repo:&str)->Result<BTreeSet<RpmAdvisory>,Error>{
     let doc:Updates=quick_xml::de::from_reader(raw)?;
     let prefix=match scope.vendor.as_str(){"fedora"=>"FEDORA-","rocky"=>"RLSA-","almalinux"=>"ALSA-",_=>return Err("unsupported vendor".into())};
     let mut out=BTreeSet::new();
+    let mut report = ImportReport {
+        repository: repo.to_owned(),
+        updates: doc.updates.len(),
+        ..Default::default()
+    };
     for a in doc.updates{
-        if a.kind!="security"||!a.id.starts_with(prefix)||!matches!(a.status.as_str(),"stable"|"final"){continue}
+        if a.kind != "security" {
+            report.non_security += 1;
+            continue;
+        }
+        if !a.id.starts_with(prefix) || !matches!(a.status.as_str(), "stable" | "final") {
+            report.wrong_vendor_or_status += 1;
+            continue;
+        }
         let sev=match a.severity.trim().to_ascii_lowercase().as_str(){"critical"=>"critical","important"|"high"=>"high","moderate"|"medium"=>"medium","low"=>"low",_=>"unknown"};
         let cves=a.references.into_iter().flat_map(|x|x.rows).flat_map(|r|reference_cves(r,scope)).collect::<BTreeSet<_>>();
-        if cves.is_empty(){continue}
+        if cves.is_empty() {
+            report.no_supported_cve += 1;
+            continue;
+        }
+        let mut eligible = false;
         for c in a.pkglist.into_iter().flat_map(|x|x.collections){
-            if c.module.is_some(){continue}
+            if c.module.is_some() {
+                report.modular_packages += c.packages.len();
+                continue;
+            }
             for p in c.packages{
-                if !matches!(p.arch.as_str(),"noarch"|"i686")&&p.arch!=scope.arch||p.arch=="i686"&&scope.arch!="x86_64"{continue}
+                if !matches!(p.arch.as_str(),"noarch"|"i686")&&p.arch!=scope.arch||p.arch=="i686"&&scope.arch!="x86_64" {
+                    report.wrong_arch += 1;
+                    continue;
+                }
                 let name=format!("{}.{}",p.name,p.arch);
-                let Some(fixed)=patch::normalize_evr(&format!("{}:{}-{}",if p.epoch.is_empty(){"0"}else{&p.epoch},p.version,p.release))else{continue};
-                if !patch::rpm_name(&name)||!ordinary_release(&fixed,&scope.vendor,&scope.release){continue}
+                let Some(fixed)=patch::normalize_evr(&format!("{}:{}-{}",if p.epoch.is_empty(){"0"}else{&p.epoch},p.version,p.release))else{
+                    report.invalid_package_or_release += 1;
+                    continue;
+                };
+                if !patch::rpm_name(&name)||!ordinary_release(&fixed,&scope.vendor,&scope.release){
+                    report.invalid_package_or_release += 1;
+                    continue;
+                }
+                // An advisory can be eligible even when its rows are duplicates.
+                eligible = true;
                 for id in &cves{
                     out.insert(RpmAdvisory{cve:id.clone(),name:name.clone(),fixed:fixed.clone(),severity:sev.into(),repo:repo.into()});
                     if out.len()>MAX_ROWS{return Err("updateinfo row limit exceeded".into())}
                 }
             }
         }
+        if eligible {
+            report.accepted += 1;
+        } else {
+            report.no_eligible_package += 1;
+        }
     }
-    Ok(out)
+    report.records = out.len();
+    Ok(Snapshot { rows: out, reports: vec![report] })
 }
 async fn download(client:&reqwest::Client,url:&str,max:usize,state:&SyncState)->Result<Vec<u8>,Error>{
     let mut response=client.get(url).send().await?.error_for_status()?;
@@ -171,33 +230,45 @@ async fn download(client:&reqwest::Client,url:&str,max:usize,state:&SyncState)->
         data.extend_from_slice(&chunk);state.progress(data.len() as u64,total);
     }Ok(data)
 }
-async fn fetch(scope:Scope,state:&SyncState)->Result<BTreeSet<RpmAdvisory>,Error>{
+async fn fetch(scope:Scope,state:&SyncState)->Result<Snapshot,Error>{
     // Fixed official HTTPS origins. Never follow redirects to arbitrary
     // endpoints, and never fetch paths supplied by an inventory.
     let client=reqwest::Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(240)).build()?;
-    let mut rows=BTreeSet::new();
+    let mut snapshot = Snapshot::default();
     for (repo,base) in scope.repositories(){
         let raw=download(&client,&format!("{base}repodata/repomd.xml"),MAX_REPOMD,state).await?;
         let e=manifest(&raw)?;
         let compressed=download(&client,&format!("{base}{}",e.location.href),MAX_DOWNLOAD,state).await?;
         let s=scope.clone();
         let data=tokio::task::spawn_blocking(move||{let xml=unpack(&compressed,&e)?;parse(&xml,&s,repo)}).await??;
-        rows.extend(data);if rows.len()>MAX_ROWS{return Err("scope row limit exceeded".into())}
+        snapshot.rows.extend(data.rows);
+        snapshot.reports.extend(data.reports);
+        if snapshot.rows.len()>MAX_ROWS{return Err("scope row limit exceeded".into())}
     }
-    if rows.is_empty(){return Err("no supported security advisory rows in scope".into())}Ok(rows)
+    if snapshot.rows.is_empty(){return Err("no supported security advisory rows in scope".into())}Ok(snapshot)
 }
 fn open(path:&Path)->rusqlite::Result<Connection>{
     let c=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_ONLY)?;c.busy_timeout(Duration::from_secs(5))?;Ok(c)
 }
-fn save(path:&Path,scope:&Scope,rows:&BTreeSet<RpmAdvisory>)->Result<usize,Error>{
+fn save(path:&Path,scope:&Scope,snapshot:&Snapshot)->Result<usize,Error>{
+    let rows = &snapshot.rows;
+    if rows.is_empty() { return Err("empty RPM snapshot".into()); }
+    let reports = serde_json::to_string(&snapshot.reports)?;
     let mut c=Connection::open(path)?;c.busy_timeout(Duration::from_secs(5))?;
     c.execute_batch("CREATE TABLE IF NOT EXISTS scopes(scope TEXT PRIMARY KEY,checked_at INTEGER NOT NULL,records INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS entries(scope TEXT NOT NULL,name TEXT NOT NULL,cve TEXT NOT NULL,fixed TEXT NOT NULL,severity TEXT NOT NULL,repo TEXT NOT NULL,PRIMARY KEY(scope,name,cve,fixed,severity,repo)) WITHOUT ROWID;")?;
     let key=scope.key();let tx=c.transaction()?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS rpm_import_audit(
+        scope TEXT PRIMARY KEY, checked_at INTEGER NOT NULL,
+        records INTEGER NOT NULL, reports TEXT NOT NULL
+    );")?;
     tx.execute("DELETE FROM entries WHERE scope=?1",[&key])?;
     {let mut q=tx.prepare("INSERT INTO entries VALUES(?1,?2,?3,?4,?5,?6)")?;
         for r in rows{q.execute(params![key,r.name,r.cve,r.fixed,r.severity,r.repo])?;}}
-    tx.execute("INSERT OR REPLACE INTO scopes VALUES(?1,?2,?3)",params![key,now(),rows.len()])?;
+    let checked = now();
+    tx.execute("INSERT OR REPLACE INTO scopes VALUES(?1,?2,?3)",params![key,checked,rows.len()])?;
+    tx.execute("INSERT OR REPLACE INTO rpm_import_audit(scope,checked_at,records,reports)
+                VALUES(?1,?2,?3,?4)",params![key,checked,rows.len(),reports])?;
     tx.commit()?;Ok(rows.len())
 }
 fn scope_meta(path:&Path,scope:&Scope)->Option<(i64,usize)>{
@@ -205,8 +276,24 @@ fn scope_meta(path:&Path,scope:&Scope)->Option<(i64,usize)>{
 }
 pub fn metadata(path:&Path)->Value{
     let result=(||->rusqlite::Result<Vec<Value>>{
-        let c=open(path)?;let mut q=c.prepare("SELECT scope,checked_at,records FROM scopes ORDER BY scope")?;
-        let rows=q.query_map([],|r|{let checked:i64=r.get(1)?;Ok(json!({"scope":r.get::<_,String>(0)?,"checked_at":checked,"records":r.get::<_,usize>(2)?,"fresh":now().saturating_sub(checked)<=STALE}))})?.collect::<Result<Vec<_>,_>>()?;
+        let c = open(path)?;
+        // A cache created by an older server has no audit table. Never
+        // replace unknown historical counts with zeros or force a resync.
+        let mut q = c.prepare(
+            "SELECT s.scope,s.checked_at,s.records,a.reports FROM scopes s
+             LEFT JOIN rpm_import_audit a ON a.scope=s.scope
+             AND a.checked_at=s.checked_at AND a.records=s.records ORDER BY s.scope"
+        ).or_else(|_| c.prepare("SELECT scope,checked_at,records,NULL FROM scopes ORDER BY scope"))?;
+        let rows = q.query_map([], |r| {
+            let checked: i64 = r.get(1)?;
+            let records: usize = r.get(2)?;
+            let reports = r.get::<_,Option<String>>(3)?
+                .and_then(|s| serde_json::from_str::<Vec<ImportReport>>(&s).ok())
+                .filter(|v| !v.is_empty() && v.iter().try_fold(0usize, |n,x| n.checked_add(x.records)) == Some(records));
+            Ok(json!({"scope":r.get::<_,String>(0)?, "checked_at":checked,
+                "records":records, "fresh":now().saturating_sub(checked)<=STALE,
+                "import_reports":reports}))
+        })?.collect::<Result<Vec<_>,_>>()?;
         Ok(rows)
     })();
     let Ok(scopes)=result else{return Value::Null};if scopes.is_empty(){return Value::Null}
@@ -288,7 +375,7 @@ pub fn assess(path:&Path,i:&Inventory,limit:usize)->Value{
         let (fedora,almalinux,rocky)=tokio::join!(fetch(scope("fedora","44"),&state),fetch(scope("almalinux","9"),&state),fetch(scope("rocky","9"),&state));
         let mut errors=Vec::new();
         for (vendor,r) in [("fedora",fedora),("almalinux",almalinux),("rocky",rocky)]{
-            match r{Ok(rows)=>println!("{vendor}: {} security advisory entries",rows.len()),Err(e)=>{eprintln!("{vendor}: {e}");errors.push(format!("{vendor}: {e}"));}}
+            match r{Ok(snapshot)=>println!("{vendor}: {} security advisory entries",snapshot.rows.len()),Err(e)=>{eprintln!("{vendor}: {e}");errors.push(format!("{vendor}: {e}"));}}
         }
         assert!(errors.is_empty(),"{}",errors.join("; "));
     }
@@ -302,16 +389,61 @@ pub fn assess(path:&Path,i:&Inventory,limit:usize)->Value{
         assert!(reference_cves(r("Unrelated mention CVE-2026-68911",href),&s).is_empty());
         assert!(reference_cves(r("CVE-2026-68911 fake","https://example.invalid/2543327"),&s).is_empty());
         let xml=br#"<updates><update type="security" status="stable"><id>FEDORA-2026-test</id><severity>Moderate</severity><references><reference type="bugzilla" id="2543327" href="https://bugzilla.redhat.com/show_bug.cgi?id=2543327" title="CVE-2026-68911 demo: fix [fedora-all]"/></references><pkglist><collection><package name="demo" arch="noarch" epoch="0" version="2" release="1.fc44"/></collection></pkglist></update></updates>"#;
-        let entries=parse(xml,&s,"updates").unwrap();assert_eq!(entries.len(),1);assert_eq!(entries.iter().next().unwrap().cve,"CVE-2026-68911");
+        let entries=parse(xml,&s,"updates").unwrap();assert_eq!(entries.rows.len(),1);assert_eq!(entries.rows.iter().next().unwrap().cve,"CVE-2026-68911");
     }
+    #[test]
+    fn import_audit_counts_updates_separately_from_rows_and_rolls_back() {
+        let scope = Scope { vendor: "fedora".into(), release: "43".into(), arch: "x86_64".into() };
+        let good = r#"<update type="security" status="stable"><id>FEDORA-fixture</id>
+            <references><reference type="cve" id="CVE-2026-1234"/></references>
+            <pkglist><collection><package name="demo" arch="x86_64" epoch="0" version="2" release="1.fc43"/></collection></pkglist>
+            </update>"#;
+        let other_arch = good.replace("x86_64", "aarch64");
+        let xml = format!(r#"<updates>{good}{good}{other_arch}
+            <update type="bugfix" status="stable"><id>FEDORA-other</id></update>
+            <update type="security" status="testing"><id>FEDORA-pending</id></update>
+            <update type="security" status="stable"><id>FEDORA-unlinked</id></update>
+            </updates>"#);
+        let snapshot = parse(xml.as_bytes(), &scope, "updates").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.sqlite");
+        assert_eq!(save(&path, &scope, &snapshot).unwrap(), 1);
+        let before = metadata(&path);
+        assert_eq!(before["scopes"][0]["import_reports"], json!([{
+            "repository":"updates", "updates":6, "non_security":1, "wrong_vendor_or_status":1,
+            "no_supported_cve":1, "no_eligible_package":1, "accepted":2,
+            "modular_packages":0, "wrong_arch":1, "invalid_package_or_release":0, "records":1
+        }]));
+        // Fail the final write after the entries have been replaced.
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch("CREATE TRIGGER fail_report BEFORE INSERT ON rpm_import_audit
+                         BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+        let changed = format!("<updates>{}</updates>", good.replace("1234", "5678"));
+        let newer = parse(changed.as_bytes(), &scope, "updates").unwrap();
+        assert!(save(&path, &scope, &newer).is_err());
+        assert_eq!(metadata(&path), before);
+        let id: String = c.query_row("SELECT cve FROM entries", [], |r| r.get(0)).unwrap();
+        assert_eq!(id, "CVE-2026-1234");
+        c.execute_batch("DROP TRIGGER fail_report; UPDATE scopes SET checked_at=checked_at-1;").unwrap();
+        assert!(metadata(&path)["scopes"][0]["import_reports"].is_null());
+        c.execute_batch("DROP TABLE rpm_import_audit;").unwrap();
+        let legacy = metadata(&path);
+        assert_eq!(legacy["records"], 1);
+        assert!(legacy["scopes"][0]["import_reports"].is_null());
+        save(&path, &scope, &newer).unwrap();
+        assert_eq!(metadata(&path)["scopes"][0]["import_reports"][0]["accepted"], 1);
+    }
+
     #[test]fn vendor_scope_and_checksum(){
         let s=Scope{vendor:"fedora".into(),release:"44".into(),arch:"x86_64".into()};
         let xml=br#"<updates><update type="security" status="stable"><id>FEDORA-2026-test</id><severity>Important</severity><references><reference type="cve" id="CVE-2026-1234"/></references><pkglist><collection><name>Fedora 44</name><package name="demo" arch="x86_64" epoch="0" version="2" release="1.fc44"/><package name="wrong" arch="noarch" epoch="0" version="2" release="1.fc43"/></collection><collection><module name="demo"/><package name="module" arch="x86_64" epoch="0" version="2" release="1.fc44"/></collection></pkglist></update></updates>"#;
-        let entries=parse(xml,&s,"updates").unwrap();assert_eq!(entries.len(),1);assert_eq!(entries.iter().next().unwrap().name,"demo.x86_64");
+        let entries=parse(xml,&s,"updates").unwrap();assert_eq!(entries.rows.len(),1);assert_eq!(entries.rows.iter().next().unwrap().name,"demo.x86_64");
+        assert_eq!(entries.reports[0].modular_packages, 1);
+        assert_eq!(entries.reports[0].invalid_package_or_release, 1);
         let sum=format!("{:x}",Sha256::digest(xml));let m=format!("<repomd xmlns='http://linux.duke.edu/metadata/repo'><data type='updateinfo'><checksum type='sha256'>{sum}</checksum><location href='repodata/test.xml'/><size>{}</size></data></repomd>",xml.len());
         let e=manifest(m.as_bytes()).unwrap();assert_eq!(unpack(xml,&e).unwrap(),xml);assert!(unpack(b"wrong",&e).is_err());
         assert!(manifest(m.replace("repodata/test.xml","repodata/../test.xml").as_bytes()).is_err());
         let dir=tempfile::tempdir().unwrap();let path=dir.path().join("cache.sqlite");assert_eq!(save(&path,&s,&entries).unwrap(),1);assert_eq!(metadata(&path)["records"],1);assert_eq!(scope_meta(&path,&s).unwrap().1,1);
-        let wrong=Scope{vendor:"rocky".into(),release:"9".into(),arch:"x86_64".into()};assert!(parse(xml,&wrong,"baseos").unwrap().is_empty());assert!(scope_meta(&path,&wrong).is_none());
+        let wrong=Scope{vendor:"rocky".into(),release:"9".into(),arch:"x86_64".into()};assert!(parse(xml,&wrong,"baseos").unwrap().rows.is_empty());assert!(scope_meta(&path,&wrong).is_none());
     }
 }
