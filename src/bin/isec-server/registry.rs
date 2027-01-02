@@ -43,7 +43,7 @@ fn active_devices(c:&Connection)->Result<Vec<DeviceMeta>,ApiError>{
 #[derive(Clone)]struct CatalogItem{source:String,name:String,target:String,installed:Option<String>,candidate:Option<Update>}
 #[derive(Clone)]struct Entry{revision:i64,inventory_digest:Option<[u8;32]>,feed:Option<FeedStamp>,calculated_at:i64,assessment:Value,status:String,vendor:String,os:String,os_group:String,updates:Vec<CatalogItem>,counts:Value,findings:BTreeMap<String,Vec<Value>>,fixes:BTreeMap<String,Vec<Update>>}
 #[derive(Clone,Default)]struct Snapshot{built_at:Option<i64>,generation:u64,entries:BTreeMap<String,Arc<Entry>>}
-#[derive(Default)]pub(super) struct RegistryState{cache:Mutex<Snapshot>,list_cache:Mutex<Option<Arc<ListAggregate>>>,pub(super) wake:tokio::sync::Notify}
+#[derive(Default)]pub(super) struct RegistryState{cache:Mutex<Snapshot>,list_cache:Mutex<Option<Arc<ListAggregate>>>,list_members:Mutex<Option<ListMembers>>,pub(super) wake:tokio::sync::Notify}
 pub(super) type Registry=Arc<RegistryState>;
 pub(super) fn initialize(c:&Connection)->rusqlite::Result<()>{
     let mut q=c.prepare("PRAGMA table_info(devices)")?;let names=q.query_map([],|r|r.get::<_,String>(1))?.collect::<Result<Vec<_>,_>>()?;drop(q);
@@ -216,10 +216,10 @@ pub(super) async fn maintain(s:App){loop{
 fn assessed(e:&Entry)->bool{matches!(e.status.as_str(),"ok"|"stale"|"partial")}
 fn meta_from_row(r:&Value)->Option<DeviceMeta>{Some(DeviceMeta{id:r["id"].as_str()?.to_owned(),label:r["label"].as_str()?.to_owned(),revision:r["inventory_revision"].as_i64()?,inventory_at:r["inventory_at"].as_i64(),workstation:r["classification"]["role"]=="workstation"})}
 pub(super) fn decorate(s:&App,rows:&mut[Value])->Value{
-    let snap=snapshot(s);let feed=stamp(s);let mut unique=BTreeSet::new();let(mut evaluated,mut affected,mut total,mut refreshing)=(0,0,0,0);
+    let snap=snapshot(s);let feed=stamp(s);let mut unique=BTreeSet::<&str>::new();let(mut evaluated,mut affected,mut total,mut refreshing)=(0,0,0,0);
     for r in rows{if r["revoked"]==true||r["approval"]!="approved"{r["cve"]=json!({"status":"not_applicable"});continue}total+=1;
         let Some(meta)=meta_from_row(r)else{continue};
-        if let Some(e)=display_entry(&snap,&meta){r["cve"]=e.counts.clone();if matching(&snap,&meta,&feed).is_none(){r["cve"]["refreshing"]=json!(true);refreshing+=1;}if assessed(e){evaluated+=1;if !e.findings.is_empty(){affected+=1}unique.extend(e.findings.keys().cloned());}}
+        if let Some(e)=display_entry(&snap,&meta){r["cve"]=e.counts.clone();if matching(&snap,&meta,&feed).is_none(){r["cve"]["refreshing"]=json!(true);refreshing+=1;}if assessed(e){evaluated+=1;if !e.findings.is_empty(){affected+=1}unique.extend(e.findings.keys().map(String::as_str));}}
         else{r["cve"]=json!({"status":if meta.inventory_at.is_none(){"no_inventory"}else{"indexing"}})}
     }
     json!({"devices":total,"evaluated":evaluated,"affected":affected,"unique_cves":unique.len(),"unique_vulnerabilities":unique.len(),"refreshing":refreshing,"indexed_at":snap.built_at})
@@ -242,14 +242,41 @@ pub(super) async fn list(State(s):State<App>,h:HeaderMap,Query(f):Query<Filter>)
 const LIST_CACHE_MAX:usize=50_000;
 const LIST_CACHE_TTL:std::time::Duration=std::time::Duration::from_secs(20);
 const LIST_CACHE_PARTIAL_TTL:std::time::Duration=std::time::Duration::from_secs(2);
-struct ListKey{generation:u64,devices:Vec<DeviceMeta>,feed:Option<FeedStamp>,risk:Option<risk::DisplayStamp>}
+// Only the read-only CVE list shares this projection. One RegistryState owns
+// one SQLite connection. Call while holding its DB guard, before list_cache.
+// total_changes counts local writes, data_version covers other connections.
+// Never publish uncommitted membership (rollback does not undo total_changes).
+struct ListMembers {
+    local: i64,
+    external: i64,
+    devices: Arc<[DeviceMeta]>,
+}
+
+fn list_members(c: &Connection, state: &RegistryState) -> Result<Arc<[DeviceMeta]>, ApiError> {
+    if !c.is_autocommit() {
+        return Ok(active_devices(c)?.into());
+    }
+    let local: i64 = c.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+    let external: i64 = c.query_row("PRAGMA main.data_version", [], |row| row.get(0))?;
+    let Ok(mut cached) = state.list_members.lock() else {
+        return Ok(active_devices(c)?.into());
+    };
+    if let Some(hit) = cached.as_ref().filter(|v| v.local == local && v.external == external) {
+        return Ok(Arc::clone(&hit.devices));
+    }
+    let devices: Arc<[DeviceMeta]> = active_devices(c)?.into();
+    *cached = Some(ListMembers { local, external, devices: Arc::clone(&devices) });
+    Ok(devices)
+}
+
+struct ListKey{generation:u64,devices:Arc<[DeviceMeta]>,feed:Option<FeedStamp>,risk:Option<risk::DisplayStamp>}
 impl PartialEq for ListKey{fn eq(&self,other:&Self)->bool{
     self.generation==other.generation&&self.feed==other.feed&&self.risk==other.risk&&self.devices.len()==other.devices.len()
-        &&self.devices.iter().zip(&other.devices).all(|(a,b)|a.id==b.id&&a.workstation==b.workstation)
+        &&(Arc::ptr_eq(&self.devices,&other.devices)||self.devices.iter().zip(other.devices.iter()).all(|(a,b)|a.id==b.id&&a.workstation==b.workstation))
 }}
 impl Eq for ListKey{}
 struct ListAggregate{mosaic:BTreeMap<String,Value>,key:ListKey,at:std::time::Instant,complete:bool,rows:Vec<(String,Summary,Value)>,evaluated:usize,affected:usize,indexing:usize,stale:usize,indexed_at:Option<i64>,risk_summary:Value}
-fn list_key(s:&App,snap:&Snapshot,feed:Option<FeedStamp>,devices:Vec<DeviceMeta>)->ListKey{
+fn list_key(s:&App,snap:&Snapshot,feed:Option<FeedStamp>,devices:Arc<[DeviceMeta]>)->ListKey{
     ListKey{generation:snap.generation,devices,feed,risk:risk::display_stamp(&s.risk.path)}
 }
 fn list_aggregate(s:&App,snap:&Snapshot,key:ListKey)->Arc<ListAggregate>{
@@ -268,7 +295,7 @@ fn list_aggregate(s:&App,snap:&Snapshot,key:ListKey)->Arc<ListAggregate>{
     aggregate
 }
 fn build_list_aggregate(s:&App,snap:&Snapshot,key:ListKey,at:std::time::Instant)->(ListAggregate,bool){
-    let devices=&key.devices;let feed=&key.feed;let mut map=BTreeMap::<String,Summary>::new();let(mut evaluated,mut affected,mut indexing,mut stale)=(0,0,0,0);
+    let devices=key.devices.as_ref();let feed=&key.feed;let mut map=BTreeMap::<String,Summary>::new();let(mut evaluated,mut affected,mut indexing,mut stale)=(0,0,0,0);
     for m in devices{let Some(e)=display_entry(snap,m)else{if m.inventory_at.is_some(){indexing+=1}continue};let current=matching(snap,m,feed).is_some();if !current{indexing+=1}if !assessed(e){continue}evaluated+=1;if e.status=="stale"||!current{stale+=1}if !e.findings.is_empty(){affected+=1}
         for (cve,items) in &e.findings{let x=map.entry(cve.clone()).or_default();let p=strongest(items);if rank(&p)>=rank(&x.priority){x.priority=p}x.devices+=1;
             if items.iter().all(|v|matches!(v["evidence"].as_str(),Some("redhat_vex"|"central_rpm_updateinfo"|"apple_security_advisory"|"nvd_applicability_review"|"nvd_cna_affected_review"|"kaspersky_advisory_review"))){x.review_devices+=1;}
@@ -374,7 +401,7 @@ fn dashboard_impl(s:&App,scope:&dashboard_scope::Scope)->Result<Value,ApiError>{
     // risk cache independent of the selected view.
     let(devices,selected)={let c=db(s)?;(active_devices(&c)?,scope.ids(&c)?)};
     let snap=snapshot(s);let feed=stamp(s);
-    let aggregate=list_aggregate(s,&snap,list_key(s,&snap,feed,devices));
+    let aggregate=list_aggregate(s,&snap,list_key(s,&snap,feed,devices.into()));
     let t=now();
     let mut rows=Vec::with_capacity(selected.len());
     let mut confirmed_unique=BTreeSet::new();let mut apps=BTreeMap::new();
@@ -411,9 +438,13 @@ fn mosaic_confirmed(v:&Value)->bool{
 }
 
 fn list_impl(s:&App,f:Filter)->Result<Value,ApiError>{
-    // Active membership and role come directly from SQLite, so revocation and
-    // approval remain immediate even while the informational index refreshes.
-    let(snap,feed,devices)=current(s)?;
+    // Validate membership on every page, independently of the aggregate TTL.
+    let devices = {
+        let c = db(s)?;
+        list_members(&c, &s.registry)?
+    };
+    let snap = snapshot(s);
+    let feed = stamp(s);
     let aggregate=list_aggregate(s,&snap,list_key(s,&snap,feed,devices));
     let q=f.q.to_ascii_lowercase();
     let score=|r:&Value,k:&str|r[k]["score"].as_f64().unwrap_or(-1.0);
@@ -568,7 +599,7 @@ mod mosaic_tests{
     #[test]
     fn list_key_coalesces_only_inventory_revisions(){
         let meta=|id:&str,revision,workstation|DeviceMeta{id:id.into(),label:id.into(),revision,inventory_at:Some(revision),workstation};
-        let key=|generation,devices|ListKey{generation,devices,feed:None,risk:None};
+        let key=|generation,devices:Vec<DeviceMeta>|ListKey{generation,devices:devices.into(),feed:None,risk:None};
         assert!(key(1,vec![meta("a",1,true)])==key(1,vec![meta("a",2,true)]));
         assert!(key(1,vec![meta("a",1,true)])!=key(1,vec![meta("a",1,false)]));
         assert!(key(1,vec![meta("a",1,true)])!=key(1,vec![]));
@@ -608,6 +639,32 @@ mod mosaic_tests{
         let result=mosaic_counts(&BTreeMap::new(),|_,_|panic!("no findings"));
         assert_eq!(result["priority"],"unknown");
         assert_eq!(result["confirmed"],0);
+    }
+    #[test]
+    fn membership_reuse_checks_writes_and_never_publishes_a_rollback() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE devices(id TEXT PRIMARY KEY,label TEXT,inventory_revision INTEGER,inventory_at INTEGER,revoked INTEGER);
+            CREATE TABLE enrollments(device_id TEXT PRIMARY KEY,state TEXT);
+            CREATE TABLE device_roles(device_id TEXT PRIMARY KEY,automatic_json TEXT,override_role TEXT);
+            INSERT INTO devices VALUES('a','A',1,10,0);
+            INSERT INTO enrollments VALUES('a','pending');").unwrap();
+        let state = RegistryState::default();
+        let read = || list_members(&c, &state).unwrap();
+        let pending = read();
+        assert!(pending.is_empty());
+        assert!(Arc::ptr_eq(&pending, &read()));
+        c.execute("UPDATE enrollments SET state='approved'", []).unwrap();
+        let approved = read();
+        assert_eq!(approved.len(), 1);
+        assert!(!approved[0].workstation);
+        c.execute("INSERT INTO device_roles VALUES('a',NULL,'workstation')", []).unwrap();
+        assert!(read()[0].workstation);
+        c.execute_batch("BEGIN; UPDATE devices SET revoked=1;").unwrap();
+        assert!(read().is_empty());
+        c.execute_batch("ROLLBACK;").unwrap();
+        assert_eq!(read().len(), 1);
+        c.execute("UPDATE devices SET revoked=1", []).unwrap();
+        assert!(read().is_empty());
     }
     #[test]
     fn active_device_join_preserves_approval_and_role_semantics(){

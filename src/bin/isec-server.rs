@@ -199,8 +199,40 @@ async fn agent_status(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Ap
     let c=db(&s)?;let (_,state)=device_auth_any(&c,&id,&h)?;c.execute("UPDATE devices SET last_seen=?2 WHERE id=?1",params![id,now()])?;let has_inventory:bool=c.query_row("SELECT inventory_at IS NOT NULL FROM devices WHERE id=?1",[&id],|r|r.get(0))?;Ok(Json(json!({"approval":state,"has_inventory":has_inventory,"capabilities":{"generic_macos_store":true}})))
 }
 async fn create_device(State(s):State<App>,h:HeaderMap,Json(input):Json<NewDevice>)->Api{admin(&s,&h)?;if !valid_text(input.label.trim(),160){return Err(bad("invalid label"))}let mut c=db(&s)?;let tx=c.transaction()?;let id=Uuid::new_v4().to_string();let token=random_token();tx.execute("INSERT INTO devices(id,label,platform,token_hash,created_at) VALUES(?1,?2,?3,?4,?5)",params![id,input.label.trim(),input.platform.as_str(),digest(&token).as_slice(),now()])?;roles::observe(&tx,&id,input.platform.as_str(),None,None)?;audit(&tx,"admin","device.enroll",&id,"Individual device credentials issued")?;tx.commit()?;Ok(Json(json!({"device_id":id,"token":token,"platform":input.platform}))) }
-async fn list_devices(State(s):State<App>,h:HeaderMap)->Api{admin(&s,&h)?;Ok(Json(tokio::task::spawn_blocking(move||list_devices_impl(&s)).await.map_err(|_|bad("device list unavailable"))??))}
-fn list_devices_impl(s:&App)->Result<Value,ApiError>{let c=db(s)?;expire(&c)?;let mut q=c.prepare(&format!("SELECT {DEVICE_COLS} FROM devices ORDER BY revoked,label"))?;let mut rows=q.query_map([],device_row)?.collect::<Result<Vec<_>,_>>()?;let pending:i64=c.query_row("SELECT (SELECT count(*) FROM jobs WHERE status IN ('queued','leased','awaiting_user','running'))+(SELECT count(*) FROM patch_assignments WHERE status IN ('awaiting_user','awaiting_operator','running','awaiting_store'))+(SELECT count(*) FROM agent_releases WHERE status IN ('queued','running','installed_pending_restart'))",[],|r|r.get(0))?;drop(q);drop(c);let summary=registry::decorate(s,&mut rows);Ok(json!({"devices":rows,"pending_jobs":pending,"server_time":now(),"vulnerability_summary":summary})) }
+// Serialize the owned rows directly. Wrapping them in json! would rebuild
+// every nested Value in the fleet before Axum serializes the response.
+#[derive(serde::Serialize)]
+struct DeviceList {
+    devices: Vec<Value>,
+    pending_jobs: i64,
+    server_time: i64,
+    vulnerability_summary: Value,
+}
+
+async fn list_devices(State(s): State<App>, h: HeaderMap) -> Api<DeviceList> {
+    admin(&s, &h)?;
+    let response = tokio::task::spawn_blocking(move || list_devices_impl(&s))
+        .await
+        .map_err(|_| bad("device list unavailable"))??;
+    Ok(Json(response))
+}
+
+fn list_devices_impl(s: &App) -> Result<DeviceList, ApiError> {
+    let c = db(s)?;
+    expire(&c)?;
+    let mut q = c.prepare(&format!("SELECT {DEVICE_COLS} FROM devices ORDER BY revoked,label"))?;
+    let mut rows = q.query_map([], device_row)?.collect::<Result<Vec<_>, _>>()?;
+    let pending_jobs = c.query_row("SELECT (SELECT count(*) FROM jobs WHERE status IN ('queued','leased','awaiting_user','running'))+(SELECT count(*) FROM patch_assignments WHERE status IN ('awaiting_user','awaiting_operator','running','awaiting_store'))+(SELECT count(*) FROM agent_releases WHERE status IN ('queued','running','installed_pending_restart'))", [], |r| r.get(0))?;
+    drop(q);
+    drop(c);
+    let vulnerability_summary = registry::decorate(s, &mut rows);
+    Ok(DeviceList {
+        devices: rows,
+        pending_jobs,
+        server_time: now(),
+        vulnerability_summary,
+    })
+}
 async fn device_detail(State(s):State<App>,h:HeaderMap,Path(id):Path<String>)->Api{admin(&s,&h)?;let (d,inv,jobs,changes,patches,releases,release_catalog)={let c=db(&s)?;expire(&c)?;let d=c.query_row(&format!("SELECT {DEVICE_COLS} FROM devices WHERE id=?1"),[&id],device_row).optional()?.ok_or_else(missing)?;let inv:Option<String>=c.query_row("SELECT inventory_json FROM devices WHERE id=?1",[&id],|r|r.get(0))?;let mut q=c.prepare(&format!("SELECT {JOB_COLS} FROM jobs WHERE device_id=?1 ORDER BY created_at DESC LIMIT 100"))?;let jobs=q.query_map([&id],job_row)?.collect::<Result<Vec<_>,_>>()?;let mut q=c.prepare("SELECT ts,details FROM changes WHERE device_id=?1 ORDER BY id DESC LIMIT 30")?;let changes=q.query_map([&id],|r|Ok(json!({"ts":r.get::<_,i64>(0)?,"details":parse_value(Some(r.get(1)?))})))?.collect::<Result<Vec<_>,_>>()?;let patches=patch_api::list(&c,&id)?;let releases=release_api::list(&c,&id)?;let catalog=release_api::catalog(&s,&c,&id)?;(d,inv,jobs,changes,patches,releases,catalog)};let inventory=if d["restore_pending_inventory"]==true{None}else{inv.as_ref().and_then(|v|serde_json::from_str::<Inventory>(v).ok())};let copy=s.clone();let risk_path=s.risk.path.clone();let mut assessment=tokio::task::spawn_blocking(move||{let mut a=vendor_assessment(&copy,inventory.as_ref(),false);risk::enrich_assessment(&risk_path,&mut a,copy.risk.exploit_epss_threshold);a}).await.unwrap_or_else(|_|json!({"status":"feed_unavailable","items":[]}));
     assessment["inventory_at"] = if d["restore_pending_inventory"] == true {
         Value::Null
