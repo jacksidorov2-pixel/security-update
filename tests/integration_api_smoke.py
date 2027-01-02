@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 """Read-only integration API authentication, bounded export and cursor behavior."""
-import json, os, socket, sqlite3, subprocess, tempfile, time, urllib.error, urllib.request
+import json, os, re, socket, sqlite3, subprocess, tempfile, time, tomllib, urllib.error, urllib.request
 from pathlib import Path
+
+# Server releases follow the package manifest, independently of AGENT_VERSION.
+with Path('Cargo.toml').open('rb') as manifest:
+    server_version=tomllib.load(manifest)['package']['version']
+assert re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',server_version), 'expected numeric server version'
+cli_version=subprocess.check_output(['target/debug/isec-server','--version'],text=True,timeout=10).strip()
+assert cli_version==server_version, ('binary/manifest version mismatch',cli_version,server_version)
 
 admin='a'*64
 integration='b'*64
@@ -90,11 +97,13 @@ with tempfile.TemporaryDirectory() as work:
     try:
         for _ in range(100):
             try:
-                if call('/healthz')['status']=='ok':break
+                health=call('/healthz')
+                if health['status']=='ok':break
             except OSError:
                 time.sleep(.1)
         else:
             raise AssertionError('server did not start')
+        assert health['version']==server_version, ('health/manifest version mismatch',health['version'],server_version)
 
         call('/api/v1/integrations/v1/summary',status=401)
         call('/api/v1/integrations/v1/summary',admin,status=401)
@@ -106,7 +115,7 @@ with tempfile.TemporaryDirectory() as work:
 
         summary=call('/api/v1/integrations/v1/summary',integration)
         assert summary['schema_version']==1
-        assert summary['server_version']=='0.9.21'
+        assert summary['server_version']==server_version, ('summary/manifest version mismatch',summary['server_version'],server_version)
         assert summary['fleet']['approved']==1
         assert summary['fleet']['platforms']=={'linux':1}
         assert summary['fleet']['roles']=={'unknown':1}
