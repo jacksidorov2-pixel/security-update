@@ -40,7 +40,10 @@ pub(super) fn observe_cves(s:&App,id:&str,revision:i64,ids:&BTreeSet<String>)->R
     let mut c=db(s)?;record_cves(&mut c,id,revision,ids)
 }
 fn record_cves(c:&mut Connection,id:&str,revision:i64,ids:&BTreeSet<String>)->Result<(),ApiError>{
-    let tx=c.transaction()?;
+    // Reserve the writer before reading the revision. Otherwise a concurrent
+    // inventory commit can make SQLite reject the read-to-write upgrade with
+    // SQLITE_BUSY_SNAPSHOT even when a busy timeout is configured.
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let valid=tx.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND inventory_revision=?2 AND inventory_at>=?3 AND revoked=0 AND COALESCE((SELECT state FROM enrollments WHERE device_id=devices.id),'approved')='approved')",params![id,revision,now()-86400],|r|r.get::<_,bool>(0))?;
     if !valid{return Ok(())}
     let baseline=tx.execute("INSERT OR IGNORE INTO dashboard_cve_baseline(device_id) VALUES(?1)",[id])?==1;
@@ -82,7 +85,9 @@ pub(super) async fn events(State(s):State<App>,h:HeaderMap,Query(f):Query<Filter
 mod tests{
     use super::*;
     fn fixture()->Connection{
-        let c=Connection::open_in_memory().unwrap();
+        seed(Connection::open_in_memory().unwrap())
+    }
+    fn seed(c:Connection)->Connection{
         c.execute_batch("CREATE TABLE devices(id TEXT PRIMARY KEY,label TEXT,revoked INTEGER,last_seen INTEGER,inventory_revision INTEGER,inventory_at INTEGER);CREATE TABLE enrollments(device_id TEXT,state TEXT);CREATE TABLE device_inventory_summary(device_id TEXT,summary_json TEXT);CREATE TABLE audit(id INTEGER PRIMARY KEY,ts INTEGER,actor TEXT,action TEXT,device_id TEXT,detail TEXT);").unwrap();
         initialize(&c).unwrap();
         c.execute("INSERT INTO devices VALUES('d','Device',0,?1,1,?1)",[now()]).unwrap();
@@ -110,6 +115,48 @@ mod tests{
         assert_eq!(all["events"].as_array().unwrap().len(),2);
         assert_eq!(all["events"][0]["action"],"dashboard.reboot_cleared");
     }
+    #[test]
+    fn cve_observation_rechecks_revision_after_concurrent_inventory() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.db");
+        let writer = seed(Connection::open(&path).unwrap());
+        writer.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        let mut observer = Connection::open(&path).unwrap();
+        // Signal contention on this connection only, without guessing which
+        // thread runs first. Bound retries even if the test fails.
+        static WAITING: AtomicBool = AtomicBool::new(false);
+        observer.busy_handler(Some(|attempt| {
+            WAITING.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(1));
+            attempt < 5000
+        })).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE; UPDATE devices SET inventory_revision=2 WHERE id='d';").unwrap();
+        let worker = std::thread::spawn(move || {
+            let ids = BTreeSet::from(["CVE-2025-1000".to_owned()]);
+            record_cves(&mut observer, "d", 1, &ids).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !WAITING.load(Ordering::Acquire) && !worker.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        writer.execute_batch("COMMIT;").unwrap();
+        worker.join().unwrap();
+        assert!(WAITING.load(Ordering::Acquire));
+        let count = |table: &str| writer.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_,i64>(0)).unwrap();
+        assert_eq!(count("dashboard_cve_baseline"), 0);
+        assert_eq!(count("dashboard_seen_cve"), 0);
+
+        let mut current = Connection::open(&path).unwrap();
+        let ids = BTreeSet::from(["CVE-2025-1001".to_owned()]);
+        record_cves(&mut current, "d", 2, &ids).unwrap();
+        assert_eq!(count("dashboard_cve_baseline"), 1);
+        assert_eq!(count("dashboard_seen_cve"), 1);
+        assert_eq!(count("audit"), 0);
+    }
+
     #[test]
     fn first_seen_cves_deduplicated_and_revision_guarded(){
         let mut c=fixture();
