@@ -275,7 +275,43 @@ impl PartialEq for ListKey{fn eq(&self,other:&Self)->bool{
         &&(Arc::ptr_eq(&self.devices,&other.devices)||self.devices.iter().zip(other.devices.iter()).all(|(a,b)|a.id==b.id&&a.workstation==b.workstation))
 }}
 impl Eq for ListKey{}
-struct ListAggregate{mosaic:BTreeMap<String,Value>,key:ListKey,at:std::time::Instant,complete:bool,rows:Vec<(String,Summary,Value)>,evaluated:usize,affected:usize,indexing:usize,stale:usize,indexed_at:Option<i64>,risk_summary:Value}
+// The registry page does not display per-device counts. Keep the exact risk
+// inputs from this aggregate and compute the mosaic only after list_aggregate
+// has released the shared lock. The key includes the snapshot generation.
+struct DeferredMosaic {
+    infos: BTreeMap<String, risk::Info>,
+    threshold: f64,
+    counts: std::sync::OnceLock<BTreeMap<String, Value>>,
+}
+
+impl DeferredMosaic {
+    fn new(infos: BTreeMap<String, risk::Info>, threshold: f64) -> Self {
+        Self { infos, threshold, counts: std::sync::OnceLock::new() }
+    }
+
+    fn get(&self, snap: &Snapshot, devices: &[DeviceMeta]) -> &BTreeMap<String, Value> {
+        self.counts.get_or_init(|| {
+            // Severity is device-local. Share descriptions only for identical
+            // CVE/severity pairs without cloning nested risk JSON per finding.
+            let mut memo = BTreeMap::new();
+            let mut counts = BTreeMap::new();
+            for m in devices {
+                if let Some(e) = display_entry(snap, m).filter(|e| assessed(e)) {
+                    let values = mosaic_counts(&e.findings, |id, severity| {
+                        let key = (id.to_owned(), severity.to_owned());
+                        Arc::clone(memo.entry(key).or_insert_with(|| {
+                            Arc::new(risk::describe(self.infos.get(id), severity, self.threshold))
+                        }))
+                    });
+                    counts.insert(m.id.clone(), values);
+                }
+            }
+            counts
+        })
+    }
+}
+
+struct ListAggregate{mosaic:DeferredMosaic,key:ListKey,at:std::time::Instant,complete:bool,rows:Vec<(String,Summary,Value)>,evaluated:usize,affected:usize,indexing:usize,stale:usize,indexed_at:Option<i64>,risk_summary:Value}
 fn list_key(s:&App,snap:&Snapshot,feed:Option<FeedStamp>,devices:Arc<[DeviceMeta]>)->ListKey{
     ListKey{generation:snap.generation,devices,feed,risk:risk::display_stamp(&s.risk.path)}
 }
@@ -305,27 +341,18 @@ fn build_list_aggregate(s:&App,snap:&Snapshot,key:ListKey,at:std::time::Instant)
     let ids:BTreeSet<_>=map.keys().cloned().collect();let infos=risk::display_lookup(&s.risk.path,&ids);
     let complete=infos.len()==ids.len();
     let mut urgent=0;let mut kev_count=0;let mut cvss_scored=0;let mut epss_scored=0;let mut public_exploits=0;let mut exploit_epss=0;
-    // Reuse the exact risk input batch for every device. Memoize CVE/severity
-    // combinations; do not elevate a local finding using fleet-wide severity.
-    let mut memo=BTreeMap::<(String,String),Value>::new();
-    let mut mosaic=BTreeMap::new();
-    for m in devices{
-        if let Some(e)=display_entry(snap,m).filter(|e|assessed(e)){
-            let counts=mosaic_counts(&e.findings,|id,p|memo.entry((id.to_owned(),p.to_owned())).or_insert_with(||risk::describe(infos.get(id),p,s.risk.exploit_epss_threshold)).clone());
-            mosaic.insert(m.id.clone(),counts);
-        }
-    }
     let rows=map.into_iter().map(|(id,x)|{
         let r=risk::describe(infos.get(&id),&x.priority,s.risk.exploit_epss_threshold);
         if r["priority"]=="p1"{urgent+=1}if r["kev"]==true{kev_count+=1}if !r["cvss"].is_null(){cvss_scored+=1}if !r["epss"].is_null(){epss_scored+=1}if r["public_exploit"]["status"]=="present"{public_exploits+=1}if r["public_exploit"]["combined"]==true{exploit_epss+=1}
         (id,x,r)
     }).collect();
+    let mosaic = DeferredMosaic::new(infos, s.risk.exploit_epss_threshold);
     (ListAggregate{mosaic,key,at,complete,rows,evaluated,affected,indexing,stale,indexed_at:snap.built_at,risk_summary:json!({"urgent":urgent,"kev":kev_count,"cvss_scored":cvss_scored,"epss_scored":epss_scored,"public_exploits":public_exploits,"exploit_epss":exploit_epss})},complete)
 }
 // Only version-confirmed vendor findings and the existing local repository
 // advisory evidence enter the confirmed mosaic. All other evidence is review.
 fn confirmed_severity(items:&[Value])->Option<&str>{items.iter().filter(|v|mosaic_confirmed(v)).map(|v|v["priority"].as_str().unwrap_or("unknown")).max_by_key(|p|rank(p))}
-fn mosaic_counts(findings:&BTreeMap<String,Vec<Value>>,mut describe:impl FnMut(&str,&str)->Value)->Value{
+fn mosaic_counts(findings:&BTreeMap<String,Vec<Value>>,mut describe:impl FnMut(&str,&str)->Arc<Value>)->Value{
     let mut confirmed=0;let mut review=0;let mut severity_pairs=[0usize;5];let mut priority="unknown".to_owned();let mut kev=0;let mut exploit_epss=0;
     for (id,items) in findings{
         let Some(severity)=confirmed_severity(items)else{review+=1;continue};
@@ -402,6 +429,7 @@ fn dashboard_impl(s:&App,scope:&dashboard_scope::Scope)->Result<Value,ApiError>{
     let(devices,selected)={let c=db(s)?;(active_devices(&c)?,scope.ids(&c)?)};
     let snap=snapshot(s);let feed=stamp(s);
     let aggregate=list_aggregate(s,&snap,list_key(s,&snap,feed,devices.into()));
+    let mosaic = aggregate.mosaic.get(&snap, &aggregate.key.devices);
     let t=now();
     let mut rows=Vec::with_capacity(selected.len());
     let mut confirmed_unique=BTreeSet::new();let mut apps=BTreeMap::new();
@@ -413,7 +441,7 @@ fn dashboard_impl(s:&App,scope:&dashboard_scope::Scope)->Result<Value,ApiError>{
         let old=m.inventory_at.is_some_and(|ts|t.saturating_sub(ts)>MOSAIC_MAX_AGE);
         let status=if m.inventory_at.is_none(){"no_inventory"}else if old{"stale"}else if entry.is_none(){"indexing"}else if !current||entry.is_some_and(|e|e.status=="stale"||t.saturating_sub(e.calculated_at)>DASHBOARD_INDEX_MAX_AGE){"stale"}else if entry.is_some_and(|e|dashboard_entry_current(e,t)){"current"}else{"unavailable"};
         let partial=entry.is_some_and(|e|e.status=="partial"||e.assessment["supplemental"].is_object());
-        let mut counts=aggregate.mosaic.get(&m.id).cloned().unwrap_or(Value::Null);
+        let mut counts=mosaic.get(&m.id).cloned().unwrap_or(Value::Null);
         let state=if status!="current"{counts=Value::Null;status}else{
             evaluated+=1;if partial{partial_devices+=1}
             if let Some(e)=entry{accumulate_applications(&mut apps,e);}
@@ -606,13 +634,39 @@ mod mosaic_tests{
         assert!(key(1,vec![meta("a",1,true)])!=key(2,vec![meta("a",1,true)]));
     }
     #[test]
+    fn deferred_counts_use_local_severity_and_exclude_old_revisions() {
+        let mut snap = Snapshot::default();
+        let mut devices = Vec::new();
+        for (id, severity, revision) in [("a", "low", 1), ("b", "critical", 1), ("c", "high", 2)] {
+            devices.push(DeviceMeta {
+                id: id.into(), label: id.into(), revision, inventory_at: Some(1), workstation: true,
+            });
+            let finding = json!({"state":"affected_version","priority":severity});
+            snap.entries.insert(id.into(), Arc::new(Entry {
+                revision: 1, inventory_digest: None, feed: None, calculated_at: now(),
+                assessment: json!({}), status: "ok".into(), vendor: "canonical".into(),
+                os: String::new(), os_group: String::new(), updates: vec![], counts: json!({}),
+                findings: BTreeMap::from([("CVE-2026-10000".into(), vec![finding])]),
+                fixes: BTreeMap::new(),
+            }));
+        }
+        let mosaic = DeferredMosaic::new(BTreeMap::new(), 0.2);
+        assert!(mosaic.counts.get().is_none());
+        let counts = mosaic.get(&snap, &devices);
+        assert_eq!(counts["a"]["priority"], "p4");
+        assert_eq!(counts["b"]["priority"], "p1");
+        assert!(!counts.contains_key("c"));
+        assert!(std::ptr::eq(counts, mosaic.get(&snap, &devices)));
+    }
+
+    #[test]
     fn confirmed_deduplicated_and_review_separate(){
         let f=BTreeMap::from([
           ("CVE-2026-1".to_owned(),vec![json!({"state":"affected_version","priority":"high"}),json!({"state":"affected_version","priority":"medium"}),json!({"state":"reported_needs_review","priority":"critical"})]),
           ("CVE-2026-2".to_owned(),vec![json!({"state":"vendor_investigating","priority":"critical"})]),
           ("CVE-2026-3".to_owned(),vec![json!({"state":"affected_version","evidence":"nvd_applicability_review","priority":"critical"})])
         ]);
-        let result=mosaic_counts(&f,|id,p|{assert_eq!(id,"CVE-2026-1");assert_eq!(p,"high");json!({"priority":"p2","kev":true,"public_exploit":{"combined":false}})});
+        let result=mosaic_counts(&f,|id,p|{assert_eq!(id,"CVE-2026-1");assert_eq!(p,"high");Arc::new(json!({"priority":"p2","kev":true,"public_exploit":{"combined":false}}))});
         assert_eq!(result,json!({"confirmed":1,"review":2,"priority":"p2","kev":1,"exploit_epss":0,"severity_pairs":{"critical":0,"high":1,"medium":0,"low":0,"unknown":0}}));
     }
     #[test]
