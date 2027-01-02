@@ -267,5 +267,69 @@ with tempfile.TemporaryDirectory() as work:
         print('PASS: independent inventory and assessment timestamps across refresh, outage and cache reuse')
         with sqlite3.connect(env['ISEC_DB']) as db:
             assert not db.execute("SELECT 1 FROM patch_assignments WHERE device_id=?",(did,)).fetchone()
+        # Two published Fedora 43 updates. Only the fixture is changed,
+        # never the stored device snapshots. See docs/fedora-43-reference.md.
+        old='2:1.6.50-2.fc43'
+        first_fix='2:1.6.51-1.fc43'
+        second_fix='2:1.6.53-1.fc43'
+        dec02={'CVE-2025-64506','CVE-2025-64720','CVE-2025-65018'}
+        dec14={'CVE-2025-66293'}
+        cases={}
+        for evr in (old,first_fix,second_fix):
+            inventory=dict(offline,packages=[dict(pkg('libpng.x86_64',evr),source_package='libpng')])
+            registration,_,route=device('Reference '+evr,inventory)
+            cases[evr]=(registration['device_id'],route)
+        with sqlite3.connect(env['ISEC_DB']) as db:
+            db.executemany('UPDATE devices SET last_seen=?,inventory_at=? WHERE id=?',
+                           [(then,then,d) for d,_ in cases.values()])
+        def observations():
+            with sqlite3.connect(env['ISEC_DB']) as db:
+                return [db.execute('SELECT last_seen,inventory_at,inventory_revision,inventory_json FROM devices WHERE id=?',
+                                   (d,)).fetchone() for d,_ in cases.values()]
+        original=observations()
+        def check_reference(stage,expected):
+            started=time.monotonic()
+            pairs={(cases[evr][0],cid) for evr,ids in expected.items() for cid in ids}
+            while True:
+                rows=call(ap+'/vulnerabilities')
+                if not rows['indexing']:break
+                assert time.monotonic()-started<20,stage
+                time.sleep(.25)
+            observed=set()
+            for evr,(d,route) in cases.items():
+                result=call(route+'/view/vulnerabilities')['assessment']
+                assert result['central_status']=='ready' and result['native_status']=='stale'
+                assert result['cve_count']==len(result['items'])
+                for entry in result['items']:
+                    assert entry['state']=='reported_needs_review'
+                    assert entry['fixed_source_version']==(first_fix if entry['cve'] in dec02 else second_fix)
+                    observed.add((d,entry['cve']))
+            missing=pairs-observed
+            extra=observed-pairs
+            print(f'Fedora 43 {stage}: matches={len(pairs & observed)} missing={len(missing)} extra={len(extra)} elapsed={time.monotonic()-started:.3f}s')
+            assert not missing and not extra,(stage,missing,extra)
+            wanted={cid for _,cid in pairs}
+            registry={r['cve'] for r in rows['items']} & (dec02|dec14)
+            assert registry==wanted,(stage,registry,wanted)
+            for cid in wanted:
+                detail=call(ap+'/vulnerabilities/'+cid)
+                assert detail['fixable_devices']==0
+                assert {x['device_id'] for x in detail['devices']}=={d for d,c in pairs if c==cid}
+                assert call(ap+'/vulnerabilities/'+cid+'/approve',body={})['created']==0
+            assert observations()==original
+        def add_update(ids,evr):
+            with sqlite3.connect(feed) as db:
+                db.executemany('INSERT INTO entries VALUES(?,?,?,?,?,?)',
+                               [(scope,'libpng.x86_64',cid,evr,'unknown','updates') for cid in ids])
+                db.execute('UPDATE scopes SET records=records+?, checked_at=? WHERE scope=?',
+                           (len(ids),int(time.time()),scope))
+            db.close()
+        add_update(dec02,first_fix)
+        check_reference('2025-12-02',{old:dec02,first_fix:set(),second_fix:set()})
+        add_update(dec14,second_fix)
+        check_reference('2025-12-14',{old:dec02|dec14,first_fix:dec14,second_fix:set()})
+        with sqlite3.connect(env['ISEC_DB']) as db:
+            for d,_ in cases.values():
+                assert not db.execute('SELECT 1 FROM patch_assignments WHERE device_id=?',(d,)).fetchone()
     finally:
         p.terminate();p.wait(timeout=10)

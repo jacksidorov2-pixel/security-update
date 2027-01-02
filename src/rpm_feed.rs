@@ -130,11 +130,23 @@ fn reference_cves(r:Reference,scope:&Scope)->Vec<String>{
 #[derive(Deserialize)]struct Collection{module:Option<serde::de::IgnoredAny>,#[serde(rename="package",default)]packages:Vec<Rpm>}
 #[derive(Deserialize)]struct Rpm{#[serde(rename="@name")]name:String,#[serde(rename="@arch")]arch:String,#[serde(rename="@epoch",default)]epoch:String,#[serde(rename="@version")]version:String,#[serde(rename="@release")]release:String}
 
+// One observation per reference before package filtering. A reference can
+// resolve to several IDs or repeat an ID already provided by another link.
+#[derive(Default, serde::Serialize, Deserialize)]
+struct ReferenceCounts {
+    direct: usize,
+    bugzilla: usize,
+    unrecognized: usize,
+}
+
 // Count each update exactly once by its first exclusion or acceptance.
 // Package exclusions use a separate unit and only cover eligible updates.
 #[derive(Default, serde::Serialize, Deserialize)]
 struct ImportReport {
     repository: String,
+    // Older snapshots have no reference breakdown. Preserve that distinction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    references: Option<ReferenceCounts>,
     updates: usize,
     non_security: usize,
     wrong_vendor_or_status: usize,
@@ -164,6 +176,7 @@ fn parse(raw:&[u8],scope:&Scope,repo:&str)->Result<Snapshot,Error>{
     let doc:Updates=quick_xml::de::from_reader(raw)?;
     let prefix=match scope.vendor.as_str(){"fedora"=>"FEDORA-","rocky"=>"RLSA-","almalinux"=>"ALSA-",_=>return Err("unsupported vendor".into())};
     let mut out=BTreeSet::new();
+    let mut references = ReferenceCounts::default();
     let mut report = ImportReport {
         repository: repo.to_owned(),
         updates: doc.updates.len(),
@@ -179,7 +192,19 @@ fn parse(raw:&[u8],scope:&Scope,repo:&str)->Result<Snapshot,Error>{
             continue;
         }
         let sev=match a.severity.trim().to_ascii_lowercase().as_str(){"critical"=>"critical","important"|"high"=>"high","moderate"|"medium"=>"medium","low"=>"low",_=>"unknown"};
-        let cves=a.references.into_iter().flat_map(|x|x.rows).flat_map(|r|reference_cves(r,scope)).collect::<BTreeSet<_>>();
+        let mut cves = BTreeSet::new();
+        for link in a.references.into_iter().flat_map(|x| x.rows) {
+            let bugzilla = link.kind == "bugzilla";
+            let ids = reference_cves(link, scope);
+            if ids.is_empty() {
+                references.unrecognized += 1;
+            } else if bugzilla {
+                references.bugzilla += 1;
+            } else {
+                references.direct += 1;
+            }
+            cves.extend(ids);
+        }
         if cves.is_empty() {
             report.no_supported_cve += 1;
             continue;
@@ -218,6 +243,7 @@ fn parse(raw:&[u8],scope:&Scope,repo:&str)->Result<Snapshot,Error>{
             report.no_eligible_package += 1;
         }
     }
+    report.references = Some(references);
     report.records = out.len();
     Ok(Snapshot { rows: out, reports: vec![report] })
 }
@@ -410,7 +436,7 @@ pub fn assess(path:&Path,i:&Inventory,limit:usize)->Value{
         assert_eq!(save(&path, &scope, &snapshot).unwrap(), 1);
         let before = metadata(&path);
         assert_eq!(before["scopes"][0]["import_reports"], json!([{
-            "repository":"updates", "updates":6, "non_security":1, "wrong_vendor_or_status":1,
+            "repository":"updates", "references":{"direct":3,"bugzilla":0,"unrecognized":0}, "updates":6, "non_security":1, "wrong_vendor_or_status":1,
             "no_supported_cve":1, "no_eligible_package":1, "accepted":2,
             "modular_packages":0, "wrong_arch":1, "invalid_package_or_release":0, "records":1
         }]));
@@ -432,6 +458,48 @@ pub fn assess(path:&Path,i:&Inventory,limit:usize)->Value{
         assert!(legacy["scopes"][0]["import_reports"].is_null());
         save(&path, &scope, &newer).unwrap();
         assert_eq!(metadata(&path)["scopes"][0]["import_reports"][0]["accepted"], 1);
+    }
+
+    #[test]
+    fn fedora_43_published_reference_set() {
+        let xml = include_str!("../tests/fixtures/fedora43-libpng.xml");
+        let scope = Scope { vendor: "fedora".into(), release: "43".into(), arch: "x86_64".into() };
+        let snapshot = parse(xml.as_bytes(), &scope, "updates").unwrap();
+        // Independent expectations from Fedora Update System, not XML output.
+        let expected = BTreeSet::from([
+            ("CVE-2025-64506", "2:1.6.51-1.fc43"),
+            ("CVE-2025-64720", "2:1.6.51-1.fc43"),
+            ("CVE-2025-65018", "2:1.6.51-1.fc43"),
+            ("CVE-2025-66293", "2:1.6.53-1.fc43"),
+        ]);
+        let actual = snapshot.rows.iter().map(|r| {
+            assert_eq!(r.name, "libpng.x86_64");
+            (r.cve.as_str(), r.fixed.as_str())
+        }).collect::<BTreeSet<_>>();
+        assert_eq!(actual, expected);
+        assert_eq!(snapshot.rows.len(), 4);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reference.sqlite");
+        save(&path, &scope, &snapshot).unwrap();
+        let meta = metadata(&path);
+        let report = &meta["scopes"][0]["import_reports"][0];
+        assert_eq!(report["accepted"], 2);
+        assert_eq!(report["references"], json!({"direct":0, "bugzilla":4, "unrecognized":0}));
+
+        // Additional synthetic duplicate and a cross-release reference.
+        let extra = xml.replacen("<references>", r#"<references>
+            <reference type="cve" id="CVE-2025-64720"/>
+            <reference type="bugzilla" id="100" href="https://bugzilla.redhat.com/100" title="CVE-2025-11111 demo [fedora-44]"/>"#, 1);
+        let mixed = parse(extra.as_bytes(), &scope, "updates").unwrap();
+        assert!(mixed.rows == snapshot.rows);
+        let counts = mixed.reports[0].references.as_ref().unwrap();
+        assert_eq!((counts.direct, counts.bugzilla, counts.unrecognized), (1, 4, 1));
+        // The previous server serialized reports without the new field.
+        let mut legacy = report.clone();
+        legacy.as_object_mut().unwrap().remove("references");
+        let old: ImportReport = serde_json::from_value(legacy).unwrap();
+        assert!(old.references.is_none());
+        assert_eq!(old.records, 4);
     }
 
     #[test]fn vendor_scope_and_checksum(){
