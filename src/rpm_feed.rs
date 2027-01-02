@@ -61,31 +61,80 @@ pub fn vendor_tag(vendor:&str,tag:&str)->bool{
 pub fn cache_path(db:&Path)->PathBuf{let mut n=db.as_os_str().to_os_string();n.push(".rpm-updateinfo.sqlite");PathBuf::from(n)}
 
 #[derive(Deserialize)]struct Repomd{#[serde(rename="data",default)]data:Vec<RepoData>}
-#[derive(Deserialize)]struct RepoData{#[serde(rename="@type")]kind:String,checksum:Checksum,location:Location,size:Option<u64>}
+#[derive(Deserialize)]
+struct RepoData {
+    #[serde(rename="@type")]
+    kind: String,
+    checksum: Checksum,
+    location: Location,
+    size: Option<u64>,
+    #[serde(rename="open-size")]
+    open_size: Option<u64>,
+    #[serde(rename="open-checksum")]
+    open_checksum: Option<Checksum>,
+}
 #[derive(Deserialize)]struct Checksum{#[serde(rename="@type")]kind:String,#[serde(rename="$text")]value:String}
 #[derive(Deserialize)]struct Location{#[serde(rename="@href")]href:String}
+impl Checksum {
+    fn valid(&self) -> bool {
+        let width = match self.kind.as_str() {
+            "sha256" => 64,
+            "sha512" => 128,
+            _ => return false,
+        };
+        let value = self.value.trim();
+        value.len() == width && value.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    fn matches(&self, raw: &[u8]) -> bool {
+        let sum = match self.kind.as_str() {
+            "sha256" => format!("{:x}", Sha256::digest(raw)),
+            "sha512" => format!("{:x}", Sha512::digest(raw)),
+            _ => return false,
+        };
+        sum.eq_ignore_ascii_case(self.value.trim())
+    }
+}
+
 fn manifest(raw:&[u8])->Result<RepoData,Error>{
+    if raw.len() > MAX_REPOMD { return Err("repomd exceeds limit".into()) }
     let m:Repomd=quick_xml::de::from_reader(raw)?;
     let mut entries=m.data.into_iter().filter(|x|x.kind=="updateinfo");
     let e=entries.next().ok_or("repository has no updateinfo")?;
     if entries.next().is_some(){return Err("duplicate updateinfo metadata".into())}
     let name=e.location.href.strip_prefix("repodata/").ok_or("invalid metadata path")?;
     if name.is_empty()||name.len()>240||name.starts_with('.')||name.contains("..")||!name.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b))||
-        !matches!(e.checksum.kind.as_str(),"sha256"|"sha512")||e.size.is_some_and(|s|s>MAX_DOWNLOAD as u64){return Err("invalid updateinfo reference".into())}
+        !e.checksum.valid() || e.size.is_some_and(|s| s > MAX_DOWNLOAD as u64) ||
+        e.open_size.is_some_and(|s| s > MAX_XML as u64) ||
+        e.open_checksum.as_ref().is_some_and(|sum| !sum.valid()) {
+        return Err("invalid updateinfo reference".into())
+    }
     Ok(e)
 }
 fn unpack(raw:&[u8],e:&RepoData)->Result<Vec<u8>,Error>{
-    if e.size.is_some_and(|s|s!=raw.len() as u64){return Err("updateinfo size mismatch".into())}
-    let sum=if e.checksum.kind=="sha256"{format!("{:x}",Sha256::digest(raw))}else{format!("{:x}",Sha512::digest(raw))};
-    if !sum.eq_ignore_ascii_case(e.checksum.value.trim()){return Err("updateinfo checksum mismatch".into())}
+    if raw.len() > MAX_DOWNLOAD || e.size.is_some_and(|s| s != raw.len() as u64) {
+        return Err("updateinfo size mismatch".into())
+    }
+    if !e.checksum.matches(raw) { return Err("updateinfo checksum mismatch".into()) }
     let name=&e.location.href;
     let input:Box<dyn Read+'_>=if name.ends_with(".gz"){Box::new(flate2::read::GzDecoder::new(raw))}
         else if name.ends_with(".xz"){Box::new(xz2::read::XzDecoder::new(raw))}
         else if name.ends_with(".zst"){Box::new(zstd::stream::read::Decoder::new(raw)?)}
         else if name.ends_with(".xml"){Box::new(raw)}
         else{return Err("unsupported updateinfo compression".into())};
-    let mut out=Vec::new();input.take((MAX_XML+1) as u64).read_to_end(&mut out)?;
-    if out.len()>MAX_XML{return Err("unpacked updateinfo exceeds limit".into())}Ok(out)
+    // Stop at one byte beyond the smaller bound. Neither the network nor an
+    // advertised open-size can increase the decompression budget.
+    let limit = e.open_size.unwrap_or(MAX_XML as u64).min(MAX_XML as u64);
+    let mut out = Vec::new();
+    input.take(limit + 1).read_to_end(&mut out)?;
+    if out.len() > MAX_XML { return Err("unpacked updateinfo exceeds limit".into()) }
+    if e.open_size.is_some_and(|s| s != out.len() as u64) {
+        return Err("unpacked updateinfo size mismatch".into())
+    }
+    if e.open_checksum.as_ref().is_some_and(|sum| !sum.matches(&out)) {
+        return Err("unpacked updateinfo checksum mismatch".into())
+    }
+    Ok(out)
 }
 #[derive(Deserialize)]struct Updates{#[serde(rename="update")]updates:Vec<Update>}
 #[derive(Deserialize)]struct Update{
@@ -500,6 +549,78 @@ pub fn assess(path:&Path,i:&Inventory,limit:usize)->Value{
         let old: ImportReport = serde_json::from_value(legacy).unwrap();
         assert!(old.references.is_none());
         assert_eq!(old.records, 4);
+    }
+
+    #[test]
+    fn fedora_43_repository_envelopes() {
+        use std::io::Write;
+        let xml = include_bytes!("../tests/fixtures/fedora43-libpng.xml").as_slice();
+        let scope = Scope { vendor: "fedora".into(), release: "43".into(), arch: "x86_64".into() };
+        let expected = parse(xml, &scope, "updates").unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(xml).unwrap();
+        let mut xz = xz2::write::XzEncoder::new(Vec::new(), 1);
+        xz.write_all(xml).unwrap();
+        let open_sum = format!("{:X}", Sha512::digest(xml));
+        for (suffix, raw) in [
+            ("xml", xml.to_vec()), ("xml.gz", gz.finish().unwrap()),
+            ("xml.xz", xz.finish().unwrap()), ("xml.zst", zstd::stream::encode_all(xml, 1).unwrap()),
+        ] {
+            let size = xml.len();
+            let meta = format!(r#"<repomd xmlns="http://linux.duke.edu/metadata/repo">
+                <data type="updateinfo"><checksum type="sha256">{:x}</checksum>
+                <open-checksum type="sha512">{open_sum}</open-checksum>
+                <location href="repodata/updateinfo.{suffix}"/>
+                <size>{}</size><open-size>{size}</open-size></data></repomd>"#,
+                Sha256::digest(&raw), raw.len());
+            let read = |s: &str| unpack(&raw, &manifest(s.as_bytes())?);
+            let decoded = read(&meta).unwrap();
+            assert_eq!(decoded.as_slice(), xml);
+            assert!(parse(&decoded, &scope, "updates").unwrap().rows == expected.rows);
+            for n in [size - 1, size + 1, MAX_XML + 1] {
+                assert!(read(&meta.replace(&format!("<open-size>{size}"), &format!("<open-size>{n}"))).is_err());
+            }
+            assert!(read(&meta.replace(&open_sum, &"0".repeat(128))).is_err());
+            assert!(read(&meta.replace(&open_sum, "bad")).is_err());
+            assert!(read(&meta.replace("sha512", "unsupported")).is_err());
+            let mut damaged = raw.clone();
+            damaged[0] ^= 1;
+            assert!(unpack(&damaged, &manifest(meta.as_bytes()).unwrap()).is_err());
+        }
+    }
+
+    // Trusted, independently obtained local mirror only. Do not contact a
+    // repository, modify the live cache or log private inventory data.
+    #[test]
+    #[ignore = "requires a local Fedora 43 x86_64 updates repository snapshot"]
+    fn fedora_43_local_repository() -> Result<(), Error> {
+        fn bounded(path: &Path, max: usize) -> Result<Vec<u8>, Error> {
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?.take(max as u64 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > max { return Err("repository file exceeds limit".into()) }
+            Ok(bytes)
+        }
+        let root = PathBuf::from(std::env::var("ISEC_TEST_FEDORA43_ROOT")?).canonicalize()?;
+        let dir = root.join("repodata");
+        if !dir.is_dir() || dir.is_symlink() { return Err("invalid repodata directory".into()) }
+        let md = dir.join("repomd.xml");
+        if md.is_symlink() { return Err("invalid manifest file".into()) }
+        let manifest_bytes = bounded(&md, MAX_REPOMD)?;
+        let entry = manifest(&manifest_bytes)?;
+        let file = root.join(&entry.location.href);
+        if file.is_symlink() { return Err("invalid updateinfo file".into()) }
+        let raw = bounded(&file, MAX_DOWNLOAD)?;
+        let xml = unpack(&raw, &entry)?;
+        let scope = Scope { vendor: "fedora".into(), release: "43".into(), arch: "x86_64".into() };
+        let data = parse(&xml, &scope, "updates")?;
+        if data.rows.is_empty() { return Err("no Fedora 43 security records".into()) }
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("audit.sqlite");
+        save(&path, &scope, &data)?;
+        println!("repomd_sha256={:x} updateinfo_sha256={:x} xml_sha256={:x} report={}",
+            Sha256::digest(&manifest_bytes), Sha256::digest(&raw), Sha256::digest(&xml),
+            metadata(&path)["scopes"][0]["import_reports"]);
+        Ok(())
     }
 
     #[test]fn vendor_scope_and_checksum(){
