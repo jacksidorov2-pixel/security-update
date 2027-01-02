@@ -165,7 +165,7 @@ fn calculate(s:&App,meta:&DeviceMeta,inv:Option<Inventory>,feed:&Option<FeedStam
             }
         }}
     }}
-    let counts=json!({"status":status,"total":assessment["cve_count"],"critical":assessment["critical"],"high":assessment["high"],"fetched_at":assessment["fetched_at"],"review_cves":assessment["review_cves"],"investigating_cves":assessment["investigating_cves"],"review_total":assessment["review_total"]});
+    let counts=json!({"status":status,"assessed_at":assessment["assessed_at"],"total":assessment["cve_count"],"critical":assessment["critical"],"high":assessment["high"],"fetched_at":assessment["fetched_at"],"review_cves":assessment["review_cves"],"investigating_cves":assessment["investigating_cves"],"review_total":assessment["review_total"]});
     Entry{revision:meta.revision,inventory_digest,feed:scoped(feed,&vendor),calculated_at:now(),assessment,status,vendor,os,os_group,updates,counts,findings,fixes}
 }
 fn rebuild(s:&App)->Result<(),ApiError>{
