@@ -1140,6 +1140,13 @@ function sourceCard(x){
             ' · без подходящих пакетов: '+r.no_eligible_package));
           list.append(el('p','muted','Исключены пакеты · модульные: '+r.modular_packages+
             ' · другая архитектура: '+r.wrong_arch+' · имя, версия или релиз: '+r.invalid_package_or_release));
+          if(r.references){
+            const refs=r.references;
+            list.append(el('p','muted','Ссылки в бюллетенях до отбора пакетов · прямые CVE: '+refs.direct+
+              ' · Bugzilla с CVE: '+refs.bugzilla+' · без распознанной CVE: '+refs.unrecognized));
+          }else{
+            list.append(el('small','muted','Разбивка ссылок появится после нового импорта.'));
+          }
           list.append(el('small','muted','Уникальных записей после удаления дублей: '+r.records));
         }
       }

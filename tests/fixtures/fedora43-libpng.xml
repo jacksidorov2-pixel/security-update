@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Reduced test input from published facts. See docs/fedora-43-reference.md.
+     This is not a captured repository file. -->
+<updates>
+  <update type="security" status="stable">
+    <id>FEDORA-2025-6af3ed0ae3</id>
+    <issued date="2025-12-02"/>
+    <references>
+      <reference type="bugzilla" id="2417464" href="https://bugzilla.redhat.com/show_bug.cgi?id=2417464" title="CVE-2025-64720 libpng [fedora-43]"/>
+      <reference type="bugzilla" id="2417480" href="https://bugzilla.redhat.com/show_bug.cgi?id=2417480" title="CVE-2025-65018 libpng [fedora-43]"/>
+      <reference type="bugzilla" id="2417487" href="https://bugzilla.redhat.com/show_bug.cgi?id=2417487" title="CVE-2025-64506 libpng [fedora-43]"/>
+    </references>
+    <pkglist><collection>
+      <package name="libpng" arch="x86_64" epoch="2" version="1.6.51" release="1.fc43"/>
+    </collection></pkglist>
+  </update>
+  <update type="security" status="stable">
+    <id>FEDORA-2025-7f360be18f</id>
+    <issued date="2025-12-14"/>
+    <references>
+      <reference type="bugzilla" id="2418747" href="https://bugzilla.redhat.com/show_bug.cgi?id=2418747" title="CVE-2025-66293 libpng [fedora-43]"/>
+    </references>
+    <pkglist><collection>
+      <package name="libpng" arch="x86_64" epoch="2" version="1.6.53" release="1.fc43"/>
+    </collection></pkglist>
+  </update>
+</updates>

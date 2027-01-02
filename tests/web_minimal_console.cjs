@@ -57,11 +57,16 @@ const sd=flatten(sc).find(x=>x.tag==='details');sd.open=true;assert.ok(contents(
 const rpmCard=sourceCard({id:'rpm',enabled:true,fresh:true,activity:{phase:'ready'},metadata:{scopes:[
   {scope:'fedora/43/x86_64',records:1,fresh:true,import_reports:[{repository:'updates',updates:6,accepted:2,records:1,
     non_security:1,wrong_vendor_or_status:1,no_supported_cve:1,no_eligible_package:1,modular_packages:0,wrong_arch:1,invalid_package_or_release:0}]},
+  {scope:'fedora/43/aarch64',records:4,fresh:true,import_reports:[{repository:'updates',updates:2,accepted:2,records:4,
+    non_security:0,wrong_vendor_or_status:0,no_supported_cve:0,no_eligible_package:0,modular_packages:0,wrong_arch:0,
+    invalid_package_or_release:0,references:{direct:0,bugzilla:4,unrecognized:1}}]},
   {scope:'fedora/44/x86_64',records:4,fresh:false,import_reports:null}
 ]}});
 assert.ok(!contents(rpmCard,true).includes('Принято бюллетеней'));
+assert.ok(!contents(rpmCard,true).includes('Bugzilla с CVE'));
 for(const e of flatten(rpmCard).filter(x=>x.tag==='details'))e.open=true;
 for(const label of ['fedora/43/x86_64','2 / 6','без распознанной CVE: 1','другая архитектура: 1',
+  'прямые CVE: 0','Bugzilla с CVE: 4','Разбивка ссылок появится после нового импорта',
   'Уникальных записей после удаления дублей: 1','Нет статистики импорта'])assert.ok(contents(rpmCard,true).includes(label),label);
 assert.ok(!contents(rpmCard,true).includes('undefined'));
 const stale=sourceCard({id:'test',enabled:true,fresh:false,activity:{phase:'ready'},metadata:{}});
