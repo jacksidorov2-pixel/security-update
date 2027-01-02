@@ -194,6 +194,9 @@ with tempfile.TemporaryDirectory() as work:
                                    'registry',len(matches),'counts',counts,'elapsed',elapsed)
                 time.sleep(.25)
             assert snapshot()==frozen
+            assert assessment['inventory_at']==device_row['inventory_at']==then
+            assert then<assessment['assessed_at']<=int(time.time())
+            assert then<counts['assessed_at']<=int(time.time())
             assert counts['status']==assessment['native_status']=='stale' and counts['fetched_at']==then
             assert assessment['central_status']=='ready' and assessment['central_feed']['fresh']
             assert assessment['central_feed']['scope']==scope and assessment['central_feed']['checked_at']>then
@@ -207,10 +210,18 @@ with tempfile.TemporaryDirectory() as work:
             print(f'PASS: offline Fedora 43 {stage}, missing=0 extra=0 native=stale central=fresh elapsed={elapsed:.3f}s')
             return listing['unique_cves'],listing['affected']
         baseline=verify('at fixed boundary',[])
+        first=card()['assessed_at']
+        # Reopening an unchanged assessment must not report a new calculation.
+        time.sleep(1.1)
+        assert card()['assessed_at']==first
+        full=call(url)['assessment']
+        assert full['inventory_at']==then and full['assessed_at']>then
         # Replacing a file atomically can preserve both its length and mtime.
         publish('1:2-1.fc43',True)
         changed=verify('changed boundary',[marker])
         assert changed==(baseline[0]+1,baseline[1]+1)
+        assert card()['assessed_at']>first
+        assert next(x for x in call(ap+'/devices')['devices'] if x['id']==did)['cve']['assessed_at']>first
         publish('1:2-1.fc43',True)
         assert verify('reimport',[marker])==changed
         p.terminate()
@@ -225,6 +236,7 @@ with tempfile.TemporaryDirectory() as work:
         unavailable=card()
         assert unavailable['central_status']=='feed_unavailable' and unavailable['native_status']=='stale'
         assert unavailable['status']=='feed_unavailable'
+        assert unavailable['inventory_at']==then and unavailable['assessed_at'] is None
         assert all(unavailable.get(k) is None for k in ('cve_count','total','critical','high'))
         # A known native advisory must survive the very same outage.
         known=call(central+'/view/vulnerabilities')['assessment']
@@ -235,13 +247,22 @@ with tempfile.TemporaryDirectory() as work:
             if counts['status']=='feed_unavailable' and not counts.get('refreshing'):break
             time.sleep(.25)
         else:raise AssertionError(counts)
-        assert counts['total'] is None and counts['fetched_at']==then
+        assert counts['total'] is None and counts['fetched_at']==then and counts['assessed_at'] is None
         assert snapshot()==frozen
         print('PASS: offline Fedora 43 unavailable feed, unknown totals, native evidence preserved')
         backup.rename(feed)
         assert verify('restore',[marker])==changed
         publish('1:1-1.fc43',True)
         assert verify('corrected boundary',[])==baseline
+        # An identical payload can have a different receipt time. The
+        # response must carry the device row's timestamp even on a cache hit.
+        other,_,other_url=device('Fedora 43 second copy',offline)
+        with sqlite3.connect(env['ISEC_DB']) as db:
+            db.execute("UPDATE devices SET inventory_at=? WHERE id=?",(then+600,other['device_id']))
+        assert call(other_url+'/view/vulnerabilities')['assessment']['inventory_at']==then+600
+        assert card()['inventory_at']==then
+        assert snapshot()==frozen
+        print('PASS: independent inventory and assessment timestamps across refresh, outage and cache reuse')
         with sqlite3.connect(env['ISEC_DB']) as db:
             assert not db.execute("SELECT 1 FROM patch_assignments WHERE device_id=?",(did,)).fetchone()
     finally:

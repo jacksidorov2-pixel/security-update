@@ -75,7 +75,17 @@ fn apple_fix_offer(i:&Inventory,eligible:&[isec_update_center::patch::Update],fi
 pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):Path<(String,String)>)->Api{
     admin(&s,&h)?;
     if section=="vulnerabilities"{
-        let (revision,raw)={let c=db(&s)?;c.query_row("SELECT inventory_revision,CASE WHEN restore_pending_inventory=1 THEN NULL ELSE inventory_json END FROM devices WHERE id=?1",[&id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?))).optional()?.ok_or_else(missing)?};
+        let (revision, raw, inventory_at) = {
+            let c = db(&s)?;
+            c.query_row(
+                "SELECT inventory_revision,
+                        CASE WHEN restore_pending_inventory=1 THEN NULL ELSE inventory_json END,
+                        CASE WHEN restore_pending_inventory=1 THEN NULL ELSE inventory_at END
+                 FROM devices WHERE id=?1",
+                [&id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<i64>>(2)?)),
+            ).optional()?.ok_or_else(missing)?
+        };
         // Only Apple findings need catalogue linkage; keep the Linux hot path unchanged.
         let mut assessment=assessed_view(&s,&id,revision,raw).await?;
         if assessment["vendor"]=="apple"&&assessment["items"].as_array().is_some_and(|items|items.iter().any(|f|f["evidence"]=="apple_security_advisory")){
@@ -90,6 +100,9 @@ pub(super) async fn section(State(s):State<App>,h:HeaderMap,Path((id,section)):P
                 }).await.map_err(|_|bad("Apple catalogue diagnostics unavailable"))?;
             }
         }
+        // Identical payloads can share an assessment across devices or revisions.
+        // Attach this device's receipt time only after reading the shared cache.
+        assessment["inventory_at"] = json!(inventory_at);
         return Ok(Json(json!({"assessment":assessment,"feed_sync":assessment_sync(&s,&assessment)})))
     }
     if matches!(section.as_str(),"inventory"|"updates"){
