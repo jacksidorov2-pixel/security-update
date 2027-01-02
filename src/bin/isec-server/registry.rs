@@ -216,10 +216,10 @@ pub(super) async fn maintain(s:App){loop{
 fn assessed(e:&Entry)->bool{matches!(e.status.as_str(),"ok"|"stale"|"partial")}
 fn meta_from_row(r:&Value)->Option<DeviceMeta>{Some(DeviceMeta{id:r["id"].as_str()?.to_owned(),label:r["label"].as_str()?.to_owned(),revision:r["inventory_revision"].as_i64()?,inventory_at:r["inventory_at"].as_i64(),workstation:r["classification"]["role"]=="workstation"})}
 pub(super) fn decorate(s:&App,rows:&mut[Value])->Value{
-    let snap=snapshot(s);let feed=stamp(s);let mut unique=BTreeSet::new();let(mut evaluated,mut affected,mut total,mut refreshing)=(0,0,0,0);
+    let snap=snapshot(s);let feed=stamp(s);let mut unique=BTreeSet::<&str>::new();let(mut evaluated,mut affected,mut total,mut refreshing)=(0,0,0,0);
     for r in rows{if r["revoked"]==true||r["approval"]!="approved"{r["cve"]=json!({"status":"not_applicable"});continue}total+=1;
         let Some(meta)=meta_from_row(r)else{continue};
-        if let Some(e)=display_entry(&snap,&meta){r["cve"]=e.counts.clone();if matching(&snap,&meta,&feed).is_none(){r["cve"]["refreshing"]=json!(true);refreshing+=1;}if assessed(e){evaluated+=1;if !e.findings.is_empty(){affected+=1}unique.extend(e.findings.keys().cloned());}}
+        if let Some(e)=display_entry(&snap,&meta){r["cve"]=e.counts.clone();if matching(&snap,&meta,&feed).is_none(){r["cve"]["refreshing"]=json!(true);refreshing+=1;}if assessed(e){evaluated+=1;if !e.findings.is_empty(){affected+=1}unique.extend(e.findings.keys().map(String::as_str));}}
         else{r["cve"]=json!({"status":if meta.inventory_at.is_none(){"no_inventory"}else{"indexing"}})}
     }
     json!({"devices":total,"evaluated":evaluated,"affected":affected,"unique_cves":unique.len(),"unique_vulnerabilities":unique.len(),"refreshing":refreshing,"indexed_at":snap.built_at})
