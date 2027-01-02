@@ -346,8 +346,19 @@ fn save(path:&Path,scope:&Scope,snapshot:&Snapshot)->Result<usize,Error>{
                 VALUES(?1,?2,?3,?4)",params![key,checked,rows.len(),reports])?;
     tx.commit()?;Ok(rows.len())
 }
-fn scope_meta(path:&Path,scope:&Scope)->Option<(i64,usize)>{
-    open(path).ok()?.query_row("SELECT checked_at,records FROM scopes WHERE scope=?1",[scope.key()],|r|Ok((r.get(0)?,r.get(1)?))).optional().ok().flatten()
+fn scope_meta(c: &Connection, scope: &Scope) -> Option<(i64, usize)> {
+    c.query_row("SELECT checked_at,records FROM scopes WHERE scope=?1",
+        [scope.key()], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten()
+}
+
+// The first SELECT pins the snapshot. Keep it until the last package lookup,
+// even when the importer replaces this scope between two SELECTs.
+fn read_scope<'a>(c: &'a mut Connection, scope: &Scope)
+    -> Option<(rusqlite::Transaction<'a>, (i64, usize))>
+{
+    let tx = c.transaction().ok()?;
+    let meta = scope_meta(&tx, scope)?;
+    Some((tx, meta))
 }
 pub fn metadata(path:&Path)->Value{
     let result=(||->rusqlite::Result<Vec<Value>>{
@@ -381,7 +392,7 @@ pub async fn maintain(path:PathBuf,state:SyncState,needed:impl Fn()->BTreeSet<Sc
         let scopes=needed();attempted.retain(|s,_|scopes.contains(s));
         let due=scopes.into_iter().filter(|s|{
             if queued{return true}
-            let prev=scope_meta(&path,s).map(|(at,_)|at).unwrap_or(0);
+            let prev=open(&path).ok().and_then(|c|scope_meta(&c,s)).map(|(at,_)|at).unwrap_or(0);
             now().saturating_sub(prev)>=state.interval_hours()*3600&&now().saturating_sub(*attempted.get(s).unwrap_or(&0))>=3600
         }).take(24).collect::<Vec<_>>();
         if !due.is_empty()||queued{
@@ -401,8 +412,8 @@ pub async fn maintain(path:PathBuf,state:SyncState,needed:impl Fn()->BTreeSet<Sc
         tokio::select!{_=state.wait()=>{},_=tokio::time::sleep(Duration::from_secs(60))=>{}}
     }
 }
-fn findings(path:&Path,i:&Inventory,scope:&Scope)->Result<Vec<Value>,Error>{
-    let c=open(path)?;let mut q=c.prepare("SELECT cve,fixed,severity,repo FROM entries WHERE scope=?1 AND name=?2")?;
+fn findings(tx:&rusqlite::Transaction<'_>,i:&Inventory,scope:&Scope)->Result<Vec<Value>,Error>{
+    let mut q=tx.prepare("SELECT cve,fixed,severity,repo FROM entries WHERE scope=?1 AND name=?2")?;
     // Every distinct installed EVR is relevant to assessment (including
     // install-only kernels). This does not make multi-version updates eligible.
     let mut installed=BTreeMap::new();
@@ -427,12 +438,16 @@ pub fn assess(path:&Path,i:&Inventory,limit:usize)->Value{
     let mut a=ve::rpm_assess(i,usize::MAX);a["native_status"]=a["status"].clone();
     let finish=|mut v:Value|{if let Some(items)=v["items"].as_array_mut(){items.truncate(limit)}v};
     let Some(scope)=scope(i)else{a["central_status"]=json!("unsupported");return finish(a)};
-    let meta=scope_meta(path,&scope);
+    let mut cache = open(path).ok();
+    let snapshot = cache.as_mut().and_then(|c| read_scope(c, &scope));
+    let meta = snapshot.as_ref().map(|(_, meta)| *meta);
     a["central_feed"]=meta.map(|(at,n)|json!({"scope":scope.key(),"checked_at":at,"records":n,"fresh":now().saturating_sub(at)<=STALE})).unwrap_or(Value::Null);
     a["central_status"]=json!(if meta.is_none(){"feed_unavailable"}else if a["central_feed"]["fresh"]==true{"ready"}else{"stale"});
     if !crate::release::version(&i.agent_version).is_some_and(|v|v>=(0,7,6))||!patch::source_verified(i,patch::PatchSource::Rpm)||!i.sources.iter().any(|s|s.source=="rpm_vendor_identity"&&s.state=="ok"){a["central_status"]=json!("agent_upgrade_required");return finish(a)}
-    if meta.is_none(){return finish(a)}
-    let central=match findings(path,i,&scope){Ok(v)=>v,Err(e)=>{eprintln!("RPM assessment {}: {e}",scope.key());a["central_status"]=json!("feed_unavailable");return finish(a)}};
+    let Some((tx, _)) = snapshot else { return finish(a) };
+    let result = findings(&tx, i, &scope);
+    drop(tx);
+    let central=match result{Ok(v)=>v,Err(e)=>{eprintln!("RPM assessment {}: {e}",scope.key());a["central_status"]=json!("feed_unavailable");return finish(a)}};
     let mut items=a["items"].as_array().cloned().unwrap_or_default();
     let keys=items.iter().filter_map(|x|Some((x["cve"].as_str()?.to_owned(),x["binaries"].get(0)?.as_str()?.to_owned(),x["source_version"].as_str()?.to_owned()))).collect::<BTreeSet<_>>();
     for v in central{let key=(v["cve"].as_str().unwrap_or("").to_owned(),v["binaries"][0].as_str().unwrap_or("").to_owned(),v["source_version"].as_str().unwrap_or("").to_owned());if !keys.contains(&key){items.push(v)}}
@@ -507,6 +522,70 @@ pub fn assess(path:&Path,i:&Inventory,limit:usize)->Value{
         assert!(legacy["scopes"][0]["import_reports"].is_null());
         save(&path, &scope, &newer).unwrap();
         assert_eq!(metadata(&path)["scopes"][0]["import_reports"][0]["accepted"], 1);
+    }
+
+    #[test]
+    fn offline_assessment_keeps_one_snapshot_across_scope_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("concurrent.sqlite");
+        let scope = scope_parts("fedora", "43", "x86_64").unwrap();
+        // WAL lets a second connection commit after the reader pins metadata.
+        // No sleeps or production journal-mode changes are required.
+        let reader = Connection::open(&path).unwrap();
+        let mode: String = reader.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+        drop(reader);
+        let xml = r#"<updates><update type="security" status="stable"><id>FEDORA-fixture</id>
+            <references><reference type="cve" id="CVE-2026-1234"/></references>
+            <pkglist><collection>
+                <package name="kernel-core" arch="x86_64" epoch="0" version="6" release="3.fc43"/>
+                <package name="demo" arch="i686" epoch="1" version="2" release="1.fc43"/>
+            </collection></pkglist></update></updates>"#;
+        let inventory: Inventory = serde_json::from_value(json!({
+            "protocol":1, "agent_version":"0.8.35", "platform":"linux", "hostname":"offline",
+            "os_version":"Fedora 43", "arch":"x86_64", "distro_id":"fedora", "distro_version":"43",
+            "native_rpm":true, "available":[], "sources":[
+                {"source":"rpm","state":"ok","detail":"fixture"},
+                {"source":"rpm_vendor_identity","state":"ok","detail":"fixture"}
+            ], "packages":[
+                {"source":"rpm","name":"kernel-core.x86_64","source_package":"kernel","version":"0:6-1.fc43"},
+                {"source":"rpm","name":"kernel-core.x86_64","source_package":"kernel","version":"0:6-2.fc43"},
+                {"source":"rpm","name":"kernel-core.x86_64","source_package":"kernel","version":"0:6-3.fc43"},
+                {"source":"rpm","name":"demo.i686","source_package":"demo","version":"0:9-1.fc43"},
+                {"source":"rpm","name":"demo.x86_64","source_package":"demo","version":"0:9-1.fc43"}
+            ]
+        })).unwrap();
+        let first = parse(xml.as_bytes(), &scope, "updates").unwrap();
+        assert_eq!(save(&path, &scope, &first).unwrap(), 2);
+        let mut reader = open(&path).unwrap();
+        let (tx, (_, count)) = read_scope(&mut reader, &scope).unwrap();
+        assert_eq!(count, 2);
+
+        let replacement = xml.replace("1234", "5678").replace("i686", "aarch64");
+        let second = parse(replacement.as_bytes(), &scope, "updates").unwrap();
+        assert_eq!(save(&path, &scope, &second).unwrap(), 1);
+        let old = findings(&tx, &inventory, &scope).unwrap();
+        drop(tx);
+        assert_eq!(old.len(), 3);
+        assert!(old.iter().all(|v| v["cve"] == "CVE-2026-1234"));
+        let pairs = old.iter().map(|v| (
+            v["binaries"][0].as_str().unwrap(), v["source_version"].as_str().unwrap()
+        )).collect::<BTreeSet<_>>();
+        assert_eq!(pairs, BTreeSet::from([
+            ("demo.i686", "0:9-1.fc43"), ("kernel-core.x86_64", "0:6-1.fc43"),
+            ("kernel-core.x86_64", "0:6-2.fc43"),
+        ]));
+
+        let next = assess(&path, &inventory, 10);
+        assert_eq!(next["central_feed"]["records"], 1);
+        assert_eq!(next["central_status"], "ready");
+        assert_eq!(next["cve_count"], 1);
+        assert_eq!(next["items"].as_array().unwrap().len(), 2);
+        for item in next["items"].as_array().unwrap() {
+            assert_eq!(item["cve"], "CVE-2026-5678");
+            assert_eq!(item["binaries"][0], "kernel-core.x86_64");
+            assert_eq!(item["state"], "reported_needs_review");
+        }
     }
 
     #[test]
@@ -632,7 +711,7 @@ pub fn assess(path:&Path,i:&Inventory,limit:usize)->Value{
         let sum=format!("{:x}",Sha256::digest(xml));let m=format!("<repomd xmlns='http://linux.duke.edu/metadata/repo'><data type='updateinfo'><checksum type='sha256'>{sum}</checksum><location href='repodata/test.xml'/><size>{}</size></data></repomd>",xml.len());
         let e=manifest(m.as_bytes()).unwrap();assert_eq!(unpack(xml,&e).unwrap(),xml);assert!(unpack(b"wrong",&e).is_err());
         assert!(manifest(m.replace("repodata/test.xml","repodata/../test.xml").as_bytes()).is_err());
-        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("cache.sqlite");assert_eq!(save(&path,&s,&entries).unwrap(),1);assert_eq!(metadata(&path)["records"],1);assert_eq!(scope_meta(&path,&s).unwrap().1,1);
-        let wrong=Scope{vendor:"rocky".into(),release:"9".into(),arch:"x86_64".into()};assert!(parse(xml,&wrong,"baseos").unwrap().rows.is_empty());assert!(scope_meta(&path,&wrong).is_none());
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("cache.sqlite");assert_eq!(save(&path,&s,&entries).unwrap(),1);assert_eq!(metadata(&path)["records"],1);assert_eq!(scope_meta(&open(&path).unwrap(),&s).unwrap().1,1);
+        let wrong=Scope{vendor:"rocky".into(),release:"9".into(),arch:"x86_64".into()};assert!(parse(xml,&wrong,"baseos").unwrap().rows.is_empty());assert!(scope_meta(&open(&path).unwrap(),&wrong).is_none());
     }
 }
