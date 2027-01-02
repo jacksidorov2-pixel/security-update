@@ -140,6 +140,8 @@ with tempfile.TemporaryDirectory() as work:
         print('PASS: manual RPM CVE pin, pending plan strengthening, no unpinning, stale/old/wrong source denied')
         m=next(x for x in call(ap+'/sources')['items'] if x['id']=='rpm')
         assert m['interval_hours']==24 and len(m['metadata']['scopes'])==2
+        # A pre-audit cache must remain readable without invented counters.
+        assert all(scope['import_reports'] is None for scope in m['metadata']['scopes'])
         print('PASS: central RPM review, exact scope and EVR, deduplication, stale snapshot, candidate repository display, no CVE approval')
         print('PASS: RPM partial CVE assessment, exact EVR and architecture, no cross-distro or untrusted fix approval')
         # Frozen Fedora 43 snapshot, no new agent requests after registration.

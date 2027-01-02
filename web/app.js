@@ -1127,7 +1127,25 @@ function sourceCard(x){
     if(m.snapshot){detail.append(row('Снимок поставщика',m.snapshot,time(m.source_at)));detail.append(row('Документов VEX','',m.documents?.toLocaleString('ru-RU')??'—'));}
     detail.append(row('Записей',['canonical','debian','rhel','rpm','apple'].includes(x.id)?'Релиз / пакет / CVE':'CVE',(m.records??m.rows)?.toLocaleString('ru-RU')??'—'));
     if(x.id==='apple')detail.append(row('Бюллетеней Apple','',m.documents?.toLocaleString('ru-RU')??'—'));
-    if(x.id==='rpm'&&m.scopes?.length){const list=el('details','source-years');list.append(el('summary','','Загруженные области'));for(const s of m.scopes)list.append(row(s.scope,(s.records||0).toLocaleString('ru-RU')+' записей',time(s.checked_at)+(s.fresh?'':' · устарело')));detail.append(list)}
+    if(x.id==='rpm'&&m.scopes?.length){
+      const list=el('details','source-years');
+      list.append(el('summary','','Загруженные области'));
+      for(const s of m.scopes){
+        list.append(row(s.scope,(s.records||0).toLocaleString('ru-RU')+' записей',time(s.checked_at)+(s.fresh?'':' · устарело')));
+        if(!s.import_reports?.length)list.append(el('small','muted','Нет статистики импорта для этого снимка.'));
+        for(const r of s.import_reports||[]){
+          list.append(row(r.repository,'Принято бюллетеней из полученных',r.accepted+' / '+r.updates));
+          list.append(el('p','muted','Исключены бюллетени · не связаны с безопасностью: '+r.non_security+
+            ' · другой поставщик или статус: '+r.wrong_vendor_or_status+' · без распознанной CVE: '+r.no_supported_cve+
+            ' · без подходящих пакетов: '+r.no_eligible_package));
+          list.append(el('p','muted','Исключены пакеты · модульные: '+r.modular_packages+
+            ' · другая архитектура: '+r.wrong_arch+' · имя, версия или релиз: '+r.invalid_package_or_release));
+          list.append(el('small','muted','Уникальных записей после удаления дублей: '+r.records));
+        }
+      }
+      list.append(el('small','muted','Данные последнего успешного импорта. Доля принятых бюллетеней не измеряет полноту обнаружения CVE.'));
+      detail.append(list);
+    }
     detail.append(row('Актуальность','',x.fresh===true?'Актуально':x.fresh===false?'Устарело / нет данных':'Нет данных'));
   }
   detail.append(row('Последняя попытка','',time(a.attempt_at)));

@@ -54,6 +54,16 @@ const sc=sourceCard({id:'test',enabled:true,queued:false,interval_hours:24,min_h
 assert.ok(contents(sc,true).includes('Ошибка синхронизации'));
 assert.ok(!contents(sc,true).includes(secret));assert.ok(contents(sc).includes(secret));
 const sd=flatten(sc).find(x=>x.tag==='details');sd.open=true;assert.ok(contents(sc,true).includes(secret));
+const rpmCard=sourceCard({id:'rpm',enabled:true,fresh:true,activity:{phase:'ready'},metadata:{scopes:[
+  {scope:'fedora/43/x86_64',records:1,fresh:true,import_reports:[{repository:'updates',updates:6,accepted:2,records:1,
+    non_security:1,wrong_vendor_or_status:1,no_supported_cve:1,no_eligible_package:1,modular_packages:0,wrong_arch:1,invalid_package_or_release:0}]},
+  {scope:'fedora/44/x86_64',records:4,fresh:false,import_reports:null}
+]}});
+assert.ok(!contents(rpmCard,true).includes('Принято бюллетеней'));
+for(const e of flatten(rpmCard).filter(x=>x.tag==='details'))e.open=true;
+for(const label of ['fedora/43/x86_64','2 / 6','без распознанной CVE: 1','другая архитектура: 1',
+  'Уникальных записей после удаления дублей: 1','Нет статистики импорта'])assert.ok(contents(rpmCard,true).includes(label),label);
+assert.ok(!contents(rpmCard,true).includes('undefined'));
 const stale=sourceCard({id:'test',enabled:true,fresh:false,activity:{phase:'ready'},metadata:{}});
 assert.ok(contents(stale,true).includes('Данные устарели'));
 const manifest={version:'0.8.15',platform:'linux',arch:'x86_64',size:1024,sha256:'SECRET-DIGEST'};
